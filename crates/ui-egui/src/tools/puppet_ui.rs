@@ -39,7 +39,7 @@ pub struct PuppetSession {
     pub deformed: Vec<[f64; 2]>,
     order: Vec<usize>,
     texture: TextureHandle,
-    opacity: f32,
+    pub(crate) opacity: f32,
     pub preview_doc: Arc<Document>,
     /// Pins before each edit of this session, newest last (⌘Z), and the edits undone (⌘⇧Z).
     undo: Vec<Vec<PuppetPin>>,
@@ -348,11 +348,13 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) {
 
 /// The warped pixels: image content, drawn under the grid and guides like the document so a
 /// guide stays visible across the layer being warped (#7781). The mesh lines and pins are [`draw`].
-pub fn draw_content(s: &PuppetSession, painter: &egui::Painter, xf: &ViewXform) {
+/// `opacity` is the layer's as it is now (its Opacity × Fill), which the Layers panel can change
+/// while the warp is open (user report, 2026-11-28: the preview kept the one from the start).
+pub fn draw_content(s: &PuppetSession, opacity: f32, painter: &egui::Painter, xf: &ViewXform) {
     let b = s.bounds;
     let (w, h) = (f64::from(b.width()), f64::from(b.height()));
     let mut mesh = egui::Mesh::with_texture(s.texture.id());
-    let tint = Color32::from_white_alpha((s.opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
     for (d, r) in s.deformed.iter().zip(&s.mesh.verts) {
         let uv = pos2(((r[0] - f64::from(b.x0)) / w) as f32, ((r[1] - f64::from(b.y0)) / h) as f32);
         mesh.vertices.push(egui::epaint::Vertex { pos: xf.to_screen(d[0] as f32, d[1] as f32), uv, color: tint });

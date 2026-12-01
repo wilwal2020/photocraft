@@ -117,6 +117,10 @@ pub(super) fn layer_drag_and_drop(
     let Some(dragged) = ctx.data(|d| d.get_temp::<u64>(key)) else { return };
     let pointer = ctx.input(|i| i.pointer.interact_pos());
     let released = ctx.input(|i| i.pointer.any_released());
+    if inheriting(ctx) {
+        inherit_drop(app, ctx, ui, l, rect, dragged, pointer, released, actions);
+        return;
+    }
     let copy = ctx.input(|i| i.modifiers.alt);
     if dragged == l.id.0 {
         // Ghost label following the pointer, and the copy cursor while ⌥ is held.
@@ -213,6 +217,67 @@ pub(super) fn layer_drag_and_drop(
     }
 }
 
+/// Ctrl+Alt held during a layer drag: the drop gives the dragged layers' properties to the row
+/// it lands on instead of moving them (`layer.inheritProperties`, user request 2026-11-30).
+fn inheriting(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.modifiers.alt && i.modifiers.command)
+}
+
+/// The rows a Ctrl+Alt drop would give properties to, as of the frame it was worked out on.
+type InheritHover = (u64, Vec<u64>);
+
+fn inherit_hover_key() -> egui::Id {
+    egui::Id::unique("layer-drag-inherit")
+}
+
+/// A Ctrl+Alt layer drag over row `l`: outlines the rows that would take the dragged layers'
+/// properties (this one and, for several dragged layers, the ones above it) and on release
+/// asks for `layer.inheritProperties`. The dragged layers stay where they are.
+#[allow(clippy::too_many_arguments)]
+fn inherit_drop(
+    app: &mut PhotocraftApp,
+    ctx: &egui::Context,
+    ui: &egui::Ui,
+    l: &Layer,
+    rect: Rect,
+    dragged: u64,
+    pointer: Option<Pos2>,
+    released: bool,
+    actions: &mut Vec<(String, Value)>,
+) {
+    app.reorder_preview = None;
+    let t = Tokens::get(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    if dragged == l.id.0 {
+        if let Some(p) = pointer {
+            crate::layer_transfer::ghost(ctx, p, &l.name);
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Copy);
+    }
+    // Rows above the hovered one are drawn first, so they read the last frame's targets.
+    if let Some((at, targets)) = ctx.data(|d| d.get_temp::<InheritHover>(inherit_hover_key()))
+        && at + 1 >= frame
+        && targets.contains(&l.id.0)
+    {
+        ui.painter().rect_stroke(rect.shrink(1.0), t.radius_sm, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    let Some(st) = app.session.active() else { return };
+    let selected = st.selected_layers();
+    let sources: Vec<u64> =
+        if selected.len() > 1 && selected.contains(&LayerId(dragged)) { selected.iter().map(|id| id.0).collect() } else { vec![dragged] };
+    if !pointer.is_some_and(|p| rect.contains(p)) || sources.contains(&l.id.0) {
+        return;
+    }
+    let targets: Vec<u64> = photocraft_engine::smart_cmds::inherit_targets(&st.doc, l.id, sources.len()).into_iter().map(|id| id.0).collect();
+    ui.painter().rect_stroke(rect.shrink(1.0), t.radius_sm, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    ctx.data_mut(|d| d.insert_temp::<InheritHover>(inherit_hover_key(), (frame, targets)));
+    ctx.request_repaint();
+    if released {
+        ctx.data_mut(|d| d.remove_temp::<InheritHover>(inherit_hover_key()));
+        actions.push(("layer.inheritProperties".into(), json!({"layers": sources, "target": l.id.0})));
+    }
+}
+
 /// #1721: the drop zones no row owns — the space between two rows and the empty space below the
 /// bottom-most one. The drop lands on `target` at `position` (`above` or `below` its row): a copy
 /// with ⌥ held on release (Photoshop), a move without. A multi-selection dropped on the row it
@@ -227,6 +292,10 @@ pub(super) fn layer_drop_zone(
     actions: &mut Vec<(String, Value)>,
 ) {
     let Some(dragged) = ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("layer-drag"))) else { return };
+    // Ctrl+Alt drops on a row only (`inherit_drop`).
+    if inheriting(ctx) {
+        return;
+    }
     let selected = app.session.active().map(|st| st.selected_layers()).unwrap_or_default();
     if target.0 == LayerId(dragged) && selected.len() > 1 && selected.contains(&target.0) {
         return;

@@ -2,7 +2,7 @@
 //! brush; these settings decide how each colour shades (see `photocraft_compose::adjust::shading`).
 
 use super::basic::sliders;
-use super::{Color32, Edit, RichText, Tokens, Value, color_button, flag, json, label, rgb_of, widgets};
+use super::{Color32, Edit, Value, color_button, flag, json, rgb_of, widgets};
 use photocraft_engine::adjust_params;
 
 /// Starting points: (name, params they set). Everything they don't name goes back to its default.
@@ -29,17 +29,13 @@ pub(super) fn hue_track() -> Vec<Color32> {
 /// The Shading editor; `picker` for Shading 2 (the colour picker's axes: Brightness down,
 /// Saturation sideways, no presets or Chroma Retention).
 pub(crate) fn shading(ui: &mut egui::Ui, v: &mut Value, mem: egui::Id, picker: bool, saved: &[(String, Value)]) -> Edit {
-    let t = Tokens::get(ui.ctx());
     let d = if picker { photocraft_doc::adjust::Shading::picker() } else { photocraft_doc::adjust::Shading::default() };
     let mut e = Edit::default();
-    ui.label(RichText::new(tl!("Paint the shadow on the layer mask; each colour picks its own shadow colour.")).color(t.text_dim).size(11.0));
-    ui.add_space(4.0);
     let defaults = adjust_params::to_params(&photocraft_doc::Adjustment::Shading(d.clone()));
     let builtin: &[(&str, &str)] = if picker { &[] } else { &PRESETS };
     e.add(super::presets::preset_row(ui, v, mem, if picker { "shading2" } else { "shading" }, builtin, &defaults, saved));
     ui.add_space(4.0);
     if picker {
-        ui.label(RichText::new(tl!("Brightness moves down the colour picker; Saturation moves sideways (+ richer, − greyer).")).color(t.text_dim).size(11.0));
         e.add(sliders(
             ui,
             v,
@@ -67,14 +63,19 @@ pub(crate) fn shading(ui: &mut egui::Ui, v: &mut Value, mem: egui::Id, picker: b
     }
     e.add(Edit::of(&r));
     ui.add_space(6.0);
-    label(ui, tl!("Shadow Light"));
     if !picker {
         e.add(sliders(ui, v, &[("chromaRetention", tl!("Chroma Retention"), 0.0, 100.0, d.chroma_retention * 100.0, "%", None)]));
     }
     e.add(sliders(ui, v, &[("selfBounce", tl!("Self-bounce"), 0.0, 100.0, d.self_bounce * 100.0, "%", None)]));
     ui.add_space(6.0);
-    label(ui, tl!("Greys and Whites"));
-    e.add(sliders(ui, v, &[("protectNeutrals", tl!("Protect Neutrals"), 0.0, 100.0, d.protect_neutrals * 100.0, "%", None)]));
+    e.add(sliders(
+        ui,
+        v,
+        &[
+            ("protectNeutrals", tl!("Protect Neutrals"), 0.0, 100.0, d.protect_neutrals * 100.0, "%", None),
+            ("protectDarks", tl!("Protect Darks"), 0.0, 100.0, d.protect_darks * 100.0, "%", None),
+        ],
+    ));
     let mut physical = flag(v, "physical", d.physical);
     if widgets::checkbox(ui, &mut physical, tl!("Physical Shadow Color (from Ambient)")).changed() {
         v["physical"] = json!(physical);
@@ -82,11 +83,8 @@ pub(crate) fn shading(ui: &mut egui::Ui, v: &mut Value, mem: egui::Id, picker: b
     }
     e.add(color_amount(ui, v, "ambient", "ambientAmount", tl!("Ambient"), d.ambient, d.ambient_amount));
     ui.add_space(6.0);
-    label(ui, tl!("Mood"));
     e.add(color_amount(ui, v, "mood", "moodAmount", tl!("Mood Tint"), d.mood, d.mood_amount));
-    e.add(sliders(ui, v, &[("protectDarks", tl!("Protect Darks"), 0.0, 100.0, d.protect_darks * 100.0, "%", None)]));
     ui.add_space(6.0);
-    label(ui, tl!("Terminator"));
     e.add(color_amount(ui, v, "terminator", "terminatorAmount", tl!("Terminator"), d.terminator, d.terminator_amount));
     e.add(sliders(
         ui,
@@ -97,22 +95,40 @@ pub(crate) fn shading(ui: &mut egui::Ui, v: &mut Value, mem: egui::Id, picker: b
         ],
     ));
     ui.add_space(6.0);
-    label(ui, tl!("Style"));
     e.add(sliders(ui, v, &[("steps", tl!("Steps (0 = Smooth)"), 0.0, 8.0, 0.0, "", Some(0))]));
     e
 }
 
-/// A colour button and its amount slider on one row.
+/// A colour button and its amount slider on one row, the button level with the slider's bar
+/// below the slider's label (user report, 2026-11-29: centred on the label row, it sat too high).
 pub(super) fn color_amount(ui: &mut egui::Ui, v: &mut Value, color_key: &str, amount_key: &str, name: &str, color: [f32; 3], amount: f32) -> Edit {
     let mut e = Edit::default();
-    ui.horizontal(|ui| {
-        let mut c = rgb_of(v, color_key, color);
-        let r = color_button(ui, &mut c, name);
-        if r.changed {
-            v[color_key] = json!(adjust_params::hex(c));
-        }
-        e.add(r);
-        ui.vertical(|ui| e.add(sliders(ui, v, &[(amount_key, name, 0.0, 100.0, amount * 100.0, "%", None)])));
-    });
+    let size = ui.spacing().interact_size;
+    let (slot, bar) = ui
+        .horizontal_top(|ui| {
+            let (slot, _) = ui.allocate_exact_size(egui::vec2(size.x, 0.0), egui::Sense::hover());
+            let bar = ui
+                .vertical(|ui| {
+                    let mut x = super::num(v, amount_key, amount * 100.0).clamp(0.0, 100.0);
+                    let gestures = widgets::RowGestures { reset: Some(amount * 100.0), wheel_step: None, ..Default::default() };
+                    let r = widgets::slider_row_prec(ui, name, &mut x, 0.0..=100.0, "%", None, gestures, None);
+                    if r.changed() {
+                        v[amount_key] = json!(super::basic::row_value(x, 0.0, 100.0, None));
+                    }
+                    e.add(Edit::of(&r));
+                    r.rect
+                })
+                .inner;
+            (slot, bar)
+        })
+        .inner;
+    let rect = egui::Rect::from_center_size(egui::pos2(slot.center().x, bar.center().y), size);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let mut c = rgb_of(v, color_key, color);
+    let r = color_button(&mut child, &mut c, name);
+    if r.changed {
+        v[color_key] = json!(adjust_params::hex(c));
+    }
+    e.add(r);
     e
 }

@@ -1,8 +1,11 @@
 PhotoCraft app icon (photocraft.svg, photocraft-small.svg and every file derived from them in
-this directory: photocraft-1024.png, photocraft.icns, photocraft.ico, hicolor/).
+this directory: photocraft-1024.png, photocraft-small-128.png,
+photocraft-small-256.png, photocraft.icns, photocraft.ico,
+hicolor/, and the opening animation's parts in splash/).
 
-Original artwork made for this project by the project owner: an engraving-style drawing created
-in ArtCraft, then vectorised. No third-party material. Licensed like the rest of PhotoCraft,
+Artwork made for this project by the project owner: the owner's earlier ArtCraft drawing,
+redrawn with an image model (Google's Nano Banana), edited by the owner, then vectorised. No
+third-party material. Licensed like the rest of PhotoCraft,
 under either of
 
   * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)

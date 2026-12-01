@@ -85,7 +85,6 @@ pub(crate) const ADJUSTMENT_MENU: [&[(&str, &str)]; 5] = [
         ("layer.newAdjustmentLayer.colorLookup", "Color Lookup…"),
         ("layer.newAdjustmentLayer.selectiveColor", "Selective Color…"),
         // PhotoCraft's own: shadows (or light) painted on the mask, each colour its own shade.
-        ("layer.newAdjustmentLayer.shading", "Shading…"),
         ("layer.newAdjustmentLayer.shading2", "Shading 2…"),
         ("layer.newAdjustmentLayer.lighting", "Lighting…"),
     ],
@@ -1189,6 +1188,8 @@ mod layer_pct_slider_tests;
 
 #[cfg(test)]
 mod fx_drag_tests;
+#[cfg(test)]
+mod layer_inherit_drag_tests;
 
 #[cfg(test)]
 mod unsupported_marker_tests;
@@ -2329,14 +2330,19 @@ mod adjustment_menu_tests {
     fn the_adjustment_menu_lists_every_adjustment_and_fill_once() {
         let listed: Vec<&str> = super::ADJUSTMENT_MENU.iter().flat_map(|g| g.iter().map(|(id, _)| *id)).collect();
         let specs = photocraft_engine::command_specs();
-        let wanted: Vec<&str> =
-            specs.iter().map(|c| c.id).filter(|id| id.starts_with("layer.newAdjustmentLayer.") || id.starts_with("layer.newFillLayer.")).collect();
+        // Commands without a menu (the first Shading, kept for scripts) are left out.
+        let wanted: Vec<&str> = specs
+            .iter()
+            .filter(|c| !c.menu.is_empty())
+            .map(|c| c.id)
+            .filter(|id| id.starts_with("layer.newAdjustmentLayer.") || id.starts_with("layer.newFillLayer."))
+            .collect();
         for id in &wanted {
             assert_eq!(listed.iter().filter(|l| *l == id).count(), 1, "{id}");
         }
         assert_eq!(listed.len(), wanted.len(), "{listed:?}");
         // The colour group also holds PhotoCraft's own Shading.
-        assert_eq!(super::ADJUSTMENT_MENU.map(|g| g.len()), [3, 3, 10, 5, 3]);
+        assert_eq!(super::ADJUSTMENT_MENU.map(|g| g.len()), [3, 3, 9, 5, 3]);
     }
 }
 

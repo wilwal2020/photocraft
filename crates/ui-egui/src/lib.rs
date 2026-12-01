@@ -67,6 +67,8 @@ pub mod render_path;
 pub mod screen_sample;
 pub mod screenshot;
 mod slow_frames;
+pub mod splash;
+pub mod startup;
 pub mod state;
 pub mod texel_guard;
 pub mod theme;
@@ -798,6 +800,8 @@ pub struct PhotocraftApp {
     /// anything keeps requesting repaints (a drag hovering, autoscroll, Liquify held still).
     /// After #4472 (astigmata).
     pub min_frame_ms: Option<f64>,
+    /// The opening animation while it plays (`splash`); the desktop app starts it.
+    pub splash: Option<splash::Splash>,
     last_frame_start_ms: f64,
     /// When the frame before and this one started (`raw_input_hook`), and when a slow frame was
     /// last logged (`slow_frames`).

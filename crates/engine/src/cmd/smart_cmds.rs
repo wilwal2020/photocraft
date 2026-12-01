@@ -181,6 +181,7 @@ macro_rules! spec {
 
 mod contents;
 mod filters;
+mod inherit;
 mod placing;
 mod rendering;
 mod source;
@@ -194,6 +195,7 @@ use filters::{blending_options, delete_filter, edit_filters, move_filter, set_fi
 pub(crate) use placing::detach_psd;
 pub(crate) use placing::{affine_homography, set_placement, shift_smart, transform_placement};
 use placing::{convert, reset_transform, shift_layer, via_copy};
+pub use inherit::targets as inherit_targets;
 pub use placing::{layer_to_smart, layers_to_smart, placement};
 #[cfg(test)]
 pub(crate) use rendering::DISPLAY_NATIVE_HASH_BYTES;
@@ -213,6 +215,15 @@ const SF: &[&str] = &["Layer", "Smart Filter"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        // The Layers panel's Ctrl+Alt drag; no menu.
+        spec!(
+            "layer.inheritProperties",
+            "Inherit Layer Properties",
+            &[],
+            r##"{"layers":[id],"target":id} (the dragged layers, bottom first, give theirs to target and the layers above it)"##,
+            convertible,
+            inherit::inherit
+        ),
         spec!(
             "layer.smartObjects.convertToSmartObject",
             "Convert to Smart Object",
@@ -419,3 +430,5 @@ mod unpack;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod camera_raw_psd_tests;

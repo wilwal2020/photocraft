@@ -69,11 +69,23 @@ fn options_bar_swatch_opens_the_editor_and_reaches_the_gradients_panel() {
     h.get_by_label("Gradient picker").click();
     h.run_steps(2);
     assert!(h.state().ui.panels.gradient_editor, "the swatch opened the editor window");
-    // Quick preset picking lives in the editor: its Gradients button shows the Gradients panel.
-    h.get_by_label("Gradients").click();
+    // User request (2026-12-01): only the presets, as in Photoshop's picker; the stops are the
+    // Properties panel's.
+    assert!(h.query_by_label("Gradient stops").is_none(), "no stops editor in the picker");
+    // The first folder starts open: a click on one of its swatches picks that gradient.
+    let name = h.state().session.presets.gradients[0].items[1].name.clone();
+    h.get_by_label(&name).click();
     h.run_steps(2);
-    assert!(h.state().ui.panels.color, "the Gradients panel opened");
-    assert_eq!(h.state().ui.dock_tabs.color, 2, "on the Gradients tab");
+    assert_eq!(h.state().session.presets.gradient.name, name, "the click picked the preset");
+    // A closed folder's swatches show once its row is clicked.
+    let (folder, item) = {
+        let g = &h.state().session.presets.gradients[1];
+        (g.name.clone(), g.items[0].name.clone())
+    };
+    assert!(h.query_by_label(&item).is_none(), "{folder} starts closed");
+    h.get_by_label(&folder).click();
+    h.run_steps(2);
+    h.get_by_label(&item);
     assert_eq!(h.state().session.active().unwrap().doc.layers.len(), 1, "no document layers edited");
 }
 
@@ -347,34 +359,8 @@ fn the_editor_window_renders_with_and_without_a_gradient_layer() {
     assert!(!app.ui.panels.gradient_editor);
 }
 
-/// With no gradient fill layer selected the editor edits the Gradient tool's current gradient
-/// in place (Photoshop's editor edits the tool gradient): a click on the strip adds a stop to
-/// it instead of only pointing at the Gradients panel's presets.
-#[test]
-fn the_editor_edits_the_current_gradient_without_a_layer() {
-    use egui_kittest::kittest::Queryable;
-
-    let app = app_with_gradient("linear");
-    let before = app.session.presets.gradient.stops.len();
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_ui_state(
-        |ui, app: &mut PhotocraftApp| {
-            let ctx = ui.ctx().clone();
-            editor_window(app, &ctx);
-        },
-        app,
-    );
-    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
-    // Open the window once the fonts are bound (the build's first frame runs without them).
-    h.run_steps(2);
-    h.state_mut().ui.panels.gradient_editor = true;
-    h.run_steps(4);
-    h.get_by_label("Gradient stops").click();
-    h.run_steps(3);
-    assert_eq!(h.state().session.presets.gradient.stops.len(), before + 1, "the click added a stop to the current gradient");
-}
-
-/// The editor's Save As Preset button files the current gradient into the Gradients panel
-/// under a fresh "Custom" name.
+/// The picker's New Gradient Preset button (Photoshop's +) files the current gradient into the
+/// Gradients panel under a fresh "Custom" name.
 #[test]
 fn the_editor_saves_the_current_gradient_as_a_preset() {
     use egui_kittest::kittest::Queryable;
@@ -393,7 +379,10 @@ fn the_editor_saves_the_current_gradient_as_a_preset() {
     h.state_mut().ui.panels.gradient_editor = true;
     h.run_steps(4);
     assert!(!has_custom(h.state()), "no Custom preset yet");
-    h.get_by_label("Save As Preset").click();
+    h.get_by_label("New Gradient Preset").click();
+    h.run_steps(3);
+    // It asks for a name first; OK keeps "Custom".
+    h.get_by_label("OK").click();
     h.run_steps(3);
     assert!(has_custom(h.state()), "the button saved the current gradient as a preset");
 }

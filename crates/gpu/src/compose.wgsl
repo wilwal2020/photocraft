@@ -678,7 +678,7 @@ fn shading_px(c: vec3<f32>, amount: f32) -> vec3<f32> {
     let g = op.color.w;
     var a = clamp(amount, 0.0, 1.0);
     let steps = op.p1.w;
-    if (steps >= 2.0) { a = floor(a * steps + 0.5) / steps; }
+    if (steps >= 1.0) { a = floor(a * steps + 0.5) / steps; }
     if (a <= 0.0) { return c; }
     let lin = clamp(vec3(t_decode(c.r, g), t_decode(c.g, g), t_decode(c.b, g)), vec3(0.0), vec3(1.0));
     let r = shading_path(lin, a);
@@ -784,7 +784,7 @@ fn lighting_px(c: vec3<f32>, amount: f32) -> vec3<f32> {
     let g = op.color.w;
     var a = clamp(amount, 0.0, 1.0);
     let steps = op.p1.w;
-    if (steps >= 2.0) { a = floor(a * steps + 0.5) / steps; }
+    if (steps >= 1.0) { a = floor(a * steps + 0.5) / steps; }
     if (a <= 0.0) { return c; }
     let lin = clamp(vec3(t_decode(c.r, g), t_decode(c.g, g), t_decode(c.b, g)), vec3(0.0), vec3(1.0));
     let r = lighting_path(lin, a);

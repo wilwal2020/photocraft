@@ -339,7 +339,6 @@ fn unsupported_or_malformed_exports_report_errors() {
         json!({"sharpenRadius": 4}),
         json!({"gradeShadows": {"hue": 361}}),
         json!({"gradeShadows": {"unknown": 1}}),
-        json!({"seed": 1}),
         json!({"vignetteHighlights": 101}),
         json!({"vignetteStyle": "sepia"}),
         json!({"vignetteStyle": 2}),
@@ -354,4 +353,18 @@ fn unsupported_or_malformed_exports_report_errors() {
     }
     let wrong = Descriptor::new("filterFX").with("filterID", Value::Integer(1));
     assert!(export_item(&json!({TEMPLATE_KEY: to_hex(&wrong.to_bytes())})).is_err());
+}
+
+/// PhotoCraft's rendering context (the document's transfer curve, the grain seed) and settings
+/// Photoshop has no place for (Monochrome, a creative profile) no longer keep the filter out of
+/// the PSD (user report, 2026-11-30): the entry is written without them, and they're named.
+#[test]
+fn context_and_unshown_settings_still_export() {
+    let p = json!({"exposure": 0.5, "encodingGamma": 1.8, "seed": 7, "monochrome": true, "profile": {"name": "Look", "amount": 0.5}});
+    let item = export_item(&p).expect("written");
+    assert_eq!(import_params(&item).unwrap()["exposure"], json!(0.5));
+    let mut unshown = unshown(&p);
+    unshown.sort();
+    assert_eq!(unshown, ["monochrome", "profile"]);
+    assert!(export_item(&json!({"exposure": 0.5, "encodingGamma": 2.2})).is_ok());
 }

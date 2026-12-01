@@ -426,3 +426,18 @@ fn an_expansion_that_empties_the_mesh_is_refused() {
     assert_eq!(v["expansion"], -2.0);
     assert!(v["triangles"].as_u64().unwrap() > 0);
 }
+
+/// The preview follows the layer's Opacity and Fill as the Layers panel changes them while the
+/// warp is open (user report, 2026-11-28: it kept the opacity from the start).
+#[test]
+fn the_preview_follows_an_opacity_change_made_during_the_warp() {
+    let ctx = egui::Context::default();
+    let mut app = puppet_app(&ctx);
+    let layer = app.distort.puppet.as_ref().unwrap().layer;
+    assert_eq!(crate::distort_ui::live_opacity(&app, layer), Some(1.0));
+    app.run("layer.setProps", json!({"layer": layer.0, "opacity": 0.4, "fill": 0.5})).unwrap();
+    let o = crate::distort_ui::live_opacity(&app, layer).unwrap();
+    assert!((o - 0.2).abs() < 1e-6, "{o}");
+    assert_eq!(app.distort.puppet.as_ref().unwrap().opacity, 1.0, "the snapshot is only a fallback");
+    assert!(app.distort.puppet.is_some(), "the warp stays open");
+}

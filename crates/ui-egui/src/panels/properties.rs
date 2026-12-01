@@ -85,8 +85,10 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
 fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
     // Keep the scope reachable before tall editors and within a compact dock (#5231).
-    // Adjustment layers affect the stack by default; clipping limits them to their base.
-    if let Some(mut clip) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.clipped))
+    // Adjustment layers affect the stack by default; clipping limits them to their base. Shading
+    // leaves it out (user request, 2026-11-29): Layer › Create Clipping Mask still clips it.
+    if !matches!(adj, photocraft_doc::Adjustment::Shading(_))
+        && let Some(mut clip) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.clipped))
         && widgets::toggle(ui, &mut clip, tl!("Clip to layer below")).changed()
     {
         let _ = app.run("layer.setProps", json!({"layer": id.0, "clipped": clip}));
@@ -229,7 +231,7 @@ pub(super) fn adjustments_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(tl!("Add an adjustment")).color(t.text_dim));
     ui.add_space(4.0);
-    let items: [(&str, &str); 21] = [
+    let items: [(&str, &str); 20] = [
         ("brightnessContrast", tl!("Brightness/Contrast")),
         ("levels", tl!("Levels")),
         ("curves", tl!("Curves")),
@@ -247,7 +249,6 @@ pub(super) fn adjustments_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ("gradientMap", tl!("Gradient Map")),
         ("selectiveColor", tl!("Selective Color")),
         ("colorLookup", tl!("Color Lookup")),
-        ("shading", tl!("Shading")),
         ("shading2", tl!("Shading 2")),
         ("lighting", tl!("Lighting")),
         ("chromaticAberration", tl!("Chromatic Aberration")),

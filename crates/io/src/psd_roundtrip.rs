@@ -12,6 +12,10 @@
 //! - An **effect's own mask** gets a hidden, clipped helper whose layer mask is that mask; its
 //!   XMP names the effect (kind, and which of that kind).
 //! - **Lock Selection** is written into the layer's XMP as well as into the spare `lspf` bit.
+//! - A smart object's **Camera Raw filters** keep PhotoCraft's exact settings in its XMP: the
+//!   filter entry Photoshop reads leaves out what it has no place for (Monochrome, the B&W mix,
+//!   the document's transfer curve). On opening they come back while the entry still reads as
+//!   PhotoCraft wrote it, i.e. the filter wasn't changed in Photoshop.
 //!
 //! On opening, `PCm2` wins when it is there (a file PhotoCraft saved last); otherwise a second
 //! mask comes back from its helper when the layer's mask is still the two multiplied (else the
@@ -26,6 +30,8 @@ use photocraft_raster::Surface;
 /// The XMP namespace PhotoCraft's settings use.
 pub const NS: &str = "https://photocraft.app/ns/psd/1.0/";
 const PREFIX: &str = "photocraft";
+/// The XMP attribute holding a smart object's Camera Raw filters' settings.
+const CAMERA_RAW: &str = "cameraRaw";
 /// Helper roles.
 const SECOND: &str = "secondMask";
 const FX: &str = "fxMask";
@@ -162,10 +168,105 @@ fn take_selection_lock(xmp: &str) -> (bool, Option<String>) {
     (locked, Some(rest))
 }
 
+/// `xmp` (the layer's own packet, if any) with `photocraft:{name}="{value}"` in it.
+fn with_attr(xmp: Option<&str>, name: &str, value: &str) -> Option<String> {
+    match xmp {
+        None => Some(packet(&[("packet", "photocraft".into()), (name, value.to_string())])),
+        Some(x) => {
+            let at = x.find("<rdf:Description")? + "<rdf:Description".len();
+            let ns = if x.contains(NS) { String::new() } else { format!(" xmlns:{PREFIX}=\"{NS}\"") };
+            Some(format!("{}{ns} {PREFIX}:{name}=\"{}\"{}", &x[..at], escape(value), &x[at..]))
+        }
+    }
+}
+
+/// `xmp` without `photocraft:{name}` (as an attribute or an element), and its value; `None` for
+/// the packet when PhotoCraft made it for that alone.
+fn take_attr(xmp: &str, name: &str) -> (Option<String>, Option<String>) {
+    let Some(value) = attr(xmp, name) else { return (None, Some(xmp.to_string())) };
+    let mut rest = xmp.to_string();
+    let a = format!(" {PREFIX}:{name}=\"");
+    if let Some(i) = rest.find(&a)
+        && let Some(j) = rest[i + a.len()..].find('"')
+    {
+        rest.replace_range(i..i + a.len() + j + 1, "");
+    } else {
+        let (open, close) = (format!("<{PREFIX}:{name}>"), format!("</{PREFIX}:{name}>"));
+        if let Some(i) = rest.find(&open)
+            && let Some(j) = rest[i..].find(&close)
+        {
+            rest.replace_range(i..i + j + close.len(), "");
+        }
+    }
+    let ours = attr(&rest, "packet").as_deref() == Some("photocraft");
+    (Some(value), (!ours).then_some(rest))
+}
+
+/// A 64-bit FNV-1a hash of `text`, in hex.
+fn fingerprint(text: &str) -> String {
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
+fn camera_raw_filters(l: &Layer) -> Vec<&photocraft_doc::SmartFilter> {
+    match &l.content {
+        LayerContent::Smart(sm) => sm.smart_filters.iter().filter(|f| f.command == crate::smart_map::camera_raw::COMMAND).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `params` without PhotoCraft's private `__` keys (the PSD entry a filter was opened from).
+fn public(params: &serde_json::Value) -> serde_json::Value {
+    let mut p = params.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.retain(|k, _| !k.starts_with("__"));
+    }
+    p
+}
+
+/// The XMP value keeping `l`'s Camera Raw filters' exact settings, in stack order: each with the
+/// fingerprint of what its PSD entry reads back as.
+fn camera_raw_record(l: &Layer) -> Option<String> {
+    let entries: Vec<serde_json::Value> = camera_raw_filters(l)
+        .into_iter()
+        .filter_map(|f| {
+            let back = crate::smart_map::camera_raw::read_back(&f.params)?;
+            Some(serde_json::json!({"read": fingerprint(&back.to_string()), "params": public(&f.params)}))
+        })
+        .collect();
+    (!entries.is_empty()).then(|| serde_json::Value::Array(entries).to_string())
+}
+
+/// Put back the exact settings `record` keeps for `l`'s Camera Raw filters, each where the opened
+/// entry still reads as written. Returns how many came back.
+fn restore_camera_raw(l: &mut Layer, record: &str) -> usize {
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(record) else { return 0 };
+    let LayerContent::Smart(sm) = &mut l.content else { return 0 };
+    let mut restored = 0;
+    let filters = sm.smart_filters.iter_mut().filter(|f| f.command == crate::smart_map::camera_raw::COMMAND);
+    for (f, entry) in filters.zip(&entries) {
+        if entry.get("read").and_then(serde_json::Value::as_str) != Some(fingerprint(&public(&f.params).to_string()).as_str()) {
+            continue;
+        }
+        let Some(serde_json::Value::Object(mut params)) = entry.get("params").cloned() else { continue };
+        // The opened entry stays the template a later save writes from.
+        if let Some(o) = f.params.as_object() {
+            params.extend(o.iter().filter(|(k, _)| k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())));
+        }
+        f.params = serde_json::Value::Object(params);
+        restored += 1;
+    }
+    restored
+}
+
 fn needs_work(layers: &[Layer]) -> bool {
-    layers
-        .iter()
-        .any(|l| l.second_mask.is_some() || l.locks.selection || l.effects.items.iter().any(|e| e.mask().is_some()) || l.children().is_some_and(needs_work))
+    layers.iter().any(|l| {
+        l.second_mask.is_some()
+            || l.locks.selection
+            || l.effects.items.iter().any(|e| e.mask().is_some())
+            || !camera_raw_filters(l).is_empty()
+            || l.children().is_some_and(needs_work)
+    })
 }
 
 /// `doc` ready for PSD export: helper layers, Lock Selection in the XMP, and the second masks
@@ -185,6 +286,11 @@ pub fn for_export(doc: &Document) -> Option<Document> {
             helpers.extend(effect_mask_helpers(&l, doc));
             if l.locks.selection
                 && let Some(x) = with_selection_lock(l.xmp.as_deref())
+            {
+                l.xmp = Some(Arc::from(x));
+            }
+            if let Some(record) = camera_raw_record(&l)
+                && let Some(x) = with_attr(l.xmp.as_deref(), CAMERA_RAW, &record)
             {
                 l.xmp = Some(Arc::from(x));
             }
@@ -208,9 +314,18 @@ pub fn after_import(doc: &mut Document, warnings: &mut Vec<String>) {
             if let Some(x) = l.xmp.as_deref().filter(|x| x.contains(NS)).map(str::to_string)
                 && !is_helper(l)
             {
-                let (locked, rest) = take_selection_lock(&x);
-                l.locks.selection |= locked;
-                l.xmp = rest.map(Arc::from);
+                let (record, rest) = take_attr(&x, CAMERA_RAW);
+                if let Some(record) = record {
+                    restore_camera_raw(l, &record);
+                }
+                match rest {
+                    Some(x) => {
+                        let (locked, rest) = take_selection_lock(&x);
+                        l.locks.selection |= locked;
+                        l.xmp = rest.map(Arc::from);
+                    }
+                    None => l.xmp = None,
+                }
             }
         }
         // Layers are bottom first: a helper belongs to the nearest layer below it that isn't one.

@@ -131,6 +131,13 @@ fn point(p: &Value, k: &str) -> Option<(f64, f64)> {
     Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
 }
 
+/// Whether `paint.remove` with params `p` uses Generative AI (Mode On, or Auto with a model
+/// installed): then it works on any target, so the UI lets its strokes through where it would
+/// refuse or ask to rasterize (user report, 2026-11-28).
+pub fn remove_uses_ai(p: &Value) -> bool {
+    remove::ai_will_run(p)
+}
+
 /// The Remove Tool's brush: always a plain hard round tip `size` px across, whatever brush is
 /// chosen (user request: "make it always just a hard brush"; with the tool's brush a sampled or
 /// soft tip, pressure, jitter or smoothing made the removal differ from its tint). No pressure,

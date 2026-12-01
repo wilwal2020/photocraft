@@ -21,6 +21,12 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Most characters of a generative prompt (Generative Fill, the Remove tool) that are used: room
+/// for a detailed description (user request, 2026-12-01: 500 cut prompts off mid-sentence), still
+/// a bound on what a request carries. The diffusion model reads only its first 77 tokens anyway;
+/// Nano Banana reads it all.
+pub const PROMPT_MAX_CHARS: usize = 4000;
+
 pub mod clip_tokenizer;
 pub mod diffusion;
 pub mod exchange_rate;

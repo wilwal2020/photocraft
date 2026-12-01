@@ -48,7 +48,7 @@ pub struct PerspSession {
     pub mode: PerspMode,
     drag: Option<Drag>,
     texture: TextureHandle,
-    opacity: f32,
+    pub(crate) opacity: f32,
     pub preview_doc: Arc<Document>,
     /// Preview mesh: (screen-independent destination points) for a 40×40 grid over `bounds`.
     grid: Vec<[f64; 2]>,
@@ -263,10 +263,12 @@ pub fn pointer(app: &mut PhotocraftApp, ev: ToolEvent, _mods: egui::Modifiers) {
 
 /// The warped pixels: image content, drawn under the grid and guides like the document so a
 /// guide stays visible across the layer being warped (#7781). The planes and pins are [`draw`].
-pub fn draw_content(s: &PerspSession, painter: &egui::Painter, xf: &ViewXform) {
+/// `opacity` is the layer's as it is now (its Opacity × Fill), which the Layers panel can change
+/// while the warp is open (user report, 2026-11-28: the preview kept the one from the start).
+pub fn draw_content(s: &PerspSession, opacity: f32, painter: &egui::Painter, xf: &ViewXform) {
     let scr = |p: [f64; 2]| xf.to_screen(p[0] as f32, p[1] as f32);
     let mut mesh = egui::Mesh::with_texture(s.texture.id());
-    let tint = Color32::from_white_alpha((s.opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
     for j in 0..=GRID {
         for i in 0..=GRID {
             let p = s.grid[j * (GRID + 1) + i];

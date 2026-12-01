@@ -341,6 +341,12 @@ fn model_params(o: &crate::state::ToolOptions, model: &str, generative: &str) ->
     {
         m.insert("quality".into(), json!("high"));
     }
+    if model == "lama"
+        && !o.remove_texture
+        && let Some(m) = p.as_object_mut()
+    {
+        m.insert("texture".into(), json!(false));
+    }
     if matches!(model, "diffusion" | "nanoBanana")
         && !own.prompt.trim().is_empty()
         && let Some(m) = p.as_object_mut()
@@ -387,6 +393,14 @@ fn nano_mask_settings(ui: &mut egui::Ui, o: &mut crate::state::ToolOptions) {
     })
     .response
     .on_hover_text(tl!("How Nano Banana's layer mask meets the original"));
+}
+
+/// Whether the Remove tool's strokes use Generative AI (Mode On, or Auto with a model installed):
+/// then it works on any target layer, filling what is visible onto a layer of its own where it
+/// can't fill the layer in place (`paint.remove`).
+pub(crate) fn remove_ai_on(app: &PhotocraftApp) -> bool {
+    let o = &app.ui.tool_options;
+    photocraft_engine::retouch_cmds::remove_uses_ai(&model_params(o, remove_model(o), &o.remove_generative))
 }
 
 /// The Remove tool's model as `paint.remove` takes it (an unknown saved value is LaMa).
@@ -1267,7 +1281,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         return true;
     }
     let composite = crate::canvas::paint_target(app).as_str() == Some("pixels");
-    let recent = if tool == Tool::Remove { crate::dialog_memory::recent_prompts(app) } else { Vec::new() };
+    let mut recent = if tool == Tool::Remove { crate::dialog_memory::prompt_list(app) } else { Vec::new() };
     let o = &mut app.ui.tool_options;
     match tool {
         Tool::SpotHealing => {
@@ -1298,7 +1312,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                     // It widens with a long prompt, and ▾ offers the prompts last used (user request).
                     use crate::widgets::prompt_field::{Grow, prompt_field};
                     let max = (ui.available_width() - 320.0).clamp(180.0, 560.0);
-                    prompt_field(ui, egui::Id::unique(("remove-prompt", model)), prompt, tl!("Prompt (optional)"), 180.0, Grow::Wide { max }, &recent)
+                    prompt_field(ui, egui::Id::unique(("remove-prompt", model)), prompt, tl!("Prompt (optional)"), 180.0, Grow::Wide { max }, &mut recent)
                         .on_hover_text(tl!("What should be there. Empty: the model's own guess."));
                     if o.remove_model == "nanoBanana" {
                         // How the model is shown the area: a mask image, or painted red.
@@ -1331,6 +1345,9 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                     // LaMa at 1024 instead of 512: sharper large removals.
                     opt(ui, tl!("Quality:"));
                     crate::widgets::dropdown(ui, "remove-quality", tl!("Quality:"), &mut o.remove_quality, &lama_qualities(), 120.0);
+                    crate::widgets::checkbox(ui, &mut o.remove_texture, tl!("Match Texture")).on_hover_text(tl!(
+                        "Give the fill the grain or screentone around it. Turn it off if a pattern is copied in that doesn't belong there"
+                    ));
                 }
             }
             generative_status(app, ui);

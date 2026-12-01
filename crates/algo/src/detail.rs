@@ -122,6 +122,11 @@ const LATTICE_SLOPE_BLUR: usize = 3;
 /// dots) fail the test and outvoted the middle of a hole that was all screen.
 const LATTICE_FLAT: f32 = 0.002;
 const LATTICE_FAINT: f32 = 0.03;
+/// A screen needs at least this many patches near the hole judged one, and this share of the
+/// patches judged at all: one patch of cross-hatching or a regular texture that passed the test
+/// made the Remove tool quilt a pattern into a hole that had none (user report, 2026-11-28).
+const LATTICE_MIN_CELLS: usize = 3;
+const LATTICE_MIN_SHARE: f32 = 0.3;
 
 /// Weight of matching the fill's tone against continuing the neighbours, when quilting whole
 /// pixels.
@@ -338,7 +343,9 @@ fn dot_screen(w: usize, h: usize, lum: &[f32], hole: &[bool], valid: &[bool], ct
             }
         }
     }
-    if !cells.iter().any(|v| *v > 0.0) {
+    let screens = cells.iter().filter(|v| **v > 0.0).count();
+    let votes = judged.iter().filter(|j| **j).count();
+    if screens < LATTICE_MIN_CELLS || (screens as f32) < LATTICE_MIN_SHARE * votes as f32 {
         return Ok(None);
     }
     let unjudged: Vec<bool> = judged.iter().map(|j| !j).collect();

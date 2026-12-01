@@ -67,6 +67,8 @@ use photocraft_ops::{History, LayerTarget};
 use serde_json::Value;
 
 pub use commands::{CommandSpec, command_specs};
+/// Most characters of a generative prompt that are used ([`photocraft_ml::PROMPT_MAX_CHARS`]).
+pub use photocraft_ml::PROMPT_MAX_CHARS as GENERATIVE_PROMPT_MAX_CHARS;
 pub use photocraft_doc as doc;
 pub use photocraft_paint as paint;
 pub use photocraft_paint::BrushSettings;

@@ -35,6 +35,9 @@ pub struct ToolOptions {
     /// Remove tool with LaMa: standard | high (`paint.remove` `quality`: high runs the model at
     /// 1024 instead of 512, sharper on large removals).
     pub remove_quality: String,
+    /// Remove tool with LaMa: Match Texture (`paint.remove` `texture`): the fill gets the grain or
+    /// screentone around it. Off when it copies in a pattern that isn't there (user report).
+    pub remove_texture: bool,
     /// Remove tool: each model's own prompt, Create a new layer and Remove after each stroke
     /// (user request), LaMa's (also used with the Mode Off), Diffusion's and Nano Banana's.
     pub remove_lama: RemoveModelOptions,
@@ -531,6 +534,7 @@ impl Default for ToolOptions {
             remove_mask_expand: 4.0,
             remove_mask_feather: 2.0,
             remove_quality: "standard".into(),
+            remove_texture: true,
             remove_lama: RemoveModelOptions::default(),
             remove_diffusion: RemoveModelOptions::default(),
             remove_nano: RemoveModelOptions::default(),

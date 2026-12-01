@@ -86,11 +86,11 @@ fn move_map_stop(stops: &mut [Stop], index: usize, location: f32) -> Option<usiz
     Some(rank)
 }
 
-fn gradient_map_strip(ui: &mut egui::Ui, stops: &mut Vec<Stop>, cx: &EditorCx, selected: &mut usize) -> Edit {
+fn gradient_map_strip(ui: &mut egui::Ui, stops: &mut Vec<Stop>, cx: &EditorCx, selected: &mut usize, max_width: f32) -> Edit {
     let t = Tokens::get(ui.ctx());
     let key = cx.mem.with("gm-stop-drag");
     let mut edit = Edit::default();
-    let w = ui.available_width().min(300.0);
+    let w = ui.available_width().min(max_width);
     let (outer, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Gradient stops")));
     let bar = Rect::from_min_max(outer.min + vec2(8.0, 2.0), pos2(outer.right() - 8.0, outer.top() + 26.0));
@@ -278,7 +278,7 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
             e.add(Edit::discrete(true));
         }
     });
-    let strip = gradient_map_strip(ui, &mut stops, cx, &mut selected);
+    let strip = gradient_map_strip(ui, &mut stops, cx, &mut selected, 300.0);
     let mut changed = strip.changed;
     e.add(strip);
     // The selected stop's colour and location, like the Gradient Tool's compact stop editor.
@@ -353,6 +353,153 @@ pub(super) fn gradient_map(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> E
         }
     });
     e
+}
+
+/// What the Gradient Map's Gradient Editor dialog did this frame.
+#[derive(Default)]
+pub(super) struct DialogOut {
+    pub edit: Edit,
+    pub ok: bool,
+    pub cancel: bool,
+    /// New: save the gradient as a preset (`gradient.presets.new` params).
+    pub new_preset: Option<Value>,
+    /// Delete or export the list's selection (its right-click menu).
+    pub delete_presets: bool,
+    pub export_presets: bool,
+}
+
+/// The Gradient Map dialog's preset list (`gradient_ui::preset_list` key).
+pub(super) const MAP_LIST: &str = "map";
+
+/// A Gradient Map's gradient in Photoshop's Gradient Editor dialog (user request, 2026-12-01):
+/// the presets by folder with OK, Cancel, Import… and New beside them; under them the gradient's
+/// Name and Smoothness, its stops on a wide bar, and the selected stop's Color and Location with
+/// its delete button. Reverse, Dither and Method stay in the Properties panel, as in Photoshop.
+pub(super) fn gradient_map_editor(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> DialogOut {
+    let t = Tokens::get(ui.ctx());
+    let mut out = DialogOut::default();
+    let mut stops = read_stops(v);
+    let selection = cx.mem.with("gm-stop-selection");
+    let mut selected = ui.data(|d| d.get_temp::<usize>(selection)).unwrap_or(0).min(stops.len().saturating_sub(1));
+    let name_key = cx.mem.with("gm-name");
+    let mut name = ui.data(|d| d.get_temp::<String>(name_key)).unwrap_or_else(|| tl!("Custom").to_string());
+    let [fg, bg] = cx.swatches.map(|c| [c[0], c[1], c[2], 1.0]);
+    let mut changed = false;
+    // The presets take what the controls under them leave.
+    let top = (ui.available_height() - 200.0).max(140.0);
+    ui.horizontal_top(|ui| {
+        let size = vec2((ui.available_width() - 100.0).max(160.0), top);
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.label(RichText::new(tl!("Presets")).color(t.text_dim).size(12.0));
+            egui::Frame::new().stroke(Stroke::new(1.0, t.card_border)).inner_margin(2).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(cx.mem.with("gm-presets")).auto_shrink([false, false]).show(ui, |ui| {
+                    let list = crate::gradient_ui::preset_list::show(ui, MAP_LIST, &cx.gradients, (fg, bg), Some(&name), true);
+                    (out.delete_presets, out.export_presets) = (list.delete, list.export);
+                    if let Some((gi, ii)) = list.picked {
+                        let p = &cx.gradients[gi].items[ii];
+                        stops = p.resolve(fg, bg).into_iter().map(|(at, c)| (at, [c[0], c[1], c[2]])).collect();
+                        name.clone_from(&p.name);
+                        selected = 0;
+                        ui.data_mut(|d| d.remove::<MapStopDrag>(cx.mem.with("gm-stop-drag")));
+                        // A preset replaces the gradient, Photoshop's settings with it.
+                        if let Some(o) = v.as_object_mut() {
+                            o.insert("source".into(), Value::Null);
+                        }
+                        changed = true;
+                        out.edit.add(Edit::discrete(true));
+                    }
+                });
+            });
+        });
+        ui.vertical(|ui| {
+            ui.add_space(18.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            out.ok = widgets::primary_button(ui, tl!("OK"), 88.0).clicked();
+            out.cancel = widgets::secondary_button(ui, tl!("Cancel"), 88.0).clicked();
+            out.edit.import_gradients =
+                widgets::secondary_button(ui, tl!("Import…"), 88.0).on_hover_text(tl!("Add the gradients in a .grd file to the presets")).clicked();
+            ui.add_space(12.0);
+            if widgets::secondary_button(ui, tl!("New"), 88.0).on_hover_text(tl!("Save this gradient as a preset")).clicked() {
+                let stops: Vec<Value> = stops.iter().map(|(t, c)| json!([round(*t, 0.001), adjust_params::hex(*c)])).collect();
+                let mut p = json!({"name": name.trim(), "stops": stops});
+                if let Some(g) = crate::gradient_ui::preset_list::selection(ui.ctx(), MAP_LIST).target_group() {
+                    p["group"] = json!(g);
+                }
+                out.new_preset = Some(p);
+            }
+        });
+    });
+    ui.add_space(8.0);
+    let caption = |ui: &mut egui::Ui, text: &str| {
+        ui.add_sized(vec2(78.0, 22.0), egui::Label::new(RichText::new(text).color(t.text_dim).size(12.0)));
+    };
+    ui.horizontal(|ui| {
+        caption(ui, tl!("Name:"));
+        let w = (ui.available_width() - 4.0).min(260.0);
+        let _ = widgets::text_field(ui, cx.mem.with("gm-name-field"), &mut name, tl!("Custom"), w, false).accessible_name(tl!("Name:"));
+    });
+    ui.horizontal(|ui| {
+        caption(ui, tl!("Smoothness:"));
+        let mut smooth = v.get("smoothness").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let r = widgets::value_field(ui, &mut smooth, 0.0..=100.0, "%", 70.0).accessible_name(tl!("Smoothness:"));
+        if r.changed() {
+            v["smoothness"] = json!(smooth.round());
+            if let Some(src) = v.get_mut("source").filter(|s| s.is_object()) {
+                src["smoothness"] = json!(smooth.round() / 100.0);
+            }
+        }
+        out.edit.add(Edit::of(&r));
+    });
+    ui.add_space(4.0);
+    let strip = gradient_map_strip(ui, &mut stops, cx, &mut selected, f32::INFINITY);
+    changed |= strip.changed;
+    out.edit.add(strip);
+    // Photoshop's Stops box: the selected stop's colour and location, and its delete button.
+    let mut location = None;
+    let mut remove = false;
+    let can_remove = stops.len() > 2;
+    egui::Frame::new().stroke(Stroke::new(1.0, t.card_border)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(tl!("Stops")).color(t.text_dim).size(12.0));
+        if let Some(s) = stops.get_mut(selected) {
+            ui.horizontal(|ui| {
+                label(ui, tl!("Color:"));
+                let r = color_button(ui, &mut s.1, tl!("Stop Color"));
+                changed |= r.changed;
+                out.edit.add(r);
+                ui.add_space(16.0);
+                label(ui, tl!("Location:"));
+                let mut loc = s.0 * 100.0;
+                let rl = widgets::value_field(ui, &mut loc, 0.0..=100.0, "%", 70.0).accessible_name(tl!("Location:"));
+                if rl.changed() {
+                    location = Some(loc / 100.0);
+                    changed = true;
+                }
+                out.edit.add(Edit::of(&rl));
+                ui.add_enabled_ui(can_remove, |ui| {
+                    remove = crate::icons::button(ui, "trash", 22.0, false, tl!("Remove stop")).clicked();
+                });
+            });
+        }
+    });
+    if let Some(loc) = location {
+        selected = move_map_stop(&mut stops, selected, loc).unwrap_or(0);
+    }
+    if remove && can_remove {
+        stops.remove(selected);
+        selected = selected.min(stops.len() - 1);
+        changed = true;
+        out.edit.add(Edit::discrete(true));
+    }
+    if changed {
+        write_stops(v, &stops);
+        out.edit.changed = true;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(selection, selected);
+        d.insert_temp(name_key, name);
+    });
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

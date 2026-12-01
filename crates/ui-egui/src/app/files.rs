@@ -651,6 +651,11 @@ impl PhotocraftApp {
     }
 
     fn saved_inner(&mut self, doc: DocId, revision: u64, path: &str, warnings: &[String], copy: bool, kind: SaveKind) {
+        // In the log too: the status line is easy to miss (user report, 2026-11-30: a Camera Raw
+        // filter left out of a PSD was said only there).
+        for w in warnings {
+            log::warn!("saving {path}: {w}");
+        }
         // Per-output Image Assets failures from the after-save hook, reported with this save (#11117).
         let mut asset_errors: Vec<String> = Vec::new();
         // The successful outputs and their folder, kept for the partial-failure status line.

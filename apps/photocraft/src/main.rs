@@ -340,6 +340,7 @@ fn write_start_marker(sentinel: &gpu_startup::SharedSentinel, plan: &gpu_startup
 }
 
 fn main() -> eframe::Result {
+    photocraft_ui_egui::startup::mark_process_start();
     // Before anything starts a thread: may re-execute this process with glibc tuned to return
     // the memory of closed documents (#8743).
     photocraft_engine::malloc_tuning::apply();
@@ -508,6 +509,7 @@ fn main() -> eframe::Result {
         "PhotoCraft",
         options,
         Box::new(move |cc| {
+            photocraft_ui_egui::startup::note("window and graphics device ready");
             created_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
             let automation = control.as_ref().map(|(_, _, workspace)| workspace.clone());
             let mut services = services::native(automation);
@@ -534,10 +536,16 @@ fn main() -> eframe::Result {
             #[cfg(not(target_os = "linux"))]
             let session = Session::new();
             PhotocraftApp::install_type_reset_hooks(&cc.egui_ctx);
+            photocraft_ui_egui::startup::note("session loaded");
             let mut app = PhotocraftApp::new(session, services);
+            photocraft_ui_egui::startup::note("app state made");
             app.min_frame_ms = uncapped.then_some(1000.0 / 240.0);
             app.integrated_titlebar = cfg!(target_os = "macos");
             app.custom_titlebar = custom_titlebar;
+            // The opening animation (Preferences › Interface; PHOTOCRAFT_NO_SPLASH for scripted runs).
+            if app.session.prefs().interface.opening_animation && std::env::var_os("PHOTOCRAFT_NO_SPLASH").is_none() {
+                app.splash = Some(photocraft_ui_egui::splash::Splash::default());
+            }
             // Only the title bar's free gap drags the window, never the menus (mac_window.rs).
             #[cfg(target_os = "macos")]
             mac_window::disable_native_title_drag();
@@ -563,6 +571,7 @@ fn main() -> eframe::Result {
                     }
                 }
             }
+            photocraft_ui_egui::startup::note("display profile read");
             // Preferences › Performance › Use Graphics Processor (and the GPU backend: `cpu`
             // composites on the CPU).
             let info = &mut app.perf.gpu_info;
@@ -599,6 +608,7 @@ fn main() -> eframe::Result {
                     && app.session.prefs().performance.effective_rendering_mode() != photocraft_engine::prefs::RenderingMode::Cpu
                 {
                     app.set_wgpu(rs);
+                    photocraft_ui_egui::startup::note("GPU canvas made");
                     app.start_compositor(&cc.egui_ctx);
                 } else {
                     // The window still draws with wgpu: record its errors instead of panicking,
@@ -724,6 +734,7 @@ fn main() -> eframe::Result {
             if let Some(w) = &app_dirs::current().warning {
                 photocraft_ui_egui::notices::post(&mut app, "Portable mode is off", vec![w.clone()], false, None);
             }
+            photocraft_ui_egui::startup::note("app created");
             Ok(Box::new(app))
         }),
     );

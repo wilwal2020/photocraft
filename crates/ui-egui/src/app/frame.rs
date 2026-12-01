@@ -54,6 +54,10 @@ impl PhotocraftApp {
         }
         self.last_frame_time = now;
         self.sync_views();
+        // Stars clicked in a prompt field's ▾ last frame: save them.
+        for p in crate::widgets::prompt_field::take_favorite_toggles(ctx) {
+            crate::dialog_memory::toggle_favorite_prompt(self, &p);
+        }
         // The Color panel and others set the tool colours directly: a targeted mask keeps greys.
         if self.session.tools.grey_for_mask() {
             ctx.request_repaint();
@@ -467,6 +471,16 @@ impl PhotocraftApp {
             // Block input without a backdrop: the worker may still be capturing the screen.
             egui::Modal::new(egui::Id::unique("screen-color-wait")).frame(egui::Frame::NONE).backdrop_color(egui::Color32::TRANSPARENT).show(&ctx, |_| {});
             ctx.set_cursor_icon(egui::CursorIcon::Wait);
+        }
+        // The opening animation plays on Home (`start_screen`). A launch that opens a file drops
+        // it rather than keep it for later, and so does leaving Home while it plays. (Before it
+        // begins, a pass without it is fine: the first passes lay Home out narrow, without it.)
+        let opening = !self.session.documents().is_empty() || !self.jobs.opens.is_empty();
+        if self.splash.as_ref().is_some_and(|s| opening || (s.started() && !s.drawn_in(ctx.cumulative_pass_nr()))) {
+            self.splash = None;
+        }
+        if self.frame <= 3 {
+            crate::startup::note(&format!("frame {} drawn", self.frame));
         }
         true
     }

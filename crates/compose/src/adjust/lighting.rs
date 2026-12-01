@@ -129,7 +129,7 @@ impl Prepared {
     pub fn stepped(&self, a: f32) -> f32 {
         let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         match self.s.steps {
-            n @ 2.. => (a * n as f32 + 0.5).floor() / n as f32,
+            n @ 1.. => (a * n as f32 + 0.5).floor() / n as f32,
             _ => a,
         }
     }

@@ -18,7 +18,6 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use photocraft_compose::gradient_fill as gf;
 use photocraft_doc::{Document, Fill, GradientStyle, Layer, LayerContent, LayerId};
 use photocraft_engine::gradient_fill_cmds as cmds;
-use photocraft_engine::presets::gradients as gradient_presets;
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
@@ -27,8 +26,7 @@ use crate::state::Tool;
 use crate::theme::Tokens;
 use crate::widgets;
 
-#[cfg(test)]
-mod editor_tests;
+pub(crate) mod preset_list;
 mod properties_panel;
 
 /// Id of the temporary layer previewing a new gradient while it is drawn.
@@ -73,9 +71,6 @@ pub struct LiveGradient {
     last_click: Option<(Grab, f64)>,
     /// Pending edit from the Properties panel's stops editor (previewed like a canvas drag).
     panel: Option<(LayerId, &'static str, Value)>,
-    /// Pending edit from the Gradient Editor window's current-gradient strip
-    /// (`gradient.presets.stop`, previewed the same way).
-    preset_stop: Option<Value>,
     /// Cached preview document by key.
     preview: Option<(u64, Arc<Document>)>,
     /// The reposition key (Space) is down this frame.
@@ -120,6 +115,12 @@ pub fn toggle_editor(app: &mut PhotocraftApp, ctx: &egui::Context, mode: EditorM
     app.gradient.editor_at = ctx.input(|i| i.pointer.interact_pos());
 }
 
+/// The pass the Gradient Editor window last opened in (a dialog on it takes its starting state
+/// anew at each opening).
+pub(crate) fn opened_pass(app: &PhotocraftApp) -> Option<u64> {
+    app.gradient.editor_opened
+}
+
 /// Space held this frame (the canvas sets it each frame, as for the Crop tool): a gradient being
 /// drawn moves as a whole instead of stretching.
 pub fn set_space(app: &mut PhotocraftApp, down: bool) {
@@ -134,7 +135,7 @@ pub fn drawing(app: &PhotocraftApp) -> bool {
 
 /// Whether an uncommitted gradient gesture must finish before applying a saved vector.
 pub(crate) fn editing(app: &PhotocraftApp) -> bool {
-    app.gradient.drag.is_some() || app.gradient.panel.is_some() || app.gradient.preset_stop.is_some()
+    app.gradient.drag.is_some() || app.gradient.panel.is_some()
 }
 
 /// Whether the Gradient tool is in its live (Gradient Fill layer) mode.
@@ -699,7 +700,7 @@ pub fn preset_swatch(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> bool {
     ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Outside);
     // Name the control for accessibility (and so tests and agents can find it).
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Gradient picker")));
-    resp.on_hover_text(tl!("Click to edit the gradient")).clicked()
+    resp.on_hover_text(tl!("Click to open the gradient presets")).clicked()
 }
 
 /// The selected layer when it is a gradient fill layer. Unlike [`active_gradient`] it does not
@@ -711,13 +712,11 @@ fn selected_gradient(app: &PhotocraftApp) -> Option<Layer> {
     Some(l.clone())
 }
 
-/// The Gradient Editor window, standing in for Photoshop's Gradient Editor: a popup that a click
-/// outside closes, with no title (user request: straight to the gradients). The presets fill
-/// what the window's height leaves; below them, a selected gradient fill layer gets a combined
-/// ramp (opacity above, colour below) with the selected stop's fields, and without one the same
-/// controls edit the tool's current gradient and offer saving it as a preset. Opened from the
-/// Properties panel it shows the presets alone ([`EditorMode::Presets`]), or a Gradient Map
-/// layer's gradient ([`EditorMode::Map`]).
+/// The gradient picker, standing in for Photoshop's: a popup that a click outside closes, with no
+/// title, holding only the presets ([`properties_panel::presets`]; user request, 2026-12-01: the
+/// stops are edited in the Properties panel). Opened on a Gradient Map layer
+/// ([`EditorMode::Map`]) it is Photoshop's Gradient Editor dialog instead
+/// (`adjust_editors::gradient_map_window`), with OK and Cancel.
 pub fn editor_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if !app.ui.panels.gradient_editor {
         return;
@@ -729,69 +728,33 @@ pub fn editor_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         app.ui.panels.gradient_editor = false;
         return;
     }
-    let mut show_panel = false;
-    // Resolved before the closure so `app` is borrowed only once inside it.
-    let layer = selected_gradient(app);
-    let id = egui::Id::unique("gradient-editor");
+    let map = matches!(mode, EditorMode::Map(_));
+    let id = egui::Id::unique(if map { "gradient-map-editor" } else { "gradient-editor" });
     let mut window = egui::Window::new(tl!("Gradient Editor"))
         .id(id)
-        .title_bar(false)
+        .title_bar(map)
         .collapsible(false)
         .resizable(true)
-        .default_width(330.0)
-        .default_height(if mode == EditorMode::Full { 470.0 } else { 300.0 })
-        .min_width(220.0)
-        .min_height(140.0);
+        .default_width(if map { 470.0 } else { 300.0 })
+        .default_height(if map { 560.0 } else { 340.0 })
+        .min_width(if map { 360.0 } else { 180.0 })
+        .min_height(if map { 360.0 } else { 120.0 });
     if let Some(at) = app.gradient.editor_at.take() {
         // Under the swatch that opened it, kept on the screen.
         let screen = ctx.content_rect();
-        let at = pos2(at.x.min(screen.right() - 340.0).max(screen.left()), (at.y + 14.0).min(screen.bottom() - 300.0).max(screen.top()));
+        let (w, h) = if map { (480.0, 570.0) } else { (310.0, 300.0) };
+        let at = pos2(at.x.min(screen.right() - w).max(screen.left()), (at.y + 14.0).min(screen.bottom() - h).max(screen.top()));
         window = window.current_pos(at);
     }
-    let shown = window.show(ctx, |ui| {
-        let bottom = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-            egui::Panel::bottom(egui::Id::unique(("gradient-editor-controls", name)))
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 6, ..Default::default() }))
-                .resizable(false)
-                .show_separator_line(false)
-                .show(ui, |ui| add(ui));
-        };
-        match mode {
-            EditorMode::Map(id) => {
-                egui::ScrollArea::vertical()
-                    .id_salt("gradient-editor-map")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| crate::adjust_editors::gradient_map_window(app, ui, id));
-                return;
-            }
-            EditorMode::Presets => {}
-            EditorMode::Full => match &layer {
-                Some(l) => bottom(ui, "layer", &mut |ui| properties_panel::editor(app, ui, l)),
-                None => bottom(ui, "tool", &mut |ui| {
-                    // Photoshop's editor edits the gradient the tool paints with, so with no
-                    // gradient fill layer around the strip edits the current gradient in place.
-                    preset_stops_editor(app, ui);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if widgets::secondary_button(ui, tl!("Save As Preset"), 0.0)
-                            .on_hover_text(tl!("Adds the current gradient to the Gradients panel"))
-                            .clicked()
-                        {
-                            let _ = app.run("gradient.presets.new", json!({}));
-                        }
-                        show_panel = widgets::secondary_button(ui, tl!("Gradients"), 0.0).clicked();
-                    });
-                }),
-            },
-        }
-        // The presets, as at the top of Photoshop's Gradient Editor, taking the rest of the height.
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| properties_panel::presets(app, ui));
+    let mut close = false;
+    let shown = window.show(ctx, |ui| match mode {
+        EditorMode::Map(id) => close = crate::adjust_editors::gradient_map_window(app, ui, id),
+        EditorMode::Full | EditorMode::Presets => properties_panel::presets(app, ui),
     });
-    if show_panel {
-        let _ = crate::preset_panels::menu(app, "window.panel.gradients", &Value::Null);
-    }
-    if let Some(rect) = shown.map(|s| s.response.rect)
-        && clicked_outside(app, ctx, rect, id)
+    // Photoshop's Gradient Editor is a dialog: OK or Cancel closes it, not a click outside.
+    if close
+        || !map
+            && shown.as_ref().map(|s| s.response.rect).is_some_and(|rect| clicked_outside(app, ctx, rect, id))
     {
         app.ui.panels.gradient_editor = false;
         app.gradient.editor_closed = Some(ctx.cumulative_pass_nr());
@@ -868,7 +831,6 @@ fn strip_key(app: &PhotocraftApp, sink: Sink) -> egui::Id {
     // Layer IDs can repeat in different documents. Tool presets belong to the session.
     let document = match sink {
         Sink::Layer(_) => app.session.active().map(|s| s.doc.id),
-        Sink::Preset => None,
     };
     sink.key().with(document)
 }
@@ -879,27 +841,23 @@ fn strip_key(app: &PhotocraftApp, sink: Sink) -> egui::Id {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sink {
     Layer(LayerId),
-    Preset,
 }
 
 impl Sink {
     fn fill(self, app: &PhotocraftApp) -> Option<Fill> {
         match self {
             Sink::Layer(id) => fill_of(app.session.active()?.doc.layer(id)?).cloned(),
-            Sink::Preset => preset_fill(app),
         }
     }
     /// Uniqueness for the drag state.
     fn key(self) -> egui::Id {
         match self {
             Sink::Layer(id) => egui::Id::unique(("gradient-stops-drag", id.0)),
-            Sink::Preset => egui::Id::unique(("gradient-stops-drag", "preset")),
         }
     }
     fn cmd(self) -> &'static str {
         match self {
             Sink::Layer(_) => cmds::STOP,
-            Sink::Preset => gradient_presets::STOP,
         }
     }
     /// Preset gradients keep midpoints at the centre (they are not stored), so only a layer's
@@ -909,61 +867,16 @@ impl Sink {
     }
     /// The edit params with the layer added (the preset grammar has no `layer`).
     fn params(self, mut p: Value) -> Value {
-        if let Sink::Layer(id) = self {
-            p["layer"] = json!(id.0);
-        }
+        let Sink::Layer(id) = self;
+        p["layer"] = json!(id.0);
         p
     }
 }
 
-/// The Gradient Editor window's no-layer mode: the strip edits the Gradient tool's current
-/// gradient in place (`gradient.presets.stop`), as Photoshop's editor edits the tool gradient.
-fn preset_stops_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    if let Some(f) = preset_fill(app) {
-        stops_editor_for(app, ui, Sink::Preset, f);
-    }
-}
-
-/// The current gradient as a fill for the strip (foreground/background resolved now, the preset's
-/// own opacity stops, empty = opaque, midpoints centred).
-fn preset_fill(app: &PhotocraftApp) -> Option<Fill> {
-    let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
-    let (cs, os) = app.session.presets.gradient.fill_stops(fg, bg);
-    Some(Fill::Gradient {
-        stops: cs,
-        angle: 0.0,
-        scale: 1.0,
-        style: GradientStyle::Linear,
-        reverse: false,
-        opacity_stops: os,
-        midpoints: Vec::new(),
-        offset: (0.0, 0.0),
-        dither: false,
-        align: true,
-        blend: Default::default(),
-        opacity_midpoints: Vec::new(),
-    })
-}
-
-/// Opens the Color Picker on the current gradient's colour stop `i`; OK runs
-/// `gradient.presets.stop` (one journal step).
-fn preset_stop_color(app: &mut PhotocraftApp, i: usize) {
-    let Some(f) = preset_fill(app) else { return };
-    let Fill::Gradient { stops, .. } = &f else { return };
-    let mut sorted = stops.clone();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let Some((_, c)) = sorted.get(i) else { return };
-    let r = c.to_rgb();
-    app.gradient.preset_stop = None;
-    crate::color_picker_ui::open_for_command(app, "Color Picker (Stop Color)", r, gradient_presets::STOP, json!({"action": "color", "index": i}));
-}
-
-/// Which stops a strip shows: both kinds on one ramp (the Gradient Editor window: opacity above,
-/// colour below), or one kind under its own bar (the Properties panel's Gradient and Opacity
-/// Controls, as in Photoshop).
+/// Which stops a strip shows: one kind under its own bar (the Properties panel's Gradient and
+/// Opacity Controls, as in Photoshop).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StripKind {
-    Both,
     Color,
     Opacity,
 }
@@ -974,13 +887,8 @@ fn selection_key(app: &PhotocraftApp, sink: Sink, kind: StripKind) -> egui::Id {
     if kind == StripKind::Opacity { key.with("selection-opacity") } else { key.with("selection") }
 }
 
-fn stops_editor_for(app: &mut PhotocraftApp, ui: &mut egui::Ui, sink: Sink, f: Fill) {
-    stops_editor_of(app, ui, sink, f, StripKind::Both);
-}
-
 fn stops_editor_of(app: &mut PhotocraftApp, ui: &mut egui::Ui, sink: Sink, f: Fill, kind: StripKind) {
     let key = match kind {
-        StripKind::Both => strip_key(app, sink),
         StripKind::Color => strip_key(app, sink).with("color"),
         StripKind::Opacity => strip_key(app, sink).with("opacity"),
     };
@@ -991,19 +899,14 @@ fn stops_editor_of(app: &mut PhotocraftApp, ui: &mut egui::Ui, sink: Sink, f: Fi
     }
     let pending = match sink {
         Sink::Layer(id) => app.gradient.panel.clone().filter(|(l, ..)| *l == id).map(|(_, _, p)| p),
-        Sink::Preset => app.gradient.preset_stop.clone(),
     };
     let colors = (app.session.tools.foreground, app.session.tools.background);
-    match stop_strip(ui, (key, selection_key), kind, &f, sink.midpoints(), pending.as_ref(), colors) {
+    match single_strip(ui, (key, selection_key), kind == StripKind::Opacity, &f, sink.midpoints(), pending.as_ref(), colors) {
         Some(StopAction::Preview(p)) => match sink {
             Sink::Layer(id) => app.gradient.panel = Some((id, cmds::STOP, sink.params(p))),
-            Sink::Preset => app.gradient.preset_stop = Some(p),
         },
         Some(StopAction::Commit(p)) => {
-            match sink {
-                Sink::Layer(_) => app.gradient.panel = None,
-                Sink::Preset => app.gradient.preset_stop = None,
-            }
+            app.gradient.panel = None;
             let selected = ui.data(|d| d.get_temp::<Marker>(selection_key));
             let selection = selection_after_edit(&f, &p, selected);
             if app.run(sink.cmd(), sink.params(p)).is_ok()
@@ -1014,14 +917,12 @@ fn stops_editor_of(app: &mut PhotocraftApp, ui: &mut egui::Ui, sink: Sink, f: Fi
         }
         Some(StopAction::Color(i)) => match sink {
             Sink::Layer(id) => edit_stop_color(app, id, i),
-            Sink::Preset => preset_stop_color(app, i),
         },
         None => {}
     }
     // A preset invalidates an in-progress numeric draft from the old stop list.
     let generation = ui.data(|d| d.get_temp::<u64>(selection_key.with("generation"))).unwrap_or_default();
     ui.push_id((selection_key, generation), |ui| match kind {
-        StripKind::Both => properties_panel::stop_fields(app, ui, sink),
         StripKind::Color => properties_panel::color_fields(app, ui, sink, selection_key),
         StripKind::Opacity => properties_panel::opacity_fields(app, ui, sink, selection_key),
     });
@@ -1059,172 +960,6 @@ fn selection_after_edit(f: &Fill, p: &Value, previous: Option<Marker>) -> Option
         _ => return previous,
     };
     Some(if opacity { Marker::Opacity(at) } else { Marker::Color(at) })
-}
-
-/// A ramp with its stop markers: drag a marker to move it (off the strip to delete it), click to
-/// select one, click elsewhere to add a stop, double-click a colour stop for the Color Picker.
-/// `keys` are the drag's and the selection's memory.
-fn stop_strip(
-    ui: &mut egui::Ui,
-    (key, selection_key): (egui::Id, egui::Id),
-    kind: StripKind,
-    f: &Fill,
-    midpoints: bool,
-    pending: Option<&Value>,
-    colors: ([f32; 4], [f32; 4]),
-) -> Option<StopAction> {
-    // The stops as committed: a drag edit (and the two-stop minimum) addresses these, not the
-    // pending preview, which may already leave the dragged stop out.
-    let Fill::Gradient { stops, opacity_stops, .. } = f else { return None };
-    let opacity_count = if opacity_stops.is_empty() { 2 } else { opacity_stops.len() };
-    if kind != StripKind::Both {
-        return single_strip(ui, (key, selection_key), kind == StripKind::Opacity, f, midpoints, pending, colors);
-    }
-    let t = Tokens::get(ui.ctx());
-    let w = ui.available_width().max(120.0);
-    let (outer, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click_and_drag());
-    // Name the strip for accessibility (and so tests and agents can find it).
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Gradient stops")));
-    let top = outer.top() + 16.0;
-    let bar = Rect::from_min_max(pos2(outer.left() + 8.0, top), pos2(outer.right() - 8.0, top + 24.0));
-    let x_of = |loc: f32| bar.left() + loc.clamp(0.0, 1.0) * bar.width();
-    let loc_of = |x: f32| ((x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
-    // The ramp being shown (with a pending drag's edit applied).
-    let (fg, bg) = colors;
-    let shown = pending.and_then(|p| cmds::apply_stop(f, p, fg, bg).ok()).unwrap_or_else(|| f.clone());
-    let mut track_fill = shown.clone();
-    if let Fill::Gradient { reverse, .. } = &mut track_fill {
-        // All markers address un-reversed positions; Reverse applies to the canvas output.
-        *reverse = false;
-    }
-    if let Some(ramp) = gf::Ramp::new(&track_fill) {
-        paint_ramp(ui.painter(), bar, |u| ramp.sample(u));
-    }
-    ui.painter().rect_stroke(bar, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Outside);
-    let (ss, os, mids) = match &shown {
-        Fill::Gradient { stops, opacity_stops, midpoints, .. } => (stops.clone(), opacity_stops.clone(), midpoints.clone()),
-        _ => (Vec::new(), Vec::new(), Vec::new()),
-    };
-    let mut sorted = ss.clone();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut ops: Vec<(f32, f32)> = if os.is_empty() { vec![(0.0, 1.0), (1.0, 1.0)] } else { os.clone() };
-    ops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let selected: Option<Marker> = ui.data(|d| d.get_temp(selection_key));
-    let dragging: Option<Marker> = ui.data(|d| d.get_temp(key));
-    // Markers.
-    let p = ui.painter();
-    for (i, (loc, c)) in sorted.iter().enumerate() {
-        let x = x_of(*loc);
-        let sel = dragging.or(selected) == Some(Marker::Color(i));
-        let tip = pos2(x, bar.bottom() + 1.0);
-        let body = Rect::from_center_size(pos2(x, bar.bottom() + 10.0), vec2(10.0, 10.0));
-        let rgb = c.to_rgb();
-        let color = c32([rgb[0], rgb[1], rgb[2], 1.0]);
-        p.add(egui::Shape::convex_polygon(
-            vec![tip, pos2(x + 5.0, body.top()), pos2(x - 5.0, body.top())],
-            if sel { t.accent } else { t.text_dim },
-            Stroke::NONE,
-        ));
-        p.rect_filled(body, 1.0, color);
-        p.rect_stroke(body, 1.0, Stroke::new(1.0, if sel { t.accent } else { t.text_dim }), StrokeKind::Outside);
-    }
-    if midpoints {
-        for i in 0..sorted.len().saturating_sub(1) {
-            let (a, b) = (sorted[i].0, sorted[i + 1].0);
-            if b - a > 1e-3 {
-                let m = mids.get(i).copied().unwrap_or(0.5);
-                let sel = dragging.or(selected) == Some(Marker::Mid(i));
-                diamond(p, pos2(x_of(a + (b - a) * m), bar.bottom() + 6.0), 3.0, if sel { t.accent } else { t.text_faint }, t.text_faint);
-            }
-        }
-    }
-    for (i, (loc, a)) in ops.iter().enumerate() {
-        let x = x_of(*loc);
-        let sel = dragging.or(selected) == Some(Marker::Opacity(i));
-        let y = bar.top() - 10.0;
-        let body = Rect::from_center_size(pos2(x, y), vec2(10.0, 10.0));
-        let color = Color32::from_gray((a.clamp(0.0, 1.0) * 255.0) as u8);
-        p.add(egui::Shape::convex_polygon(
-            vec![pos2(x, bar.top() - 1.0), pos2(x + 5.0, body.bottom()), pos2(x - 5.0, body.bottom())],
-            if sel { t.accent } else { t.text_dim },
-            Stroke::NONE,
-        ));
-        p.rect_filled(body, 1.0, color);
-        p.rect_stroke(body, 1.0, Stroke::new(1.0, if sel { t.accent } else { t.text_dim }), StrokeKind::Outside);
-    }
-    // Interaction.
-    let hit = |pos: Pos2| -> Option<Marker> {
-        if pos.y > bar.bottom() {
-            if let Some(i) = sorted.iter().position(|(l, _)| (x_of(*l) - pos.x).abs() <= 6.0 && pos.y >= bar.bottom() + 3.0) {
-                return Some(Marker::Color(i));
-            }
-            if !midpoints {
-                return None;
-            }
-            return (0..sorted.len().saturating_sub(1))
-                .find(|i| {
-                    let (a, b) = (sorted[*i].0, sorted[*i + 1].0);
-                    (x_of(a + (b - a) * mids.get(*i).copied().unwrap_or(0.5)) - pos.x).abs() <= 4.0 && b - a > 1e-3
-                })
-                .map(Marker::Mid);
-        }
-        if pos.y < bar.top() {
-            return ops.iter().position(|(l, _)| (x_of(*l) - pos.x).abs() <= 6.0).map(Marker::Opacity);
-        }
-        None
-    };
-    if resp.drag_started()
-        && let Some(pos) = ui.input(|i| i.pointer.press_origin())
-        && let Some(m) = hit(pos)
-    {
-        ui.data_mut(|d| d.insert_temp(key, m));
-        ui.data_mut(|d| d.insert_temp(selection_key, m));
-    }
-    let dragging: Option<Marker> = ui.data(|d| d.get_temp(key));
-    let mut preview = None;
-    if let (Some(m), Some(pos)) = (dragging, resp.interact_pointer_pos()) {
-        // Pulled off the bar, up or down, the stop is deleted (the preview shows it gone;
-        // dragging back cancels), while at least two of its kind remain.
-        let off = off_strip(pos, bar);
-        let loc = loc_of(pos.x);
-        let edit = match m {
-            Marker::Color(i) if off && stops.len() > 2 => json!({"action": "delete", "index": i}),
-            Marker::Color(i) => json!({"action": "move", "index": i, "location": loc}),
-            Marker::Opacity(i) if off && opacity_count > 2 => json!({"action": "delete", "kind": "opacity", "index": i}),
-            Marker::Opacity(i) => json!({"action": "move", "kind": "opacity", "index": i, "location": loc}),
-            Marker::Mid(i) => {
-                let (a, b) = (sorted.get(i).map_or(0.0, |s| s.0), sorted.get(i + 1).map_or(1.0, |s| s.0));
-                json!({"action": "midpoint", "index": i, "location": ((loc - a) / (b - a).max(1e-4)).clamp(0.05, 0.95)})
-            }
-        };
-        // The release frame counts too: its own last move decides whether the stop comes off.
-        if resp.dragged() || resp.drag_stopped() {
-            preview = Some(edit);
-        }
-    }
-    if resp.drag_stopped() {
-        ui.data_mut(|d| d.remove::<Marker>(key));
-        return preview.or_else(|| pending.cloned()).map(StopAction::Commit);
-    }
-    if resp.double_clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-        && let Some(Marker::Color(i)) = hit(pos)
-    {
-        ui.data_mut(|d| d.insert_temp(selection_key, Marker::Color(i)));
-        return Some(StopAction::Color(i));
-    }
-    if resp.clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        if let Some(marker) = hit(pos) {
-            ui.data_mut(|d| d.insert_temp(selection_key, marker));
-            return None;
-        }
-        let loc = loc_of(pos.x);
-        let p = if pos.y < bar.center().y { json!({"action": "add", "kind": "opacity", "location": loc}) } else { json!({"action": "add", "location": loc}) };
-        return Some(StopAction::Commit(p));
-    }
-    preview.map(StopAction::Preview)
 }
 
 /// One kind of stop under its own bar, Photoshop's Properties panel style: round markers below

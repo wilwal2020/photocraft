@@ -9,7 +9,7 @@ use serde_json::{Value as J, json};
 use super::{blend_options, from_hex, get_desc, int, rgbc, set, to_hex};
 
 pub(super) const CLASS: &str = "Adobe Camera Raw Filter";
-pub(super) const COMMAND: &str = "filter.cameraRaw";
+pub(crate) const COMMAND: &str = "filter.cameraRaw";
 const FILTER_ID: i32 = 2783;
 const TEMPLATE_KEY: &str = "__cameraRawPsd";
 const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
@@ -240,6 +240,31 @@ fn validate_splits(params: &J) -> Result<(), String> {
     Ok(())
 }
 
+/// PhotoCraft's rendering context, stored with the settings but not Camera Raw settings: the
+/// document's transfer curve, the preview scale and the grain seed. Photoshop has no place for
+/// them and doesn't need one (it knows the document's profile), so they never keep a filter out
+/// of a PSD (user report, 2026-11-30: every Camera Raw filter on an Adobe RGB document was
+/// dropped from the saved file over `encodingGamma`).
+const CONTEXT: &[&str] = &["encodingGamma", "pixelScale", "seed"];
+
+/// The settings in `params` that Photoshop's Camera Raw filter has no verified place for and that
+/// aren't at their defaults (Monochrome, the B&W mix, Shadow tint): a PSD shows the filter
+/// without them, and PhotoCraft restores them from the layer's XMP ([`crate::psd_roundtrip`]).
+pub(crate) fn unshown(params: &J) -> Vec<String> {
+    let Some(defaults) = default_params() else { return Vec::new() };
+    let Ok(typed) = serde_json::from_value::<CameraRaw>(params.clone()) else { return Vec::new() };
+    let Ok(J::Object(normalized)) = serde_json::to_value(typed) else { return Vec::new() };
+    normalized.into_iter().filter(|(k, v)| !supported_param(k) && !CONTEXT.contains(&k.as_str()) && defaults.get(k) != Some(v)).map(|(k, _)| k).collect()
+}
+
+/// What PhotoCraft reads back from the PSD entry `params` are written as, without the entry
+/// itself (the `__` keys): what a reopened file holds unless the filter was changed elsewhere.
+pub(crate) fn read_back(params: &J) -> Option<J> {
+    let mut p = import_params(&export_item(params).ok()?)?;
+    p.as_object_mut()?.retain(|k, _| !k.starts_with("__"));
+    Some(p)
+}
+
 fn supported_param(key: &str) -> bool {
     SCALARS.iter().any(|(p, _)| p.split('.').next() == Some(key))
         || ARRAYS.iter().any(|(p, _)| *p == key)
@@ -267,9 +292,11 @@ fn write_number(d: &mut Descriptor, key: &str, value: &J) -> Result<(), String> 
 pub(super) fn export_item(params: &J) -> Result<Descriptor, String> {
     let object = params.as_object().ok_or("Camera Raw parameters must be an object")?;
     let defaults = default_params().ok_or("cannot encode Camera Raw defaults")?;
+    // Settings PhotoCraft's Camera Raw has; a creative profile (`profile`) is one, kept out of
+    // the entry like the others Photoshop has no verified place for ([`unshown`]).
     for key in object.keys() {
-        if key != "layer" && !key.starts_with("__") && defaults.get(key).is_none() {
-            return Err(format!("Camera Raw setting `{key}` has no verified PSD mapping"));
+        if key != "layer" && key != "profile" && !key.starts_with("__") && defaults.get(key).is_none() {
+            return Err(format!("Camera Raw setting `{key}` is unknown"));
         }
     }
     for wheel in ["gradeShadows", "gradeMidtones", "gradeHighlights", "gradeGlobal"] {
@@ -314,11 +341,9 @@ pub(super) fn export_item(params: &J) -> Result<Descriptor, String> {
     let typed: CameraRaw = serde_json::from_value(params.clone()).map_err(|e| format!("bad Camera Raw parameters: {e}"))?;
     typed.validate()?;
     let normalized = serde_json::to_value(typed).map_err(|e| e.to_string())?;
-    for (key, value) in normalized.as_object().ok_or("cannot encode Camera Raw parameters")? {
-        if !supported_param(key) && defaults.get(key) != Some(value) {
-            return Err(format!("Camera Raw setting `{key}` has no verified PSD mapping"));
-        }
-    }
+    // Settings with no PSD place ([`unshown`]) and the rendering context ([`CONTEXT`]) are left
+    // out of the entry; the filter itself is always written.
+    normalized.as_object().ok_or("cannot encode Camera Raw parameters")?;
     validate_splits(&normalized)?;
     let mut d = get_desc(&item, "Fltr").cloned().ok_or("Camera Raw PSD template has no filter settings")?;
     let original = descriptor_params(&d).ok_or("unsupported Camera Raw processing version or settings")?;

@@ -87,6 +87,7 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
     layer_editor_in(app, ui, id, adj, false);
 }
 
+
 /// Whether layer `id` of the active document is a Gradient Map adjustment layer.
 pub fn is_gradient_map(app: &PhotocraftApp, id: LayerId) -> bool {
     app.session
@@ -95,33 +96,66 @@ pub fn is_gradient_map(app: &PhotocraftApp, id: LayerId) -> bool {
         .is_some_and(|l| matches!(l.content, photocraft_doc::LayerContent::Adjustment(Adjustment::GradientMap { .. })))
 }
 
-/// The Gradient Editor window on Gradient Map layer `id`: its whole gradient editor (presets,
-/// stops, the selected stop's colour and location), which the Properties panel opens it for.
-pub fn gradient_map_window(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId) {
+/// The Gradient Editor dialog on Gradient Map layer `id`, which its Properties swatch opens
+/// (`gradient_map::gradient_map_editor`). Each gesture is a history step as in the panel; Cancel
+/// puts back the gradient the dialog opened with (one more step), OK keeps the edits. Returns
+/// whether it closed.
+pub fn gradient_map_window(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId) -> bool {
     let Some(adj) = app.session.active().and_then(|s| s.doc.layer(id)).and_then(|l| match &l.content {
         photocraft_doc::LayerContent::Adjustment(a @ Adjustment::GradientMap { .. }) => Some(a.clone()),
         _ => None,
     }) else {
-        return;
+        return true;
     };
-    layer_editor_in(app, ui, id, &adj, true);
+    // The gradient as the dialog opened, kept for Cancel (taken anew at each opening).
+    let opened_key = layer_mem(id).with("gm-editor-opened");
+    let opening = crate::gradient_ui::opened_pass(app);
+    let original = match ui.data(|d| d.get_temp::<(Option<u64>, Value)>(opened_key)) {
+        Some((pass, v)) if pass == opening => v,
+        _ => {
+            let v = adjust_params::to_params(&adj);
+            ui.data_mut(|d| d.insert_temp(opened_key, (opening, v.clone())));
+            v
+        }
+    };
+    let (ok, cancel) = layer_editor_in(app, ui, id, &adj, true);
+    // Esc is Cancel, as in Photoshop's dialog (not while typing a name or a value).
+    let cancel = cancel || !ok && ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().text_edit_focused();
+    if cancel {
+        app.live_adjust = None;
+        if adjust_params::to_params(&adj) != original {
+            let mut p = original;
+            p["layer"] = json!(id.0);
+            if let Err(err) = app.run("layer.setAdjustment", p) {
+                app.ui.status = err;
+            }
+        }
+    }
+    let close = ok || cancel;
+    if close {
+        ui.data_mut(|d| d.remove::<(Option<u64>, Value)>(opened_key));
+    }
+    close
 }
 
-/// [`layer_editor`]; `window`: the Gradient Editor window's full Gradient Map editor rather than
-/// the Properties panel's compact one.
-fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &Adjustment, window: bool) {
+/// [`layer_editor`]; `window`: the Gradient Map's Gradient Editor dialog rather than the
+/// Properties panel's compact editor. Returns the dialog's OK and Cancel.
+fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &Adjustment, window: bool) -> (bool, bool) {
     let t = Tokens::get(ui.ctx());
     let kind = photocraft_engine::commands::adjustment_kind(adj);
     match adj {
-        Adjustment::ColorLookup { .. } => return crate::adjust_ui::color_lookup_editor(app, ui, id, adj),
+        Adjustment::ColorLookup { .. } => {
+            crate::adjust_ui::color_lookup_editor(app, ui, id, adj);
+            return (false, false);
+        }
         Adjustment::Invert => {
             ui.label(RichText::new(tl!("Invert has no settings.")).color(t.text_faint));
-            return;
+            return (false, false);
         }
         Adjustment::Unsupported { psd_key, .. } => {
             let template = "This adjustment ({key}) is kept as imported and can't be edited yet.";
             ui.label(RichText::new(crate::i18n::fmt(tl!(template), &[("key", psd_key)])).color(t.text_faint));
-            return;
+            return (false, false);
         }
         _ => {}
     }
@@ -150,7 +184,31 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
     if kind == "levels" {
         crate::layer_picker::controls(app, ui, id);
     }
-    let e = if kind == "gradientMap" && !window { super::gradient_map::gradient_map_compact(ui, &mut values, &cx) } else { editor(ui, kind, &mut values, &cx) };
+    let (mut ok, mut cancel) = (false, false);
+    let e = match (kind, window) {
+        ("gradientMap", false) => super::gradient_map::gradient_map_compact(ui, &mut values, &cx),
+        ("gradientMap", true) => {
+            let out = super::gradient_map::gradient_map_editor(ui, &mut values, &cx);
+            (ok, cancel) = (out.ok, out.cancel);
+            if let Some(p) = out.new_preset {
+                match app.run("gradient.presets.new", p) {
+                    Ok(r) => app.ui.status = crate::i18n::fmt(tl!("Saved the gradient as \"{name}\""), &[("name", r.get("name").and_then(Value::as_str).unwrap_or(""))]),
+                    Err(err) => {
+                        app.ui.status = err;
+                        app.ui.status_error = true;
+                    }
+                }
+            }
+            if out.delete_presets {
+                crate::gradient_ui::preset_list::delete_selected(app, ui.ctx(), super::gradient_map::MAP_LIST);
+            }
+            if out.export_presets {
+                crate::gradient_ui::preset_list::export_selected(app, ui.ctx(), super::gradient_map::MAP_LIST);
+            }
+            out.edit
+        }
+        _ => editor(ui, kind, &mut values, &cx),
+    };
     if e.open_gradient_editor {
         crate::gradient_ui::toggle_editor(app, ui.ctx(), crate::gradient_ui::EditorMode::Map(id));
     }
@@ -183,4 +241,5 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
         }
         app.live_adjust = None;
     }
+    (ok, cancel)
 }

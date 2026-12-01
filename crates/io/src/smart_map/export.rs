@@ -365,7 +365,18 @@ pub fn filter_fx(stack: &FilterStack, layer: &str, warnings: &mut Vec<String>) -
     let mut list = Vec::new();
     for f in &stack.filters {
         match item_for_filter(f) {
-            Ok(d) => list.push(Value::Descriptor(d)),
+            Ok(d) => {
+                if f.command == camera_raw::COMMAND
+                    && let unshown = camera_raw::unshown(&f.params)
+                    && !unshown.is_empty()
+                {
+                    warnings.push(format!(
+                        "layer \"{layer}\": Photoshop won't show the Camera Raw filter's {} (PhotoCraft keeps them)",
+                        unshown.join(", ")
+                    ));
+                }
+                list.push(Value::Descriptor(d));
+            }
             Err(e) => warnings.push(format!("layer \"{layer}\": smart filter {} was not written to PSD: {e}", f.command)),
         }
     }

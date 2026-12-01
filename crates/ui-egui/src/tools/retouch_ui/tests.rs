@@ -1453,3 +1453,18 @@ fn history_brush_options_bar_shows_source_name() {
     h.run_steps(4);
     h.get_by_label("The History Brush source was deleted: set a new source in the History panel");
 }
+
+/// LaMa's Match Texture (user report, 2026-11-28: it sometimes copied in a pattern): on by
+/// default and not sent; off sends `texture: false`, for LaMa only.
+#[test]
+fn match_texture_off_reaches_lamas_params() {
+    let mut o = crate::state::ToolOptions { remove_model: "lama".into(), ..Default::default() };
+    assert!(o.remove_texture);
+    assert!(remove_params(&o, true).get("texture").is_none());
+    o.remove_texture = false;
+    assert_eq!(remove_params(&o, true)["texture"], json!(false));
+    o.remove_model = "diffusion".into();
+    assert!(remove_params(&o, true).get("texture").is_none());
+    let old: crate::state::ToolOptions = serde_json::from_value(json!({"remove_quality": "high"})).unwrap();
+    assert!(old.remove_texture, "older preferences load with it on");
+}

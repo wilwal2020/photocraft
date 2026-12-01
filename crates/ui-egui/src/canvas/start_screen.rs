@@ -36,12 +36,25 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             render_start_rail(app, ui, rail_rect.width());
         });
 
-        // 2. Right Content Area (scrollable)
+        // 2. Right Content Area (scrollable). Hidden while the opening animation plays there (it
+        // has no backdrop of its own) and fading in as it goes.
+        let shown = app.splash.as_ref().map_or(1.0, |s| s.uncovered(ui.input(|i| i.time)));
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.multiply_opacity(shown);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 render_start_content(app, ui, &recent, content_rect.width());
             });
         });
+
+        // 3. The opening animation over the content area, once, as the app opens; the rail
+        // stays free to use. Drawn after the content, so on top of it.
+        let area = Rect::from_min_max(egui::pos2(content_x - 12.0, area.top() + 16.0), egui::pos2(area.right() - 16.0, area.bottom() - 16.0));
+        if let Some(splash) = app.splash.as_mut()
+            && !splash.frame(ui.painter(), area)
+        {
+            app.splash = None;
+            crate::startup::note("opening animation done");
+        }
     }
 }
 
@@ -161,6 +174,17 @@ fn render_start_rail(app: &mut PhotocraftApp, ui: &mut egui::Ui, rail_w: f32) {
     );
     if learn_resp.clicked() {
         crate::links::open(app, ui.ctx(), crate::links::TUTORIALS);
+    }
+
+    // 6. The opening animation on or off (user request, 2026-12-01; also Preferences ›
+    // Interface). Turning it off while it plays fades it out.
+    ui.add_space(14.0);
+    let mut on = app.session.prefs().interface.opening_animation;
+    if crate::widgets::checkbox(ui, &mut on, tl!("Opening animation")).on_hover_text(tl!("Play the short logo animation when PhotoCraft opens")).changed() {
+        app.session.prefs.edit(|p| p.interface.opening_animation = on);
+        if !on && let Some(s) = app.splash.as_mut() {
+            s.hurry(ui.input(|i| i.time));
+        }
     }
 
     // 5. Bottom pinned community links

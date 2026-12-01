@@ -557,6 +557,9 @@ fn shading_is_an_adjustment_layer_only() {
     assert!(s.execute("layer.newAdjustmentLayer.shading", json!({"depth": "deep"})).is_err());
     assert!(s.execute("layer.newAdjustmentLayer.shading", json!({"mood": "not a colour"})).is_err());
     assert!(crate::commands::find("image.adjustments.shading").is_none(), "no Image › Adjustments › Shading");
+    // Shading 2 replaces it on the menus (user request, 2026-11-29); the command stays.
+    assert!(crate::commands::find("layer.newAdjustmentLayer.shading").is_some_and(|c| c.menu.is_empty()));
+    assert!(crate::commands::find("layer.newAdjustmentLayer.shading2").is_some_and(|c| !c.menu.is_empty()));
     assert_eq!(crate::commands::adjustment_kind(&Adjustment::Shading(sh)), "shading");
 }
 

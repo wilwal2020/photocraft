@@ -154,6 +154,11 @@ fn every_adjustment_layer_edits_through_properties() {
                     drag(&mut h, Pos2::new(r.left() + 6.0, y), Pos2::new(r.left() + 60.0, y));
                 }
                 "gradientMap" => {
+                    // Reverse is in Properties (as in Photoshop), not the Gradient Editor window
+                    // the harness opened; close that first (Cancel adds no step).
+                    h.get_by_label("Cancel").click();
+                    h.run_steps(4);
+                    assert!(!h.state().ui.panels.gradient_editor, "{kind} {mode}: editor closed");
                     let r = label_rect(&h, "Reverse").unwrap_or_else(|| panic!("{kind} {mode}: Reverse"));
                     click(&mut h, r.center());
                 }
@@ -603,16 +608,20 @@ fn color_balance_properties_history_and_reset_like_photoshop() {
 }
 
 /// User request: a Gradient Map layer's Properties are Photoshop's simpler ones, the gradient
-/// (which opens the Gradient Editor window on the map's stops), Dither, Reverse and Method, each
-/// one history step; a click outside the window closes it, and the swatch opens it again.
+/// (which opens the Gradient Editor dialog on the map's stops), Dither, Reverse and Method, each
+/// one history step; Cancel closes the dialog (a click outside doesn't, as in Photoshop), and the
+/// swatch opens it again.
 #[test]
 fn the_gradient_map_panel_is_the_swatch_dither_reverse_and_method() {
     let mut h = app_harness("gradientMap", "rgb", 8);
     assert_eq!(h.state().gradient.editor, crate::gradient_ui::EditorMode::Map(layer(&h).0));
     assert_eq!(h.get_all_by_label("Gradient stops").count(), 1, "the stops are in the editor window only");
-    // A click outside the window (on the status bar) closes it.
+    // A click outside the dialog (on the status bar) leaves it open; Cancel closes it.
     click(&mut h, Pos2::new(700.0, 893.0));
-    assert!(!h.state().ui.panels.gradient_editor, "a click outside closed the editor");
+    assert!(h.state().ui.panels.gradient_editor, "a click outside left the dialog open");
+    h.get_by_label("Cancel").click();
+    h.run_steps(4);
+    assert!(!h.state().ui.panels.gradient_editor, "Cancel closed the dialog");
     assert!(h.query_by_label("Gradient stops").is_none(), "the panel shows no stops of its own");
     let steps = |h: &Harness<'_, PhotocraftApp>| h.state().session.active().unwrap().history.past_len();
     for (name, check) in [("Dither", 0usize), ("Reverse", 1)] {
@@ -635,7 +644,8 @@ fn render_the_gradient_map_panel() {
     let Ok(dir) = std::env::var("PHOTOCRAFT_SHOTS") else { return };
     let mut h = app_harness("gradientMap", "rgb", 8);
     h.render().unwrap().save(format!("{dir}/map_editor.png")).unwrap();
-    click(&mut h, Pos2::new(700.0, 893.0));
+    h.get_by_label("OK").click();
+    h.run_steps(4);
     h.render().unwrap().save(format!("{dir}/map_panel.png")).unwrap();
 }
 
@@ -949,21 +959,35 @@ fn gradient_map_picker_offers_the_gradient_library() {
     h.state_mut().session.presets.gradients = lib;
     h.run_steps(2);
     let steps = |h: &Harness<'_, PhotocraftApp>| h.state().session.active().unwrap().history.past_len();
-    for (name, want) in
-        [("Blue 03", vec![(0.0, [0x00, 0xb4, 0xd8]), (1.0, [0x03, 0x04, 0x5e])]), ("My Teal", vec![(0.0, [0x00, 0x80, 0x80]), (1.0, [0xff, 0xee, 0x00])])]
-    {
+    for (folder, name, want) in [
+        ("Blues", "Blue 03", vec![(0.0, [0x00, 0xb4, 0xd8]), (1.0, [0x03, 0x04, 0x5e])]),
+        ("Mine", "My Teal", vec![(0.0, [0x00, 0x80, 0x80]), (1.0, [0xff, 0xee, 0x00])]),
+    ] {
         let before = steps(&h);
-        // The picker sits right of its "Preset:" label.
-        let preset = label_rect(&h, "Preset:").expect("the preset picker");
-        click(&mut h, Pos2::new(preset.right() + 60.0, preset.center().y));
-        let item = h.query_by_label(name).unwrap_or_else(|| panic!("`{name}` in the picker")).rect();
-        click(&mut h, item.center());
-        h.run_steps(4);
+        pick_map_preset(&mut h, folder, name);
         assert_eq!(map_stops(&layer(&h).1), want, "{name}");
         assert_eq!(steps(&h), before + 1, "{name}: one history step");
     }
 }
 
+/// Click preset `name` in the Gradient Map dialog's list, opening its `folder` first if closed.
+fn pick_map_preset(h: &mut Harness<'_, PhotocraftApp>, folder: &str, name: &str) {
+    if h.query_by_label(name).is_none() {
+        h.get_by_label(folder).click();
+        h.run_steps(2);
+    }
+    let item = h.query_by_label(name).unwrap_or_else(|| panic!("`{name}` in the presets")).rect();
+    click(h, item.center());
+    h.run_steps(4);
+}
+
+/// Import… beside the Gradient Map dialog's presets.
+fn import_gradients_from_map_dialog(h: &mut Harness<'_, PhotocraftApp>) {
+    h.get_by_label("Import…").click();
+    h.run_steps(3);
+}
+
+/// The Image › Adjustments › Gradient Map dialog's picker menu: Import .GRD.
 fn import_gradients_from_picker(h: &mut Harness<'_, PhotocraftApp>) {
     let preset = label_rect(h, "Preset:").unwrap();
     click(h, Pos2::new(preset.right() + 60.0, preset.center().y));
@@ -993,17 +1017,13 @@ fn gradient_map_picker_imports_grd_without_editing_the_map() {
         assert!(matches!(request, crate::FileDialogRequest::Open { multiple: false, extensions: Some(ref exts), .. } if exts == &["grd"]));
         reply.send(Some(crate::FileDialogAnswer::Contents("My Gradients.GRD".into(), bytes.clone())));
     }));
-    import_gradients_from_picker(&mut h);
+    import_gradients_from_map_dialog(&mut h);
     assert_eq!(layer(&h), before, "import does not edit the adjustment");
     assert_eq!(h.state().session.active().unwrap().history.past_len(), history);
     assert_eq!(h.state().session.presets.gradient, tool);
     assert!(!h.state().ui.status_error);
     assert!(h.state().ui.status.contains("Imported 1 gradient"));
-    let preset = label_rect(&h, "Preset:").unwrap();
-    click(&mut h, Pos2::new(preset.right() + 60.0, preset.center().y));
-    h.get_by_label("My Gradients");
-    h.get_by_label("Imported Teal").click();
-    h.run_steps(3);
+    pick_map_preset(&mut h, "My Gradients", "Imported Teal");
     assert_eq!(map_stops(&layer(&h).1), vec![(0.0, [0, 128, 128]), (1.0, [255, 255, 0])]);
     assert_eq!(h.state().session.active().unwrap().history.past_len(), history + 1);
     h.state_mut().run("edit.undo", json!({})).unwrap();
@@ -1032,7 +1052,7 @@ fn gradient_map_picker_import_cancel_and_errors_preserve_state() {
         let history = h.state().session.active().unwrap().history.past_len();
         let error = answer.is_some();
         h.state_mut().services.file_dialog = Some(Box::new(move |_, _, reply| reply.send(answer.clone())));
-        import_gradients_from_picker(&mut h);
+        import_gradients_from_map_dialog(&mut h);
         assert_eq!(layer(&h), before);
         assert_eq!(h.state().session.presets.gradients, presets);
         assert_eq!(h.state().session.active().unwrap().history.past_len(), history);
@@ -1056,7 +1076,7 @@ fn gradient_map_dialog_import_preserves_pending_settings() {
     import_gradients_from_picker(&mut h);
     assert_eq!(h.state_mut().ui.dialog_mut(id).unwrap().fields, fields);
     assert!(!h.state().file_dialog_open());
-    assert!(!h.state().ui.status_error);
+    assert!(!h.state().ui.status_error, "{}", h.state().ui.status);
 }
 
 /// Document point (x, y) on screen in the app's first view.
@@ -1329,7 +1349,8 @@ fn gradient_map_stop_picker_closed_without_a_colour_changes_nothing() {
         h.get_by_label("Color Picker (Stop Color)").click();
         h.run_steps(3);
         assert_eq!(h.state().ui.dialogs.last().expect("the stop's Color Picker").fields["__label"], "Color Picker (Stop Color)");
-        h.get_by_label(button).click();
+        // The Color Picker's own, not the Gradient Editor's under it.
+        h.get_all_by_label(button).last().unwrap().click();
         h.run_steps(4);
         assert!(h.state().ui.dialogs.is_empty());
         assert_eq!(layer(&h).1, before, "{button}: the stops are untouched");
@@ -1562,5 +1583,48 @@ fn saving_a_preset_from_properties_stores_it() {
         assert!(h.query(field()).is_none(), "{kind}: the name field closed");
         // The row now shows the saved preset: Delete is offered only for one.
         assert!(h.query_by_label("Delete").is_some(), "{kind}: the row shows the saved preset");
+    }
+}
+
+/// Shading 2's panel (user request, 2026-11-29): no Clip to Layer Below, no notes or section
+/// headings, Protect Darks right under Protect Neutrals, and each colour square level with its
+/// slider's bar.
+#[test]
+fn shading_2_shows_its_controls_alone_with_the_colours_beside_their_bars() {
+    let h = app_harness("shading2", "rgb", 8);
+    for gone in [
+        "Clip to layer below",
+        "Paint the shadow on the layer mask; each colour picks its own shadow colour.",
+        "Brightness moves down the colour picker; Saturation moves sideways (+ richer, − greyer).",
+        "Shadow Light",
+        "Greys and Whites",
+        "Mood",
+        "Style",
+    ] {
+        assert!(label_rect(&h, gone).is_none(), "`{gone}` is still shown");
+    }
+    let labels: Vec<String> = h
+        .query_all(egui_kittest::kittest::by().include_labels())
+        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Label)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    assert!(!labels.iter().any(|l| l.starts_with("The path each colour") || l.starts_with("When the hue turns")), "curve notes: {labels:?}");
+    let slider = |name: &str| {
+        h.query_all_by_role(egui::accesskit::Role::Slider)
+            .rfind(|n| n.accesskit_node().label().as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} slider"))
+            .rect()
+    };
+    let (neutrals, darks) = (slider("Protect Neutrals"), slider("Protect Darks"));
+    assert!(darks.top() > neutrals.bottom() && darks.top() - neutrals.bottom() < 40.0, "Protect Darks right under Protect Neutrals: {neutrals:?} {darks:?}");
+    let wells: Vec<Rect> = h.query_all_by_role(egui::accesskit::Role::ColorWell).map(|n| n.rect()).collect();
+    for name in ["Ambient", "Mood Tint", "Terminator"] {
+        let bar = slider(name);
+        let well = wells
+            .iter()
+            .filter(|w| w.right() <= bar.left() && w.max.y > bar.min.y - 30.0 && w.min.y < bar.max.y + 30.0)
+            .min_by(|a, b| (a.center().y - bar.center().y).abs().total_cmp(&(b.center().y - bar.center().y).abs()))
+            .unwrap_or_else(|| panic!("no colour square beside {name}: {wells:?}"));
+        assert!((well.center().y - bar.center().y).abs() < 1.5, "{name}: square {well:?} level with the bar {bar:?}");
     }
 }

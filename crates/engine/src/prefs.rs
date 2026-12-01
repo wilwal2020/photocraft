@@ -397,6 +397,9 @@ pub struct Interface {
     pub notification_auto_hide: bool,
     /// Seconds a notice stays on screen before it hides itself (Auto Hide Notifications).
     pub notification_duration_seconds: u32,
+    /// Play the short opening animation (the icon assembling, under two seconds) when the app
+    /// starts. Read at launch.
+    pub opening_animation: bool,
 }
 
 impl Default for Interface {
@@ -427,6 +430,7 @@ impl Default for Interface {
             show_file_name_in_title: true,
             notification_auto_hide: true,
             notification_duration_seconds: 6,
+            opening_animation: true,
         }
     }
 }

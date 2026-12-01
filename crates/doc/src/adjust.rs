@@ -228,7 +228,7 @@ pub struct Shading {
     pub mood_amount: f32,
     /// How much near-black colours are left alone (0..=1).
     pub protect_darks: f32,
-    /// 0 or 1: smooth; 2..=8: the mask snaps to this many shadow tones (cel shading).
+    /// 0: smooth; 1..=8: the mask snaps to this many shadow tones (cel shading; 1 is one hard edge).
     pub steps: u32,
     /// How much chroma survives the darkening (0..=1): 0 dims it with the light (physical,
     /// C·L′/L), 0.5 is palette practice (C·√(L′/L)), 1 keeps it whole (graphic).
@@ -382,7 +382,7 @@ pub struct Lighting {
     pub glow_amount: f32,
     /// How much near-black colours (linework) are left alone (0..=1).
     pub protect_darks: f32,
-    /// 0 or 1: smooth; 2..=8: the mask snaps to this many light tones (cel shading).
+    /// 0: smooth; 1..=8: the mask snaps to this many light tones (cel shading; 1 is one hard edge).
     pub steps: u32,
     /// Gloss: a narrow, near-white shine at the very top of the light (hair, lips, plastic), in
     /// the light's colour; how strong (0..=1, 0 in older files) and how much of the top of the

@@ -142,7 +142,7 @@ impl AiModel {
 /// defaults). Without a prompt the fill is a removal: it starts from LaMa's fill
 /// ([`photocraft_ml::diffusion::Settings::for_removal`]); a prompt asks for something new, from noise.
 pub(crate) fn diffusion_settings(p: &Value) -> photocraft_ml::diffusion::Settings {
-    let text = |k: &str| p.get(k).and_then(Value::as_str).map(|s| s.chars().take(500).collect::<String>()).unwrap_or_default();
+    let text = |k: &str| p.get(k).and_then(Value::as_str).map(|s| s.chars().take(photocraft_ml::PROMPT_MAX_CHARS).collect::<String>()).unwrap_or_default();
     let s = photocraft_ml::diffusion::Settings { prompt: text("prompt"), negative: text("negativePrompt"), ..Default::default() };
     if s.prompt.trim().is_empty() { s.for_removal() } else { s }
 }
@@ -241,11 +241,14 @@ pub(crate) fn high_quality(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 /// Fill the hole of a [`Request`] with `model` (`read` gives the source's pixels), LaMa in its
-/// Quality mode when `high`; the device it ran on goes to `device`.
+/// Quality mode when `high`, and with its texture matched to the surroundings when `texture`
+/// (`photocraft_algo::detail`; off, LaMa's own fill as it drew it); the device it ran on goes to
+/// `device`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_with_model(
     model: AiModel,
     high: bool,
+    texture: bool,
     nano: photocraft_ml::gemini::Options,
     settings: &photocraft_ml::diffusion::Settings,
     req: &Request,
@@ -263,7 +266,10 @@ pub(crate) fn fill_with_model(
                 Ok(out)
             },
             ctl,
-            if high { &photocraft_ml::inpaint::LAMA_QUALITY } else { &photocraft_ml::inpaint::LAMA },
+            &photocraft_ml::inpaint::Options {
+                detail: texture,
+                ..if high { photocraft_ml::inpaint::LAMA_QUALITY } else { photocraft_ml::inpaint::LAMA }
+            },
         ),
         AiModel::Diffusion => photocraft_ml::diffusion::fill(req, read, settings, ctl).map(|(out, d)| {
             *device = Some(d);
@@ -302,12 +308,18 @@ pub(super) struct Plan {
     all_layers: bool,
     /// The fill goes to a new layer above the target instead of into it.
     new_layer: bool,
-    /// Whether the generative model fills the hole (Off for masks and channels).
+    /// The AI can't fill the target in place (a mask or channel, a layer without pixels, a locked
+    /// or empty one): it fills from the composite onto a layer of its own ([`own_layer_needed`]).
+    pub(super) composite_layer: bool,
+    /// Whether the generative model fills the hole (Off for masks and channels, except LaMa).
     pub(super) generative: Generative,
     /// Which model, and what the diffusion model is asked for.
     pub(super) model: AiModel,
     /// LaMa's Quality mode (`quality: "high"`).
     pub(super) high: bool,
+    /// LaMa's fill gets its surroundings' texture (`texture`, default on; user report: it
+    /// sometimes copied in a pattern that wasn't there).
+    pub(super) texture: bool,
     /// How Nano Banana is asked (`mark`, `area`).
     nano: photocraft_ml::gemini::Options,
     /// Nano Banana's layer shows everything it drew, not only the hole (`creative`).
@@ -418,10 +430,19 @@ pub(super) fn plan(s: &Session, p: &Value) -> Result<Plan> {
     }
     let window = area.inflate(sampling_margin(area).min(MAX_MARGIN)).intersect(&canvas);
     let close_loops = flag(p, "closeLoops", true);
-    let all_layers = flag(p, "sampleAllLayers", false) && targets_pixels(p);
-    // A mask or channel has no "above": the fill goes where the stroke went.
-    let new_layer = flag(p, "newLayer", false) && targets_pixels(p);
-    let generative = if targets_pixels(p) { mode } else { Generative::Off };
+    let sample_all = flag(p, "sampleAllLayers", false) && targets_pixels(p);
+    // The AI always works (user report: on a mask, or a layer without pixels, it refused or
+    // patched the mask, until an empty layer was clicked): where it can't fill the target in
+    // place, it fills what is visible onto a layer of its own.
+    // LaMa fills a mask or channel in place, from its own greys (user request, 2026-11-30); the
+    // models that draw a picture (Diffusion, Nano Banana) put it on a layer of their own.
+    let lama_in_place = !targets_pixels(p) && auto_fallback(mode, model).map_or(model, |_| AiModel::Lama) == AiModel::Lama;
+    let composite_layer =
+        mode != Generative::Off && ai_usable(model, mode) && !lama_in_place && own_layer_needed(&d.doc, id, p, window, sample_all);
+    let all_layers = sample_all || composite_layer;
+    // A mask or channel has no "above": the patch fill goes where the stroke went.
+    let new_layer = (flag(p, "newLayer", false) && targets_pixels(p)) || composite_layer;
+    let generative = if targets_pixels(p) || composite_layer || lama_in_place { mode } else { Generative::Off };
     // On without a usable model fails now, before the job starts.
     if generative == Generative::On
         && let Err(e) = model.availability()
@@ -436,14 +457,100 @@ pub(super) fn plan(s: &Session, p: &Value) -> Result<Plan> {
         close_loops,
         all_layers,
         new_layer,
+        composite_layer,
         generative,
         model,
         high,
+        texture: flag(p, "texture", true),
         nano,
         creative,
         edge,
         settings: diffusion_settings(p),
     })
+}
+
+/// Whether `paint.remove` with params `p` uses Generative AI (its Mode isn't Off and, for Auto, a
+/// model is installed): then it works on any target, filling what is visible onto a layer of its
+/// own where it can't fill the target in place. The UI lets such a stroke through where it would
+/// refuse or ask to rasterize.
+pub(super) fn ai_will_run(p: &Value) -> bool {
+    match (generative(p), AiModel::parse(p, CMD)) {
+        (Ok(mode), Ok(model)) => mode != Generative::Off && ai_usable(model, mode),
+        _ => false,
+    }
+}
+
+/// Why Auto falls back to LaMa: the diffusion model is missing, or Nano Banana has no key.
+fn auto_fallback(mode: Generative, model: AiModel) -> Option<MlError> {
+    if mode != Generative::Auto || model == AiModel::Lama {
+        return None;
+    }
+    match model.availability() {
+        Err(e @ (MlError::ModelMissing { .. } | MlError::RuntimeMissing { .. } | MlError::Unsupported | MlError::NotConfigured(_))) => Some(e),
+        _ => None,
+    }
+}
+
+/// Whether a generative fill will run: On, or Auto with the model (or LaMa, Auto's stand-in)
+/// installed.
+fn ai_usable(model: AiModel, mode: Generative) -> bool {
+    mode == Generative::On || model.availability().is_ok() || AiModel::Lama.availability().is_ok()
+}
+
+/// Whether the AI can't fill layer `id` in place and works from the composite onto a layer of its
+/// own: a mask or channel is targeted, the layer is gone, has no pixels (adjustment, fill, type,
+/// group), is locked, or (without Sample All Layers) has nothing in `window` to fill from.
+pub(super) fn own_layer_needed(doc: &Document, id: Option<LayerId>, p: &Value, window: Rect, sample_all: bool) -> bool {
+    if !targets_pixels(p) {
+        return true;
+    }
+    let Some(l) = id.and_then(|id| doc.layer(id)) else { return true };
+    let locks = doc.effective_locks(l.id);
+    if locks.pixels || locks.all {
+        return true;
+    }
+    let Some(surf) = l.surface() else { return true };
+    if sample_all {
+        return false;
+    }
+    let fmt = surf.format();
+    let Some(a) = alpha_index(&fmt) else { return false };
+    let img = Region::read(surf, window);
+    img.data.chunks_exact(img.ch.max(1)).all(|px| px.get(a).is_none_or(|v| *v <= 0.0))
+}
+
+/// Insert `layer`, made from the composite, above `anchor` where it shows as drawn: never clipped,
+/// above `anchor`'s whole clipping group (a layer slipped in under clipped ones would take their
+/// clipping), and outside any hidden group. Returns its id.
+pub(super) fn insert_composite_layer(doc: &mut Document, anchor: Option<LayerId>, mut layer: Layer) -> LayerId {
+    layer.clipped = false;
+    let id = layer.id;
+    // The outermost hidden group around the anchor, else the anchor itself.
+    let anchor = anchor.and_then(|a| {
+        let path = doc.path_of(a)?;
+        let hidden = (1..path.len()).find(|n| doc.layer_at(&path[..*n]).is_some_and(|g| !g.visible));
+        Some(hidden.and_then(|n| doc.layer_at(&path[..n]).map(|g| g.id)).unwrap_or(a))
+    });
+    let Some(path) = anchor.and_then(|a| doc.path_of(a)) else {
+        doc.layers.push(layer);
+        return id;
+    };
+    let Some((&k, parent)) = path.split_last() else {
+        doc.layers.push(layer);
+        return id;
+    };
+    let sib = if parent.is_empty() { Some(&mut doc.layers) } else { doc.layer_at_mut(parent).and_then(Layer::children_mut) };
+    match sib {
+        Some(sib) => {
+            let mut index = (k + 1).min(sib.len());
+            while sib.get(index).is_some_and(|above| above.clipped) {
+                index += 1;
+            }
+            sib.insert(index, layer);
+        }
+        None => doc.layers.push(layer),
+    }
+    id
 }
 
 /// The hole over the plan's window: the strokes' footprints, their enclosed areas and a margin,
@@ -548,7 +655,7 @@ type Removal = (Region, Vec<bool>, Filled, Option<Vec<Region>>);
 fn layerless_format(doc: &Document, plan: &Plan, p: &Value) -> Option<PixelFormat> {
     let own_layer = plan.new_layer || (plan.model == AiModel::NanoBanana && plan.generative != Generative::Off);
     let no_pixels = targets_pixels(p) && plan.id.is_some_and(|id| doc.layer(id).is_some_and(|l| l.surface().is_none()));
-    (own_layer && no_pixels).then(|| {
+    ((own_layer && no_pixels) || plan.composite_layer).then(|| {
         let base = doc.pixel_format();
         PixelFormat::new(base.mode, base.sample, true)
     })
@@ -581,12 +688,7 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
     }
     let mut note = None;
     let mut model = plan.model;
-    // Auto with the diffusion model missing, or Nano Banana without a key: LaMa, saying so.
-    if plan.generative == Generative::Auto
-        && model != AiModel::Lama
-        && let Err(e @ (MlError::ModelMissing { .. } | MlError::RuntimeMissing { .. } | MlError::Unsupported | MlError::NotConfigured(_))) =
-            model.availability()
-    {
+    if let Some(e) = auto_fallback(plan.generative, model) {
         note = Some(format!("{e}; used LaMa"));
         model = AiModel::Lama;
     }
@@ -616,7 +718,7 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
         let filled = ctx.stage(0.0, 1.0, message, |ctl| {
             fill_generative(doc, plan, p, &img, &hole, ctl, &mut |req, read, ctl| {
                 if model != AiModel::NanoBanana {
-                    return fill_with_model(model, plan.high, plan.nano, &plan.settings, req, read, ctl, &mut device);
+                    return fill_with_model(model, plan.high, plan.texture, plan.nano, &plan.settings, req, read, ctl, &mut device);
                 }
                 // Everything the model drew, for its own layer; the window stays as it is.
                 let pieces = photocraft_ml::gemini::generate(req, read, &plan.settings.prompt, plan.nano, ctl)?;
@@ -670,8 +772,9 @@ fn filled_json(v: &mut Value, filled: &Filled) {
 }
 
 /// The fill on a new layer above `id`: the hole's pixels (opaque where the source had no alpha),
-/// transparent elsewhere. Returns the damage and the new layer.
-fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole: &[bool]) -> Result<(Rect, LayerId)> {
+/// transparent elsewhere. A fill from the composite (`composite`) goes where it shows as drawn
+/// ([`insert_composite_layer`]). Returns the damage and the new layer.
+fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole: &[bool], composite: bool) -> Result<(Rect, LayerId)> {
     let base = doc.pixel_format();
     let fmt = PixelFormat::new(base.mode, base.sample, true);
     let n = fmt.channels();
@@ -693,6 +796,9 @@ fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole
     }
     let mut l = Layer::raster(result_layer_name(doc), fmt);
     crate::pixels_mut(&mut l)?.write_region(out.rect, &data);
+    if composite {
+        return Ok((out.rect, insert_composite_layer(doc, id, l)));
+    }
     // Above the sampled layer and in its clipping mask, like Layer via Copy.
     let nid = crate::layer_place::insert_new(doc, id, l, crate::layer_place::Place::Above);
     Ok((out.rect, nid))
@@ -772,7 +878,8 @@ pub(super) fn generated_layer(
         mask.surface.write_region(area, &shown);
     }
     l.mask = Some(crate::commands::mask_at_depth(mask, doc.depth)?);
-    let nid = doc.insert_above(id, l);
+    // What Nano Banana drew is the visible picture: it shows as drawn, never clipped.
+    let nid = insert_composite_layer(doc, id, l);
     Ok((damage.unwrap_or(win), nid))
 }
 
@@ -791,6 +898,7 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let p = p.clone();
     let id = plan.id;
     let new_layer = plan.new_layer;
+    let composite = plan.all_layers;
     let creative = plan.creative;
     let edge = plan.edge;
     crate::jobs::run(
@@ -823,7 +931,7 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if new_layer {
                 let (damage, nid) = s.edit(HISTORY, |doc, active| {
-                    let r = fill_to_new_layer(doc, id, &out, &hole)?;
+                    let r = fill_to_new_layer(doc, id, &out, &hole, composite)?;
                     *active = Some(r.1);
                     Ok(r)
                 })?;
@@ -844,3 +952,7 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "remove_new_layer_name_tests.rs"]
 mod remove_new_layer_name_tests;
+
+#[cfg(test)]
+#[path = "remove_own_layer_tests.rs"]
+mod remove_own_layer_tests;

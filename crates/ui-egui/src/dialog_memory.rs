@@ -16,8 +16,12 @@ const COLOR_RANGE: &str = "colorRange";
 const PROMPTS: &str = "recentPrompts";
 /// How many prompts the list keeps.
 pub const RECENT_PROMPTS: usize = 5;
-/// Longest prompt kept (the fields take 500 characters).
-const PROMPT_MAX_CHARS: usize = 500;
+/// Prompts starred as favourites, in the order they were starred (user request, 2026-11-28).
+const FAVORITE_PROMPTS: &str = "favoritePrompts";
+/// Most favourites kept.
+const FAVORITES_MAX: usize = 50;
+/// Longest prompt kept: what the fields take.
+const PROMPT_MAX_CHARS: usize = crate::widgets::prompt_field::PROMPT_LIMIT;
 /// The Home screen's Recent view: "grid" or "list" (user request, 2026-11-11: it was forgotten
 /// at every launch).
 const HOME_RECENT_VIEW: &str = "homeRecentView";
@@ -50,17 +54,60 @@ pub fn used_generative_fill(app: &mut PhotocraftApp, params: &Value) {
     }
 }
 
-/// The prompts last used (Generative Fill, the Remove tool), newest first, at most
-/// [`RECENT_PROMPTS`]. Whatever else a settings file holds there is left out.
+/// The prompts last used (Generative Fill, the Remove tool) that aren't favourites, newest first,
+/// at most [`RECENT_PROMPTS`]: a favourite is listed on its own and takes none of the five (user
+/// request, 2026-12-01). Whatever else a settings file holds there is left out.
 pub fn recent_prompts(app: &PhotocraftApp) -> Vec<String> {
+    let favorites = favorite_prompts(app);
     let saved = app.session.prefs().dialog_choices.get(PROMPTS).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
     for p in saved.iter().filter_map(Value::as_str).map(clean_prompt) {
-        if !p.is_empty() && !out.contains(&p) && out.len() < RECENT_PROMPTS {
+        if !p.is_empty() && !out.contains(&p) && !favorites.contains(&p) && out.len() < RECENT_PROMPTS {
             out.push(p);
         }
     }
     out
+}
+
+/// The prompts starred as favourites, in the order they were starred.
+pub fn favorite_prompts(app: &PhotocraftApp) -> Vec<String> {
+    let saved = app.session.prefs().dialog_choices.get(FAVORITE_PROMPTS).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for p in saved.iter().filter_map(Value::as_str).map(clean_prompt) {
+        if !p.is_empty() && !out.contains(&p) && out.len() < FAVORITES_MAX {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// What a prompt field's ▾ lists: the five recent prompts, then the favourites under them (user
+/// request, 2026-12-01).
+pub fn prompt_list(app: &PhotocraftApp) -> Vec<crate::widgets::prompt_field::ListedPrompt> {
+    use crate::widgets::prompt_field::ListedPrompt;
+    let recent = recent_prompts(app).into_iter().map(|text| ListedPrompt { text, favorite: false });
+    recent.chain(favorite_prompts(app).into_iter().map(|text| ListedPrompt { text, favorite: true })).collect()
+}
+
+/// Star or unstar `prompt` (its star in a prompt field's ▾ was clicked).
+pub fn toggle_favorite_prompt(app: &mut PhotocraftApp, prompt: &str) {
+    let p = clean_prompt(prompt);
+    if p.is_empty() {
+        return;
+    }
+    let mut list = favorite_prompts(app);
+    if list.contains(&p) {
+        list.retain(|q| *q != p);
+        set(app, FAVORITE_PROMPTS, json!(list));
+        // Back among the recent ones, newest, rather than gone from the list.
+        let mut recent = recent_prompts(app);
+        recent.insert(0, p);
+        recent.truncate(RECENT_PROMPTS);
+        set(app, PROMPTS, json!(recent));
+    } else if list.len() < FAVORITES_MAX {
+        list.push(p);
+        set(app, FAVORITE_PROMPTS, json!(list));
+    }
 }
 
 /// A prompt as the list keeps it: trimmed, on one line, at most [`PROMPT_MAX_CHARS`].
@@ -70,10 +117,11 @@ fn clean_prompt(p: &str) -> String {
 }
 
 /// After a generative run with `prompt`: put it first in the recent list (moved up if it was
-/// there already). An empty prompt (the model's own guess) is not kept.
+/// there already). An empty prompt (the model's own guess) is not kept, nor a favourite, which
+/// is listed already.
 pub fn remember_prompt(app: &mut PhotocraftApp, prompt: &str) {
     let p = clean_prompt(prompt);
-    if p.is_empty() {
+    if p.is_empty() || favorite_prompts(app).contains(&p) {
         return;
     }
     let mut list = recent_prompts(app);
@@ -264,6 +312,42 @@ mod tests {
 
     /// The prompts last used come back newest first, five at most, each once; empty ones aren't
     /// kept, and a settings file's junk is left out (user request, 2026-11-25).
+    #[test]
+    fn favourite_prompts_sit_under_the_five_recent_ones() {
+        let mut a = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        for p in ["a cat", "grass", "sea"] {
+            remember_prompt(&mut a, p);
+        }
+        toggle_favorite_prompt(&mut a, "a cat");
+        let listed = |a: &PhotocraftApp| prompt_list(a).into_iter().map(|p| (p.text, p.favorite)).collect::<Vec<_>>();
+        assert_eq!(listed(&a), [("sea".into(), false), ("grass".into(), false), ("a cat".into(), true)]);
+        // User request (2026-12-01): a favourite takes none of the five recent places.
+        for p in ["1", "2", "3", "4", "5"] {
+            remember_prompt(&mut a, p);
+        }
+        let all = listed(&a);
+        assert_eq!(all.len(), 6, "{all:?}");
+        assert_eq!(all[..5].iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["5", "4", "3", "2", "1"]);
+        assert_eq!(all[5], ("a cat".into(), true), "the favourite at the bottom");
+        // Using a favourite again leaves the five as they are.
+        remember_prompt(&mut a, "a cat");
+        assert_eq!(listed(&a), all);
+        // Unstarred, it comes back as the newest recent prompt.
+        toggle_favorite_prompt(&mut a, "a cat");
+        assert!(favorite_prompts(&a).is_empty());
+        assert_eq!(recent_prompts(&a), ["a cat", "5", "4", "3", "2"]);
+    }
+
+    /// User request (2026-12-01): a long prompt isn't cut at 500 characters.
+    #[test]
+    fn long_prompts_are_kept_whole() {
+        let mut a = app();
+        let long = "a detailed description of a fox-tail aperture logo, ".repeat(30);
+        assert!(long.trim().chars().count() > 1500);
+        remember_prompt(&mut a, &long);
+        assert_eq!(recent_prompts(&a)[0], long.trim());
+    }
+
     #[test]
     fn recent_prompts_keep_the_last_five_newest_first() {
         let mut a = app();

@@ -226,9 +226,21 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                                 // Wraps and grows with a long prompt; ▾ offers the ones last used
                                 // (user request, 2026-11-25).
                                 use crate::widgets::prompt_field::{Grow, prompt_field};
-                                let recent: Vec<String> =
-                                    f.get(RECENT_PROMPTS).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                                prompt_field(ui, ui.scope_id().with(("form-prompt", &k)), &mut s, "", 320.0, Grow::Tall, &recent).accessible_name(label(&k));
+                                use crate::widgets::prompt_field::ListedPrompt;
+                                let mut listed: Vec<ListedPrompt> = f
+                                    .get(RECENT_PROMPTS)
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| {
+                                                let text = v.get("text").and_then(Value::as_str)?.to_string();
+                                                Some(ListedPrompt { text, favorite: v.get("favorite").and_then(Value::as_bool).unwrap_or(false) })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                prompt_field(ui, ui.scope_id().with(("form-prompt", &k)), &mut s, "", 320.0, Grow::Tall, &mut listed).accessible_name(label(&k));
+                                f.insert(RECENT_PROMPTS.into(), listed_json(&listed));
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::TextEdit::singleline(&mut s).desired_width(260.0)).accessible_name(label(&k));
@@ -262,6 +274,11 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
         f.insert(crate::dialogs::BROWSE_FIELD.into(), json!(key));
     }
     camera_data(ui, f);
+}
+
+/// The prompt field's list as the dialog's shell field keeps it.
+fn listed_json(listed: &[crate::widgets::prompt_field::ListedPrompt]) -> Value {
+    Value::Array(listed.iter().map(|p| json!({"text": p.text, "favorite": p.favorite})).collect())
 }
 
 /// Batch's inactive Custom quality (#3956): shell state, never a command parameter.
@@ -554,7 +571,7 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
         "edit.generativeFill" => {
             let model = crate::dialog_memory::generative_model(app);
             let mut fields = json!({"prompt": "", "model": model});
-            fields[RECENT_PROMPTS] = json!(crate::dialog_memory::recent_prompts(app));
+            fields[RECENT_PROMPTS] = listed_json(&crate::dialog_memory::prompt_list(app));
             dialog(app, fields, json!({"model": crate::dialog_memory::generative_models()}))
         }
         "file.scripts.loadFilesIntoStack" => Some(Ok(json!({"dialog": crate::stack_dialog::open(app)}))),

@@ -234,7 +234,8 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
             remove_creative,
             remove_mask_expand,
             remove_mask_feather,
-            remove_quality
+            remove_quality,
+            remove_texture
         ),
         Tool::BackgroundEraser => reset!(bg_sampling, bg_limits, bg_tolerance, bg_protect_fg, bg_tolerance_control),
         Tool::ColorReplacement => reset!(cr_mode, cr_sampling, cr_limits, cr_tolerance, cr_anti_alias),

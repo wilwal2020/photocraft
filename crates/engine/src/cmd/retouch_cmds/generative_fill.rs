@@ -135,6 +135,7 @@ pub(super) fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
                 fill_with_model(
                     plan.model,
                     plan.high,
+                    true,
                     plan.nano,
                     &plan.settings,
                     &req,
@@ -162,7 +163,8 @@ pub(super) fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
             let (damage, id) = s.edit(label, |doc, active| {
                 let mut l = Layer::raster(name.clone(), fmt);
                 crate::pixels_mut(&mut l)?.write_region(region.rect, &region.data);
-                let id = doc.insert_above(above, l);
+                // Made from the composite: above the active layer where it shows as drawn.
+                let id = super::remove::insert_composite_layer(doc, above, l);
                 *active = Some(id);
                 Ok((region.rect, id))
             })?;

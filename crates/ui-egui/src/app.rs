@@ -236,6 +236,7 @@ impl PhotocraftApp {
             control_click: Default::default(),
             background_jobs: false,
             min_frame_ms: None,
+            splash: None,
             last_frame_start_ms: 0.0,
             frame_starts: [0.0; 2],
             slow_frame_logged: f64::NEG_INFINITY,

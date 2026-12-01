@@ -135,9 +135,10 @@ linework, hatching, screentones, scale, perspective and lighting. Where the area
 edge of the drawn picture, carry the scene on past it: draw no border line, frame edge or separate panel inside the \
 area.";
 
-/// The user's words for the fill, at most 500 characters, after `lead`; nothing when there are none.
+/// The user's words for the fill, at most [`crate::PROMPT_MAX_CHARS`], after `lead`; nothing when
+/// there are none.
 fn asked(extra: &str, lead: &str) -> String {
-    let extra: String = extra.trim().chars().take(500).collect();
+    let extra: String = extra.trim().chars().take(crate::PROMPT_MAX_CHARS).collect();
     if extra.is_empty() { String::new() } else { format!(" {lead} {extra}") }
 }
 
@@ -159,9 +160,9 @@ same framing, and leave none of the marker colour.{}",
     }
 }
 
-/// [`Intent::Prompt`]'s text: the user's words alone, at most 2000 characters.
+/// [`Intent::Prompt`]'s text: the user's words alone, at most [`crate::PROMPT_MAX_CHARS`].
 fn typed(extra: &str) -> String {
-    extra.trim().chars().take(2000).collect()
+    extra.trim().chars().take(crate::PROMPT_MAX_CHARS).collect()
 }
 
 /// How much of the page the model is sent.

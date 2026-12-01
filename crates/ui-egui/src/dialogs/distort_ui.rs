@@ -172,6 +172,13 @@ pub(crate) mod component_tests {
     }
 }
 
+/// Layer `id`'s Opacity × Fill in the active document now, for a warp's preview.
+pub(crate) fn live_opacity(app: &PhotocraftApp, id: LayerId) -> Option<f32> {
+    let l = app.session.active()?.doc.layer(id)?;
+    let o = l.opacity * l.fill_opacity;
+    o.is_finite().then_some(o)
+}
+
 /// The document with layer `id` hidden (what shows behind a live preview of that layer).
 pub(crate) fn without_layer(doc: &Document, id: LayerId) -> Arc<Document> {
     let mut d = doc.clone();
@@ -422,10 +429,10 @@ pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
 /// preview is (#5086). Its pins, planes and meshes are [`draw_overlay`], drawn over the guides.
 pub fn draw_content(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) {
     if let Some(p) = &app.distort.puppet {
-        crate::puppet_ui::draw_content(p, painter, xf);
+        crate::puppet_ui::draw_content(p, live_opacity(app, p.layer).unwrap_or(p.opacity), painter, xf);
     }
     if let Some(p) = &app.distort.perspective {
-        crate::perspective_ui::draw_content(p, painter, xf);
+        crate::perspective_ui::draw_content(p, live_opacity(app, p.layer).unwrap_or(p.opacity), painter, xf);
     }
     if let Some(v) = &app.distort.vanishing {
         crate::vp_ui::draw_content(v, painter, xf);

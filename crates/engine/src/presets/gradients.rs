@@ -686,6 +686,75 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"groups": s.presets.gradients.len()}))
 }
 
+/// `gradient.presets.exportGrd`.
+pub const EXPORT_GRD: &str = "gradient.presets.exportGrd";
+
+/// A preset as a Photoshop `.grd` gradient: colour stops (the live foreground and background
+/// colours kept as such) and transparency stops, midpoints centred.
+fn to_grd(g: &GradientPreset) -> photocraft_psd::grd::GrdGradient {
+    use photocraft_psd::grd::{GrdColor, GrdGradient, GrdStop};
+    let color = |c: StopColor| match c {
+        StopColor::Foreground => GrdColor::Foreground,
+        StopColor::Background => GrdColor::Background,
+        StopColor::Rgb(c) => GrdColor::Rgb(c),
+    };
+    let opacity = if g.opacity.is_empty() { vec![(0.0, 1.0, 0.5), (1.0, 1.0, 0.5)] } else { g.opacity.iter().map(|&(t, o)| (t, o, 0.5)).collect() };
+    GrdGradient {
+        name: g.name.clone(),
+        noise: false,
+        stops: g.stops.iter().map(|&(t, c)| GrdStop { location: t, midpoint: 0.5, color: color(c) }).collect(),
+        opacity,
+    }
+}
+
+/// Write gradient presets as a Photoshop `.grd`: the named `"presets"` (each `{"preset", "group"?}`)
+/// and every preset of the named `"groups"`, in library order without repeats; neither given, the
+/// whole library. With `"path"` the file is written there, else returned as base64 `"data"`.
+fn export_grd(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = |key: &str| -> Result<Option<Vec<Value>>> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(a)) => Ok(Some(a.clone())),
+            Some(v) => Err(bad(EXPORT_GRD, format!("`{key}` is a list, not {v}"))),
+        }
+    };
+    let (presets, groups) = (names("presets")?, names("groups")?);
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    if presets.is_none() && groups.is_none() {
+        chosen = s.presets.gradients.iter().enumerate().flat_map(|(gi, g)| (0..g.items.len()).map(move |ii| (gi, ii))).collect();
+    }
+    for v in groups.unwrap_or_default() {
+        let name = v.as_str().ok_or_else(|| bad(EXPORT_GRD, format!("a group is named by a string, not {v}")))?;
+        let gi = s.presets.gradients.iter().position(|g| g.name == name).ok_or_else(|| bad(EXPORT_GRD, format!("no gradient group \"{name}\"")))?;
+        chosen.extend((0..s.presets.gradients[gi].items.len()).map(|ii| (gi, ii)));
+    }
+    for v in presets.unwrap_or_default() {
+        let (name, group) = match &v {
+            Value::String(n) => (n.as_str(), None),
+            Value::Object(_) => (str_param(&v, "preset").ok_or_else(|| bad(EXPORT_GRD, "each of `presets` has a \"preset\" name"))?, str_param(&v, "group")),
+            _ => return Err(bad(EXPORT_GRD, format!("a preset is a name or {{\"preset\", \"group\"}}, not {v}"))),
+        };
+        chosen.push(find(&s.presets.gradients, name, group).ok_or_else(|| bad(EXPORT_GRD, format!("no gradient preset \"{name}\"")))?);
+    }
+    chosen.sort_unstable();
+    chosen.dedup();
+    if chosen.is_empty() {
+        return Err(bad(EXPORT_GRD, "no gradients to export"));
+    }
+    let grads: Vec<_> = chosen.iter().map(|&(gi, ii)| to_grd(&s.presets.gradients[gi].items[ii])).collect();
+    let bytes = photocraft_psd::grd::write(&grads);
+    let mut out = json!({"count": grads.len(), "bytes": bytes.len()});
+    match p.get("path") {
+        Some(v) => {
+            let path = v.as_str().filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(EXPORT_GRD, "`path` must be a non-empty string"))?;
+            crate::file_cmds::write_file(path, &bytes)?;
+            out["path"] = json!(path);
+        }
+        None => out["data"] = json!(photocraft_paint::tile::b64_encode(&bytes)),
+    }
+    Ok(out)
+}
+
 pub(crate) fn unique_group<T>(groups: &[Group<T>], base: &str) -> String {
     let taken = |n: &str| groups.iter().any(|g| g.name == n);
     if !taken(base) { base.to_string() } else { (1..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_default() }
@@ -758,6 +827,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             run: edit,
             journal: true,
+        },
+        CommandSpec {
+            id: EXPORT_GRD,
+            label: "Export Gradients",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"presets":[name|{"preset":name,"group":name?}]?,"groups":[name]? (neither: every gradient),"path":".grd file"? (else returned as base64 "data")} → {count, bytes, path?|data?}"##,
+            enabled: always,
+            run: export_grd,
+            journal: false,
         },
         CommandSpec {
             id: "gradient.presets.reset",

@@ -51,6 +51,7 @@ pub(crate) mod tabs;
 mod textures;
 pub(crate) use textures::canvas_texture_options;
 pub(super) mod tile_overlay;
+mod hover_diagnostic;
 pub mod tool_cursor;
 pub mod tool_feedback;
 mod tool_input;
@@ -2010,7 +2011,10 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
                     let b = &app.session.tools.brush;
                     photocraft_paint::brush::BrushSettings { angle: crate::brush_cursor::upright_angle(xf, b.angle), ..b.clone() }
                 });
-                let brush = upright.as_ref().unwrap_or(&app.session.tools.brush);
+                // The Remove Tool removes with its own hard round brush whatever brush is chosen,
+                // so its cursor is that circle (user report: a shaped tip's outline showed).
+                let remove = (tool == Tool::Remove).then(|| photocraft_engine::retouch_cmds::remove_brush(app.session.tools.brush.size));
+                let brush = remove.as_ref().or(upright.as_ref()).unwrap_or(&app.session.tools.brush);
                 let full = (brush.size / 2.0 * xf.zoom).max(1.0);
                 match cur.painting {
                     PaintingCursor::Standard => egui::CursorIcon::Default,
@@ -2503,6 +2507,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     }
     let bars_id = egui::Id::unique(("pc-canvas-bars-hover", idx));
     update_canvas_navigation(app, &mut view, CanvasNavigationInput { ctx: &ctx, response: &response, free_hover, wheel_owner, xf, ppp, idx, scroll_zone });
+    hover_diagnostic::check(app, &ctx, idx, rect, &response);
 
     // Pen pressure/tilt for this frame's tool events (mouse = 1.0), unless Preferences › Tools ›
     // Use Tablet Pressure is off; the pen's eraser end selects the Eraser.

@@ -1309,7 +1309,9 @@ fn build() -> Vec<CommandSpec> {
         v.push(CommandSpec {
             id: layer_id,
             label,
-            menu: &["Layer", "New Adjustment Layer"],
+            // The first Shading is off the menus (user request, 2026-11-29: Shading 2 replaces
+            // it); its command stays for scripts, and its layers in saved files still open.
+            menu: if kind == "shading" { &[] } else { &["Layer", "New Adjustment Layer"] },
             shortcut: None,
             params: Box::leak(format!(r#"{params} + {{{NEW_LAYER_PATH},"opacity":0..1=1,"name":str?=the adjustment's name + number,"mode":blend mode name="normal" (not Pass Through),"clipToPrevious":bool=false}}"#).into_boxed_str()),
             enabled: has_doc,

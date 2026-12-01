@@ -2,10 +2,11 @@
 //! Controls, each with its own stops), sharing the editor's stop interaction.
 
 use super::{
-    Color32, EditorMode, Fill, GradientStyle, Layer, LayerId, Marker, PhotocraftApp, Rect, Sense, Sink, StripKind, Stroke, StrokeKind, Tokens, c32, cmds,
-    edit_stop_color, fill_of, gf, json, paint_ramp, preset_stop_color, selection_after_edit, stops_editor_for, stops_editor_of, strip_key, toggle_editor, vec2,
-    widgets,
+    Color32, EditorMode, Fill, GradientStyle, Layer, LayerId, Marker, PhotocraftApp, Rect, Sense, Sink, StripKind, Stroke, StrokeKind, Tokens, cmds, fill_of, gf,
+    json, paint_ramp, selection_after_edit, stops_editor_of, toggle_editor, vec2, widgets,
 };
+#[cfg(test)]
+use super::strip_key;
 use crate::{icons, props_layout, theme};
 
 const STYLES: [(GradientStyle, &str); 5] = [
@@ -20,17 +21,6 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
     let document = app.session.active().map(|s| s.doc.id);
     ui.push_id(("gradient-properties", document, layer.id.0), |ui| {
         layer_controls(app, ui, layer);
-    });
-}
-
-/// The Gradient Editor window's controls for a selected gradient fill layer: the combined stops
-/// strip and the selected stop's fields (the presets fill the window above them).
-pub(super) fn editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
-    let document = app.session.active().map(|s| s.doc.id);
-    ui.push_id(("gradient-editor-layer", document, layer.id.0), |ui| {
-        if let Some(fill) = current_fill(app, layer.id) {
-            stops_editor_for(app, ui, Sink::Layer(layer.id), fill);
-        }
     });
 }
 
@@ -164,64 +154,91 @@ fn numeric_row(ui: &mut egui::Ui, id: &str, name: &str, current: f32, range: std
     .inner
 }
 
-/// The gradient presets by folder, as swatches: a click selects one (`gradient.presets.select`),
-/// which also puts it on the selected gradient fill layer, as in Photoshop's Gradient Editor.
-/// Folders start closed but the first; each keeps its state.
+/// The gradient presets as Photoshop's picker lists them ([`super::preset_list`]): a click selects
+/// one (`gradient.presets.select`), which also puts it on the selected gradient fill layer. Beside
+/// the list, as in Photoshop, the settings menu (New Gradient Preset…, Delete Selected, Import
+/// Gradients…, Export Selected Gradients…), New Gradient Preset (named in a popup; the selected
+/// gradient fill layer's gradient, else the tool's, into the selected group) and Delete Selected.
 pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
-    let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
+    const SALT: &str = "picker";
+    let colors = (app.session.tools.foreground, app.session.tools.background);
     let groups = app.session.presets.gradients.clone();
     let current = app.session.presets.gradient.name.clone();
-    let mut picked = None;
-    // Import…, as Photoshop's Gradient Editor has beside its presets (user request: there was no
-    // way to import gradients from here); the new group shows in the list below.
-    let mut import = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            import = widgets::secondary_button(ui, tl!("Import…"), 0.0).on_hover_text(tl!("Add the gradients in a .grd file to the presets")).clicked();
+    let mut list = super::preset_list::ListOut::default();
+    let (mut import, mut name_new) = (false, false);
+    let any = !super::preset_list::selection(ui.ctx(), SALT).is_empty();
+    let mut plus = None;
+    ui.horizontal_top(|ui| {
+        let size = vec2((ui.available_width() - 30.0).max(60.0), ui.available_height());
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            // The window's height is the user's: the presets take all of it.
+            egui::ScrollArea::vertical().id_salt("gradient-presets").auto_shrink([false, false]).show(ui, |ui| {
+                list = super::preset_list::show(ui, SALT, &groups, colors, Some(&current), false);
+            });
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let gear = icons::button(ui, "settings", 24.0, false, tl!("Gradient Preset Options"));
+            egui::Popup::menu(&gear).show(|ui| {
+                if ui.button(tl!("New Gradient Preset…")).clicked() {
+                    name_new = true;
+                    ui.close();
+                }
+                if ui.add_enabled(any, egui::Button::new(tl!("Delete Selected"))).clicked() {
+                    list.delete = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(tl!("Import Gradients…")).clicked() {
+                    import = true;
+                    ui.close();
+                }
+                if ui.add_enabled(any, egui::Button::new(tl!("Export Selected Gradients…"))).clicked() {
+                    list.export = true;
+                    ui.close();
+                }
+            });
+            plus = Some(icons::button(ui, "square-plus", 24.0, false, tl!("New Gradient Preset")));
+            ui.add_enabled_ui(any, |ui| {
+                let trash = icons::button(ui, "trash", 24.0, false, tl!("Delete Selected"));
+                trash.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Delete Selected")));
+                list.delete |= trash.clicked();
+            });
         });
     });
-    ui.add_space(2.0);
-    // The Gradient Editor window's height is the user's: the presets take all of it (user
-    // report: the window couldn't be made taller than a fixed list height).
-    egui::ScrollArea::vertical().id_salt("gradient-presets").auto_shrink([false, false]).show(ui, |ui| {
-        for (gi, g) in groups.iter().enumerate() {
-            egui::CollapsingHeader::new(egui::RichText::new(&g.name).color(t.text_dim)).id_salt(("gradient-preset-group", gi)).default_open(gi == 0).show(
-                ui,
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for item in &g.items {
-                            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::click());
-                            crate::preset_panels::paint_gradient(ui, r.shrink(1.0), &item.resolve(fg, bg));
-                            let selected = item.name == current;
-                            let stroke = if selected {
-                                egui::Stroke::new(2.0, t.accent)
-                            } else if resp.hovered() {
-                                egui::Stroke::new(1.0, t.text)
-                            } else {
-                                egui::Stroke::new(1.0, t.card_border)
-                            };
-                            ui.painter().rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
-                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &item.name));
-                            if resp.on_hover_text(&item.name).clicked() {
-                                picked = Some(item.name.clone());
-                            }
-                        }
-                    });
-                },
-            );
+    if let Some(plus) = plus {
+        if name_new {
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&plus));
         }
-    });
-    if let Some(name) = picked
-        && let Err(e) = app.run("gradient.presets.select", json!({"preset": name}))
+        // The selected gradient fill layer's gradient, else the tool's.
+        super::preset_list::new_preset_popup(app, &plus, SALT, |app| super::selected_gradient(app).and_then(|l| fill_of(&l).map(preset_params)).unwrap_or_else(|| json!({})));
+    }
+    if let Some((gi, ii)) = list.picked
+        && let Err(e) = app.run("gradient.presets.select", json!({"preset": groups[gi].items[ii].name, "group": groups[gi].name}))
     {
         app.ui.status = e;
         app.ui.status_error = true;
     }
+    if list.delete {
+        super::preset_list::delete_selected(app, ui.ctx(), SALT);
+    }
+    if list.export {
+        super::preset_list::export_selected(app, ui.ctx(), SALT);
+    }
     if import {
         crate::preset_files_ui::import_gradients_dialog(app);
     }
+}
+
+/// `gradient.presets.new`'s stops for a gradient fill.
+fn preset_params(f: &Fill) -> serde_json::Value {
+    let Fill::Gradient { stops, opacity_stops, .. } = f else { return json!({}) };
+    let hex = |c: [f32; 3]| format!("#{:02x}{:02x}{:02x}", (c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+    let mut p = json!({"stops": stops.iter().map(|(t, c)| { let c = c.to_rgb(); json!([t, hex([c[0], c[1], c[2]])]) }).collect::<Vec<_>>()});
+    if !opacity_stops.is_empty() {
+        p["transparency"] = json!(opacity_stops.iter().map(|(t, o)| json!([t, o * 100.0])).collect::<Vec<_>>());
+    }
+    p
 }
 
 /// Small procedural previews: no proprietary icon assets, colours follow the theme.
@@ -254,84 +271,6 @@ fn style_button(ui: &mut egui::Ui, style: GradientStyle, selected: bool, name: &
     ui.painter().rect_stroke(preview, 0.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, tl!(name)));
     response.on_hover_text(tl!(name))
-}
-
-pub(super) fn stop_fields(app: &mut PhotocraftApp, ui: &mut egui::Ui, sink: Sink) {
-    let Some(Fill::Gradient { mut stops, mut opacity_stops, midpoints, .. }) = sink.fill(app) else { return };
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if opacity_stops.is_empty() {
-        opacity_stops = vec![(0.0, 1.0), (1.0, 1.0)];
-    }
-    opacity_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let key = strip_key(app, sink).with("selection");
-    let selected = ui.data(|d| d.get_temp::<Marker>(key)).unwrap_or(Marker::Color(0));
-    let (index, location, count) = match selected {
-        Marker::Color(i) => {
-            let Some((location, color)) = stops.get(i) else {
-                ui.data_mut(|d| d.remove::<Marker>(key));
-                return;
-            };
-            ui.horizontal(|ui| {
-                row_label(ui, "Color");
-                let (rect, response) = ui.allocate_exact_size(vec2(88.0, 24.0), Sense::click());
-                let rgb = color.to_rgb();
-                ui.painter().rect_filled(rect.shrink(2.0), Tokens::get(ui.ctx()).radius_sm, c32([rgb[0], rgb[1], rgb[2], 1.0]));
-                ui.painter().rect_stroke(rect, Tokens::get(ui.ctx()).radius_sm, Stroke::new(1.0, Tokens::get(ui.ctx()).field_border), StrokeKind::Inside);
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Color")));
-                if response.on_hover_text(tl!("Color")).clicked() {
-                    match sink {
-                        Sink::Layer(id) => edit_stop_color(app, id, i),
-                        Sink::Preset => preset_stop_color(app, i),
-                    }
-                }
-            });
-            (i, *location, stops.len())
-        }
-        Marker::Opacity(i) => {
-            let Some((location, opacity)) = opacity_stops.get(i) else {
-                ui.data_mut(|d| d.remove::<Marker>(key));
-                return;
-            };
-            if let Some(value) = numeric_row(ui, &format!("opacity-{i}"), "Opacity", *opacity * 100.0, 0.0..=100.0, "%") {
-                let _ = app.run(sink.cmd(), sink.params(json!({"action": "opacity", "kind": "opacity", "index": i, "opacity": value})));
-            }
-            (i, *location, opacity_stops.len())
-        }
-        Marker::Mid(i) => {
-            if stops.get(i).is_none() || stops.get(i.saturating_add(1)).is_none() {
-                ui.data_mut(|d| d.remove::<Marker>(key));
-                return;
-            }
-            if let Some(value) = numeric_row(ui, &format!("midpoint-{i}"), "Midpoint", midpoints.get(i).copied().unwrap_or(0.5) * 100.0, 5.0..=95.0, "%") {
-                let _ = app.run(sink.cmd(), sink.params(json!({"action": "midpoint", "index": i, "location": value / 100.0})));
-            }
-            return;
-        }
-    };
-    let kind = if matches!(selected, Marker::Opacity(_)) { "opacity" } else { "color" };
-    if let Some(value) = numeric_row(ui, &format!("{kind}-location-{index}"), "Location", location * 100.0, 0.0..=100.0, "%") {
-        let p = sink.params(json!({"action": "move", "kind": kind, "index": index, "location": value / 100.0}));
-        let selection = sink.fill(app).and_then(|f| selection_after_edit(&f, &p, Some(selected)));
-        if app.run(sink.cmd(), p).is_ok() {
-            if let Some(marker) = selection {
-                ui.data_mut(|d| d.insert_temp(key, marker));
-            }
-            // Index belongs to the old ordering; render the remaining controls next frame.
-            return;
-        }
-    }
-    ui.horizontal(|ui| {
-        ui.add_space(72.0 + ui.spacing().item_spacing.x);
-        ui.add_enabled_ui(count > 2, |ui| {
-            let response = icons::button(ui, "trash", 24.0, false, "Delete");
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Delete")));
-            if response.clicked() {
-                let _ = app.run(sink.cmd(), sink.params(json!({"action": "delete", "kind": kind, "index": index})));
-                ui.data_mut(|d| d.remove::<Marker>(key));
-            }
-        });
-    });
-    ui.add_space(theme::ROW_GAP);
 }
 
 /// The selected marker of a single-kind strip, if it is still there.
@@ -507,7 +446,10 @@ mod tests {
         h.run_steps(3);
         let past = h.state().session.active().unwrap().history.past_len();
         assert!(h.query_by_label("Imported Teal").is_none());
-        h.get_by_label("Import…").click();
+        // Photoshop's settings menu beside the list.
+        h.get_by_label("Gradient Preset Options").click();
+        h.run_steps(2);
+        h.get_by_label("Import Gradients…").click();
         h.run_steps(4);
         assert!(!h.state().ui.status_error, "{}", h.state().ui.status);
         assert!(h.state().ui.status.contains("Imported 1 gradient"), "{}", h.state().ui.status);
@@ -520,6 +462,97 @@ mod tests {
         }
         h.get_by_label("Imported Teal");
         assert_eq!(h.state().session.active().unwrap().history.past_len(), past);
+    }
+
+    /// User request (2026-12-01): in the picker, groups and gradients are selected (several with
+    /// Ctrl), then deleted or exported as a .grd; + names a new preset, saved into the selected
+    /// group from the selected gradient fill layer.
+    #[test]
+    fn the_picker_selects_deletes_exports_and_makes_presets() {
+        use std::sync::{Arc, Mutex};
+        type Written = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        let written: Written = Arc::default();
+        let mut app = app();
+        let sink = written.clone();
+        app.services.write = Some(Box::new(move |path, bytes| {
+            sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+            Ok(())
+        }));
+        app.services.file_dialog = Some(Box::new(|request, _, reply| {
+            assert!(matches!(request, crate::FileDialogRequest::Save { ref suggested } if suggested.ends_with("Blues.grd")), "{request:?}");
+            reply.send(Some(crate::FileDialogAnswer::SaveTo("/out/Blues.grd".into())));
+        }));
+        let mut h = Harness::builder().with_size(vec2(700.0, 900.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                super::super::editor_window(app, &ctx);
+                app.poll_file_dialog(&ctx, None);
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, theme::ThemeKind::ProMedium);
+        h.state_mut().ui.panels.gradient_editor = true;
+        h.state_mut().gradient.editor = EditorMode::Presets;
+        h.run_steps(3);
+        let names = |h: &Harness<'_, PhotocraftApp>, g: usize| h.state().session.presets.gradients[g].items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let basics = names(&h, 0);
+        let current = h.state().session.presets.gradient.clone();
+
+        // Two gradients with Ctrl: selected, not used.
+        for n in &basics[1..3] {
+            h.get_by_label(n).click_modifiers(egui::Modifiers::COMMAND);
+            h.run_steps(2);
+        }
+        assert_eq!(h.state().session.presets.gradient, current, "a Ctrl-click only selects");
+        h.get_by_label("Delete Selected").click();
+        h.run_steps(3);
+        let mut left = basics.clone();
+        left.drain(1..3);
+        assert_eq!(names(&h, 0), left, "both deleted");
+
+        // A group: selected by a click on its row, exported through the settings menu.
+        let blues = h.state().session.presets.gradients[1].clone();
+        h.get_by_label(&blues.name).click();
+        h.run_steps(2);
+        h.get_by_label("Gradient Preset Options").click();
+        h.run_steps(2);
+        h.get_by_label("Export Selected Gradients…").click();
+        h.run_steps(4);
+        let files = written.lock().unwrap().clone();
+        assert_eq!(files.len(), 1, "{}", h.state().ui.status);
+        assert_eq!(files[0].0, "/out/Blues.grd");
+        let read = photocraft_psd::grd::parse(&files[0].1).unwrap();
+        assert_eq!(read.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), blues.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
+
+        // + names a new preset: the layer's gradient, in the selected group.
+        h.get_by_label("New Gradient Preset").click();
+        h.run_steps(3);
+        let name_field = |h: &Harness<'_, PhotocraftApp>| {
+            h.get_all_by_label("Gradient Name").find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput).expect("the name field").rect().center()
+        };
+        let at = name_field(&h);
+        h.hover_at(at);
+        h.run_steps(1);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run_steps(1);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(1);
+        h.event(egui::Event::Text("Red to Blue".into()));
+        h.run_steps(1);
+        h.get_all_by_label("OK").last().unwrap().click();
+        h.run_steps(3);
+        let group = h.state().session.presets.gradients.iter().find(|g| g.name == blues.name).unwrap().clone();
+        let made = group.items.iter().find(|i| i.name == "Red to Blue").unwrap_or_else(|| panic!("{:?} / {}", names(&h, 1), h.state().ui.status));
+        assert_eq!(made.stops.len(), 2);
+        assert_eq!(made.opacity.len(), 2, "the layer's transparency came along");
+
+        // The group itself, deleted from its right-click menu.
+        h.get_by_label(&blues.name).click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Delete Group").click();
+        h.run_steps(3);
+        assert!(h.state().session.presets.gradients.iter().all(|g| g.name != blues.name));
     }
 
     /// User request: the Presets swatch opens the Gradient Editor's presets alone, as Photoshop's

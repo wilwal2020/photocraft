@@ -322,7 +322,6 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Layer", "New Adjustment Layer"], "Selective Color…", None, "layer.newAdjustmentLayer.selectiveColor"),
     (&["Layer", "New Adjustment Layer"], "---", None, "---"),
     (&["Layer", "New Adjustment Layer"], "Grain…", None, "layer.newAdjustmentLayer.grain"),
-    (&["Layer", "New Adjustment Layer"], "Shading…", None, "layer.newAdjustmentLayer.shading"),
     (&["Layer", "New Adjustment Layer"], "Shading 2…", None, "layer.newAdjustmentLayer.shading2"),
     (&["Layer", "New Adjustment Layer"], "Lighting…", None, "layer.newAdjustmentLayer.lighting"),
     (&["Layer", "New Adjustment Layer"], "Chromatic Aberration…", None, "layer.newAdjustmentLayer.chromaticAberration"),

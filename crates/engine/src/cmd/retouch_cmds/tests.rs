@@ -2636,8 +2636,14 @@ fn remove_generative_mode_falls_back_to_the_patch_fill_without_the_model() {
     let err = s.execute("paint.remove", p.clone()).unwrap_err().to_string();
     assert!(err.contains("Generative AI is on, but") && err.contains("lama_fp32.onnx"), "{err}");
     assert_eq!(s.active().unwrap().history.past_len(), past);
-    // A mask target always gets the patch fill, so On doesn't stop it.
+    // On a mask, On works from what is visible onto a layer of its own (user report,
+    // 2026-11-28: it patched the mask instead), so without the model it refuses there too.
     s.execute("layer.layerMask.revealAll", json!({})).unwrap();
+    p["target"] = json!("mask");
+    let err = s.execute("paint.remove", p).unwrap_err().to_string();
+    assert!(err.contains("Generative AI is on, but"), "{err}");
+    // Auto without the model on a mask: the patch fill, on the mask, as before.
+    let mut p = stroke.clone();
     p["target"] = json!("mask");
     let r = s.execute("paint.remove", p).unwrap();
     assert_eq!(r["fill"], "patch", "{r}");

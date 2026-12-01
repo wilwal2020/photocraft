@@ -461,7 +461,7 @@ impl Prepared {
     pub fn stepped(&self, a: f32) -> f32 {
         let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         match self.s.steps {
-            n @ 2.. => (a * n as f32 + 0.5).floor() / n as f32,
+            n @ 1.. => (a * n as f32 + 0.5).floor() / n as f32,
             _ => a,
         }
     }
@@ -683,6 +683,11 @@ mod tests {
         assert_eq!(shade(skin, 0.2, &cel), skin);
         assert_eq!(shade(skin, 0.4, &cel), shade(skin, 0.6, &cel));
         assert_eq!(shade(skin, 0.8, &cel), shade(skin, 1.0, &s));
+        // One step is one hard edge (user report, 2026-11-29: Steps 1 was smooth): no shadow
+        // below half, full shadow above.
+        let hard = Shading { steps: 1, ..s.clone() };
+        assert_eq!(shade(skin, 0.4, &hard), skin);
+        assert_eq!(shade(skin, 0.6, &hard), shade(skin, 1.0, &s));
         // Mood: a Multiply-style tint toward its colour.
         let mood = shade([1.0; 3], 1.0, &Shading { depth: 0.0, ambient_amount: 0.0, mood: [0.5, 1.0, 1.0], mood_amount: 1.0, ..s.clone() });
         assert!((mood[0] - 0.5).abs() < 1e-3 && (mood[1] - 1.0).abs() < 1e-3, "{mood:?}");

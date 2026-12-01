@@ -42,7 +42,7 @@ use crate::blocks::{enum_of, get_desc, num};
 mod halftone_tests;
 
 #[path = "camera_raw_map.rs"]
-mod camera_raw;
+pub(crate) mod camera_raw;
 #[path = "displace_map.rs"]
 mod displace;
 #[path = "hue_sat_filter_map.rs"]

@@ -104,3 +104,26 @@ fn other_brushes_follow_show_crosshair_in_brush_tip() {
         assert!(centre_marked(&h), "{tool:?}: Show Crosshair on, the centre +");
     }
 }
+
+/// The Remove tool removes with a hard round brush whatever brush is chosen, so its cursor is that
+/// circle: a flattened, turned or soft tip doesn't change it (user report, 2026-11-28: the cursor
+/// showed the chosen tip's shape).
+#[test]
+fn remove_tool_cursor_is_the_hard_round_circle_whatever_the_brush() {
+    let shaped = |h: &mut Harness<'_, PhotocraftApp>| {
+        let b = &mut h.state_mut().session.tools.brush;
+        b.roundness = 0.3;
+        b.angle = 45.0;
+        b.hardness = 0.2;
+        h.event(egui::Event::PointerMoved(h.state().last_canvas_rect.center() + egui::vec2(1.0, 0.0)));
+        h.run_steps(3);
+    };
+    let mut remove = harness(Tool::Remove);
+    let round = cursor(&remove);
+    shaped(&mut remove);
+    assert_eq!(cursor(&remove), round, "the Remove cursor stays the round circle");
+    let mut brush = harness(Tool::Brush);
+    let before = cursor(&brush);
+    shaped(&mut brush);
+    assert_ne!(cursor(&brush), before, "the Brush's cursor follows its tip");
+}

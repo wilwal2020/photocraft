@@ -995,3 +995,36 @@ fn export_presets_survive_a_presets_json_round_trip() {
     assert_eq!(restored.presets.export_presets[0].name, "Web");
     assert_eq!(restored.presets.export_presets[0].settings.format, "jpg");
 }
+
+/// User request (2026-12-01): selected gradients and groups export as a Photoshop `.grd`, which
+/// imports back with the same stops (Foreground/Background kept live, transparency kept).
+#[test]
+fn gradients_export_as_grd_and_import_back() {
+    let mut s = Session::new();
+    let lib = s.presets.gradients.clone();
+    let blues = lib.iter().find(|g| g.name == "Blues").unwrap();
+    let basics = &lib[0];
+    let r = s.execute("gradient.presets.exportGrd", json!({"groups": ["Blues"], "presets": [{"preset": basics.items[1].name, "group": "Basics"}]})).unwrap();
+    assert_eq!(r["count"], blues.items.len() + 1);
+    let data = r["data"].as_str().unwrap().to_string();
+    s.execute("gradient.presets.importGrd", json!({"data": data, "group": "Back"})).unwrap();
+    let back = s.presets.gradients.iter().find(|g| g.name == "Back").unwrap().items.clone();
+    let want: Vec<_> = std::iter::once(&basics.items[1]).chain(&blues.items).collect();
+    assert_eq!(back.len(), want.len());
+    for (b, w) in back.iter().zip(want) {
+        assert_eq!(b.stops.len(), w.stops.len(), "{}", w.name);
+        for ((bt, bc), (wt, wc)) in b.stops.iter().zip(&w.stops) {
+            assert!((bt - wt).abs() < 1e-3, "{}", w.name);
+            match (bc, wc) {
+                (crate::presets::gradients::StopColor::Rgb(a), crate::presets::gradients::StopColor::Rgb(c)) => assert!(a.iter().zip(c).all(|(x, y)| (x - y).abs() < 0.01), "{}", w.name),
+                (a, c) => assert_eq!(a, c, "{}", w.name),
+            }
+        }
+        if !w.opacity.is_empty() {
+            assert_eq!(b.opacity.len(), w.opacity.len(), "{}", w.name);
+        }
+    }
+    // Nothing named, nothing found: errors rather than an empty file.
+    assert!(s.execute("gradient.presets.exportGrd", json!({"groups": ["Nope"]})).is_err());
+    assert!(s.execute("gradient.presets.exportGrd", json!({"presets": []})).is_err());
+}
