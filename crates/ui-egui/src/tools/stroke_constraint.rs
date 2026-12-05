@@ -163,7 +163,8 @@ pub fn draw_line_preview(
     if !(a.x.is_finite() && a.y.is_finite()) {
         return None;
     }
-    let radius = app.session.tools.brush.size / 2.0 * xf.zoom;
+    let size = crate::fill_tool_ui::line_size(app).unwrap_or(app.session.tools.brush.size);
+    let radius = size / 2.0 * xf.zoom;
     for (w, c) in [(2.5, Color32::from_black_alpha(120)), (1.0, Color32::from_white_alpha(230))] {
         for edge in stroke_edges(a, pointer, radius) {
             match edge.as_slice() {

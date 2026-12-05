@@ -105,6 +105,70 @@ fn dragging_a_brush_to_the_list_edge_scrolls_the_list() {
     h.run_steps(2);
 }
 
+/// User report: "why do my brushes like randomly move around … maybe its my pen misbehaving so
+/// when hovering over the brushes it clicks … maybe add a setting so you cant move a brush unless
+/// you are already clicked on it." With Move Brushes Only Once Selected on, a press and move on a
+/// brush that isn't selected drags nothing; once a click has selected it, it drags. Off, any
+/// brush drags.
+#[test]
+fn move_brushes_only_once_selected_needs_a_click_first() {
+    for locked in [false, true] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.session.edit_prefs(|p| {
+            p.general.auto_show_home_screen = false;
+            p.tools.brush_drag_needs_selection = locked;
+        });
+        app.ui.panels.brush_settings = false;
+        app.ui.panels.brushes = true;
+        app.ui.brushes_panel.collapsed.clear();
+        let name = app.session.tools.presets[1].name.clone();
+        assert_ne!(app.session.tools.current_preset.as_deref(), Some(name.as_str()), "the brush starts unselected");
+        let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).build_eframe(move |cc| {
+            PhotocraftApp::setup_context(&cc.egui_ctx, crate::theme::ThemeKind::ALL[0]);
+            app
+        });
+        h.run_steps(4);
+        let at = |h: &Harness<'_, PhotocraftApp>| h.get_by_role_and_label(Role::Button, &name).rect().center();
+        let press = |h: &mut Harness<'_, PhotocraftApp>, pos: egui::Pos2, pressed: bool| {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(1);
+        };
+        // Press, move sideways well past the drag threshold (up or down could reach the list's
+        // edges, where a drag scrolls it), see whether a drag began, let go over the canvas
+        // level with the brush (no drop target there, so nothing moves).
+        let drags = |h: &mut Harness<'_, PhotocraftApp>| {
+            let from = at(h);
+            h.hover_at(from);
+            h.run_steps(1);
+            press(h, from, true);
+            for k in 1..=4 {
+                h.event(egui::Event::PointerMoved(from - vec2(10.0 * k as f32, 0.0)));
+                h.run_steps(1);
+            }
+            let dragging = egui::DragAndDrop::has_payload_of_type::<BrushDrag>(&h.ctx);
+            let away = egui::pos2(300.0, from.y);
+            h.event(egui::Event::PointerMoved(away));
+            h.run_steps(1);
+            press(h, away, false);
+            h.run_steps(2);
+            dragging
+        };
+        let order: Vec<String> = h.state().session.tools.presets.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(drags(&mut h), !locked, "an unselected brush drags only with the setting off (locked: {locked})");
+        let after: Vec<String> = h.state().session.tools.presets.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(after, order, "nothing moved");
+        // A click selects it (and makes it the current brush); then it drags either way.
+        let click = at(&h);
+        h.hover_at(click);
+        h.run_steps(1);
+        press(&mut h, click, true);
+        press(&mut h, click, false);
+        h.run_steps(2);
+        assert_eq!(h.state().session.tools.current_preset.as_deref(), Some(name.as_str()), "the click picked the brush");
+        assert!(drags(&mut h), "a selected brush drags (locked: {locked})");
+    }
+}
+
 #[test]
 fn grid_columns_centre_whole_columns_past_the_indent() {
     // 6 × 44 + 5 × 3 = 279 of the 290 past a 4 pt indent: 5 spare on each side (rounded down).

@@ -339,6 +339,12 @@ fn write_start_marker(sentinel: &gpu_startup::SharedSentinel, plan: &gpu_startup
     }
 }
 
+/// The allocator on Windows: mimalloc instead of the system heap. The UI builds and frees many small values every
+/// frame, and the system heap's alloc and free took about 14 % of the UI thread (upstream #15493).
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> eframe::Result {
     photocraft_ui_egui::startup::mark_process_start();
     // Before anything starts a thread: may re-execute this process with glibc tuned to return

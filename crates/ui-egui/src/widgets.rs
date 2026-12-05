@@ -36,7 +36,7 @@ pub mod tone;
 mod units;
 
 pub use buttons::{
-    ButtonRole, DialogButton, button_height, button_width, check_box, check_box_fill, checkbox, compact_button, dialog_buttons, primary_button,
+    ButtonRole, DialogButton, button_height, button_width, cancel_button, check_box, check_box_fill, checkbox, compact_button, dialog_buttons, primary_button,
     secondary_button, toggle,
 };
 pub(crate) use color::color_swatch;
@@ -62,7 +62,7 @@ pub use fields::{
 pub use label_column::{LABEL_COLUMN_GAP, column_label, column_label_padded, label_column_width};
 pub(crate) use panel::body_margin;
 pub use panel::{
-    FOOTER_BAR, chevron_icon, drop_line, footer_height, hairline, panel_footer, panel_menu_button, pill_tab, section_label, style_spectrum_popup_menu, surface,
+    FOOTER_BAR, chevron_icon, drop_line, footer_height, hairline, panel_footer, panel_menu_button, pill_tab, section_label, style_spectrum_popup_menu, surface, surface_rounded,
     vline,
 };
 pub(crate) use scrub::scrub_label_within;

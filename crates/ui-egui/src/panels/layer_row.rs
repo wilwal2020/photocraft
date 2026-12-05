@@ -22,6 +22,9 @@ pub(super) struct RowSel {
     /// colour of its own shows it, as in Photoshop (user report: a coloured Photoshop group's
     /// groups came in uncoloured).
     pub(super) inherited_label: photocraft_doc::LabelColor,
+    /// The selection's fill is drawn by a highlight that slides under the rows (Preferences ›
+    /// Interface › Interaction Effects › Sliding Selection), not by the row.
+    pub(super) slid: bool,
 }
 
 /// The colour label a row shows: its own, else its nearest coloured group's.
@@ -353,7 +356,7 @@ pub(super) fn layer_row(
     if resp.hovered() {
         app.hover_layer = Some(l.id);
     }
-    paint_row_background(&painter, &t, shown_label(l.label, row.inherited_label), l.artboard().is_some(), rect, selected, is_hovered);
+    paint_row_background(&painter, &t, shown_label(l.label, row.inherited_label), l.artboard().is_some(), rect, selected, is_hovered, row.slid && row.selected);
     let mut x = rect.left() + 6.0;
     let eye_resp = eye_column(app, ui, l, row, rect, actions);
     // Everything but the thumbnails, the indentation and the name, so a narrow panel squeezes
@@ -512,21 +515,55 @@ struct RowCtx<'a> {
     masks: &'a crate::mask_thumbs_ui::MaskRects,
 }
 
+/// A selected row's fill: the theme's selected-row colour, or for the themes without one their
+/// own highlight, squared like the rows. Also the sliding highlight's shape.
+pub(super) fn selected_row_fill(t: &Tokens, rect: Rect) -> Vec<egui::Shape> {
+    if t.row_selected.a() > 0 {
+        vec![egui::Shape::rect_filled(rect, 0.0, t.row_selected)]
+    } else {
+        vec![egui::Shape::rect_filled(rect, 0.0, t.hover), egui::Shape::rect_stroke(rect, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside)]
+    }
+}
+
+/// An unselected row's fill under the pointer. Also what a selected row under the pointer shows
+/// while the sliding highlight is still on its way to it.
+pub(super) fn hovered_row_fill(t: &Tokens, rect: Rect) -> Vec<egui::Shape> {
+    vec![egui::Shape::rect_filled(rect, 0.0, t.hover.gamma_multiply(0.5)), egui::Shape::rect_filled(rect, 0.0, t.accent.gamma_multiply(0.12))]
+}
+
+/// The sliding highlight at `highlight`, and under it the hover fill of the selected row at
+/// `hovered` (the one the pointer is on) until the highlight has arrived there: the clicked row
+/// goes from its hover fill to the highlight with no bare moment between (user report: "hover
+/// (effect) - click (no effect) - right after (effect again)").
+pub(super) fn sliding_highlight(t: &Tokens, highlight: Rect, hovered: Option<Rect>) -> Vec<egui::Shape> {
+    let arrived = |h: Rect| (highlight.min - h.min).length() < 0.5 && (highlight.max - h.max).length() < 0.5;
+    let mut shapes = hovered.filter(|h| !arrived(*h)).map(|h| hovered_row_fill(t, h)).unwrap_or_default();
+    shapes.extend(selected_row_fill(t, highlight));
+    shapes
+}
+
 fn eye_cell(rect: Rect) -> Rect {
     Rect::from_min_max(rect.left_top(), pos2((rect.left() + EYE_COL_W).min(rect.right()), rect.bottom()))
 }
 
 /// The row's fill (selection / hover), the label colour behind the eye column and the pro dividers.
-fn paint_row_background(painter: &egui::Painter, t: &Tokens, shown: photocraft_doc::LabelColor, artboard: bool, rect: Rect, selected: bool, is_hovered: bool) {
-    if selected && t.row_selected.a() > 0 {
-        painter.rect_filled(rect, 0.0, t.row_selected);
+#[allow(clippy::too_many_arguments)]
+fn paint_row_background(
+    painter: &egui::Painter,
+    t: &Tokens,
+    shown: photocraft_doc::LabelColor,
+    artboard: bool,
+    rect: Rect,
+    selected: bool,
+    is_hovered: bool,
+    slid: bool,
+) {
+    if selected && slid {
+        // The sliding highlight under the rows is this row's fill.
     } else if selected {
-        // The themes without a selected-row colour keep their own highlight, squared like the rows.
-        painter.rect_filled(rect, 0.0, t.hover);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+        painter.extend(selected_row_fill(t, rect));
     } else if is_hovered {
-        painter.rect_filled(rect, 0.0, t.hover.gamma_multiply(0.5));
-        painter.rect_filled(rect, 0.0, t.accent.gamma_multiply(0.12));
+        painter.extend(hovered_row_fill(t, rect));
     }
     if artboard && !selected && !is_hovered {
         // A faint band behind a board's row, so where each board starts stands out in a long
@@ -944,5 +981,36 @@ mod clip_eye_tests {
         assert!(hidden.contains(&id(&g.children, 1)), "inside a group");
         assert!(!hidden.contains(&id(&layers, 4)), "clipped to a visible base");
         assert_eq!(hidden.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod sliding_highlight_tests {
+    use egui::{Rect, Shape, pos2, vec2};
+
+    use crate::theme::{ThemeKind, Tokens};
+
+    fn fills(shapes: &[Shape]) -> Vec<Rect> {
+        shapes.iter().filter_map(|s| if let Shape::Rect(r) = s { Some(r.rect) } else { None }).collect()
+    }
+
+    /// User report: "when clicking the hover effect disappears, so there is a moment where the
+    /// layer has no effect … hover(effect)-click(no effect)-right after(effect agian)". The
+    /// clicked row keeps its hover fill while the highlight glides to it, and drops it once the
+    /// highlight is there.
+    #[test]
+    fn a_clicked_row_keeps_its_hover_fill_until_the_highlight_arrives() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let row = Rect::from_min_size(pos2(0.0, 100.0), vec2(200.0, 36.0));
+            let on_its_way = row.translate(vec2(0.0, -60.0));
+            let gliding = fills(&super::sliding_highlight(&t, on_its_way, Some(row)));
+            assert!(gliding.contains(&row), "{kind:?}: the hovered row has a fill while the highlight is elsewhere");
+            assert!(gliding.contains(&on_its_way), "{kind:?}: and the highlight is drawn where it is");
+            let arrived = fills(&super::sliding_highlight(&t, row, Some(row)));
+            assert_eq!(arrived, fills(&super::selected_row_fill(&t, row)), "{kind:?}: once there, only the highlight");
+            let unhovered = fills(&super::sliding_highlight(&t, on_its_way, None));
+            assert!(!unhovered.contains(&row), "{kind:?}: a row the pointer isn't on waits bare for the highlight");
+        }
     }
 }

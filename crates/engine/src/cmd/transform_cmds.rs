@@ -219,11 +219,16 @@ pub(crate) fn move_gray_selected(
     if src.is_empty() {
         return Ok(out);
     }
-    let w = warp(&lifted, src)?;
+    lay_gray_over(&mut out, &warp(&lifted, src)?)?;
+    Ok(out)
+}
+
+/// Lay moved grey + alpha values `w` over the single-channel `out`.
+fn lay_gray_over(out: &mut Surface, w: &Surface) -> Result<()> {
     let b = w.content_bounds();
     if !b.is_empty() {
-        let moved = crate::allocation::read_region(&w, b, "compositing transformed mask pixels")?;
-        let under = crate::allocation::read_region(&out, b, "compositing transformed mask pixels")?;
+        let moved = crate::allocation::read_region(w, b, "compositing transformed mask pixels")?;
+        let under = crate::allocation::read_region(out, b, "compositing transformed mask pixels")?;
         let mut flat = crate::allocation::filled(under.len(), 0.0, "compositing transformed mask pixels")?;
         for (i, (p, u)) in moved.as_chunks::<2>().0.iter().zip(&under).enumerate() {
             flat[i] = p[0] * p[1] + u * (1.0 - p[1]);
@@ -231,7 +236,37 @@ pub(crate) fn move_gray_selected(
         out.try_write_region(b, &flat)?;
     }
     out.prune();
+    Ok(())
+}
+
+/// A lone mask or channel as Free Transform leaves it with the box at `quad`: the values
+/// [`split_gray_selected`] lifted, moved from `rect` to `quad` and laid over the `rest` it left,
+/// as the commit lays them. For a live preview of the whole document with the mask moved.
+pub fn place_lifted_gray(rest: &Surface, lifted: &Surface, rect: [f64; 4], quad: [[f64; 2]; 4], interpolation: &str) -> Result<Surface> {
+    let h = Homography::rect_to_quad(rect, quad).ok_or_else(|| bad("degenerate quad"))?;
+    let mut out = rest.clone();
+    let src = lifted.content_bounds();
+    if !src.is_empty() {
+        lay_gray_over(&mut out, &warp_surface(lifted, src, &h, Interp::parse(interpolation))?)?;
+    }
     Ok(out)
+}
+
+/// A layer's pixels as Free Transform leaves them with the box at `quad`: `lifted` (the whole
+/// layer, or the selected part) moved from `rect` to `quad` and laid over the `rest` the selection
+/// left, as the commit lays them. For a live preview of the whole document with the layer moved.
+pub fn place_lifted(rest: Option<&Surface>, lifted: &Surface, rect: [f64; 4], quad: [[f64; 2]; 4], interpolation: &str) -> Result<Surface> {
+    let h = Homography::rect_to_quad(rect, quad).ok_or_else(|| bad("degenerate quad"))?;
+    let src = lifted.content_bounds();
+    let moved = if src.is_empty() { Surface::new(lifted.format()) } else { warp_surface(lifted, src, &h, Interp::parse(interpolation))? };
+    Ok(match rest {
+        Some(rest) => {
+            let mut out = rest.clone();
+            composite_over(&mut out, &moved);
+            out
+        }
+        None => moved,
+    })
 }
 
 /// The surface Free Transform moves by itself when the params target one (`"target"`): an

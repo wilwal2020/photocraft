@@ -27,6 +27,7 @@ mod commit;
 mod cylinder;
 mod drag_modes;
 mod draw;
+mod exact;
 mod options_bar;
 mod pointer;
 mod preview;
@@ -54,6 +55,7 @@ use draw::scale_values;
 pub(crate) use draw::{Readout, live_readout, styled_frame};
 pub(crate) use draw::{carries_selection_of, moves_selection, selection_ants};
 pub use draw::{draw_content, draw_overlay};
+pub(crate) use exact::display_doc as exact_display_doc;
 #[cfg(test)]
 use draw::{front_vertices, handle_anchor};
 pub(crate) use options_bar::position_size_fields;
@@ -211,6 +213,9 @@ pub struct TransformPreview {
     other_texels: Option<OtherTexels>,
     /// A box over several layers (#6501): their composite, which `texture` holds.
     several: Option<Several>,
+    /// A Solid Color layer's own mask: the canvas shows the document with the mask moved
+    /// ([`exact`]).
+    exact: Option<exact::ExactMask>,
 }
 
 /// The moving pixels of a box over several layers ([`begin_several`]): the layers composited on

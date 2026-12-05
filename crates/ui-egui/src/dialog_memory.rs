@@ -14,8 +14,12 @@ const COLOR_RANGE: &str = "colorRange";
 /// Generative prompts last used, newest first (Edit › Generative Fill and the Remove tool share
 /// them; user request, 2026-11-25).
 const PROMPTS: &str = "recentPrompts";
-/// How many prompts the list keeps.
+/// How many prompts the list keeps unless set otherwise.
 pub const RECENT_PROMPTS: usize = 5;
+/// How many it keeps, as set in Generative Fill's dialog (user request, 2026-12-03).
+const RECENT_LIMIT: &str = "recentPromptsKept";
+/// Most it can be set to keep.
+pub const RECENT_PROMPTS_MAX: usize = 50;
 /// Prompts starred as favourites, in the order they were starred (user request, 2026-11-28).
 const FAVORITE_PROMPTS: &str = "favoritePrompts";
 /// Most favourites kept.
@@ -54,15 +58,51 @@ pub fn used_generative_fill(app: &mut PhotocraftApp, params: &Value) {
     }
 }
 
+/// How many recent prompts are kept: as set (0 keeps none), else [`RECENT_PROMPTS`].
+pub fn recent_limit(app: &PhotocraftApp) -> usize {
+    let saved = app.session.prefs().dialog_choices.get(RECENT_LIMIT).and_then(Value::as_u64);
+    saved.map_or(RECENT_PROMPTS, |n| usize::try_from(n).unwrap_or(RECENT_PROMPTS_MAX).min(RECENT_PROMPTS_MAX))
+}
+
+/// Keep `n` recent prompts from now on (at most [`RECENT_PROMPTS_MAX`]); a lower number drops the
+/// oldest ones at once. Favourites are never dropped.
+pub fn set_recent_limit(app: &mut PhotocraftApp, n: usize) {
+    let n = n.min(RECENT_PROMPTS_MAX);
+    if recent_limit(app) == n {
+        return;
+    }
+    set(app, RECENT_LIMIT, json!(n));
+    let kept = recent_prompts(app);
+    set(app, PROMPTS, json!(kept));
+}
+
+fn limit_request_id() -> egui::Id {
+    egui::Id::unique("recent-prompts-limit-request")
+}
+
+/// Ask for [`set_recent_limit`] from a dialog, which has no access to the preferences; the app
+/// applies it at its next frame ([`apply_recent_limit_request`]).
+pub fn request_recent_limit(ctx: &egui::Context, n: usize) {
+    ctx.data_mut(|d| d.insert_temp(limit_request_id(), n));
+}
+
+/// Apply what [`request_recent_limit`] asked for, if anything.
+pub fn apply_recent_limit_request(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if let Some(n) = ctx.data_mut(|d| d.remove_temp::<usize>(limit_request_id())) {
+        set_recent_limit(app, n);
+    }
+}
+
 /// The prompts last used (Generative Fill, the Remove tool) that aren't favourites, newest first,
-/// at most [`RECENT_PROMPTS`]: a favourite is listed on its own and takes none of the five (user
-/// request, 2026-12-01). Whatever else a settings file holds there is left out.
+/// at most [`recent_limit`]: a favourite is listed on its own and takes none of their places
+/// (user request, 2026-12-01). Whatever else a settings file holds there is left out.
 pub fn recent_prompts(app: &PhotocraftApp) -> Vec<String> {
+    let limit = recent_limit(app);
     let favorites = favorite_prompts(app);
     let saved = app.session.prefs().dialog_choices.get(PROMPTS).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
     for p in saved.iter().filter_map(Value::as_str).map(clean_prompt) {
-        if !p.is_empty() && !out.contains(&p) && !favorites.contains(&p) && out.len() < RECENT_PROMPTS {
+        if !p.is_empty() && !out.contains(&p) && !favorites.contains(&p) && out.len() < limit {
             out.push(p);
         }
     }
@@ -81,7 +121,7 @@ pub fn favorite_prompts(app: &PhotocraftApp) -> Vec<String> {
     out
 }
 
-/// What a prompt field's ▾ lists: the five recent prompts, then the favourites under them (user
+/// What a prompt field's ▾ lists: the recent prompts, then the favourites under them (user
 /// request, 2026-12-01).
 pub fn prompt_list(app: &PhotocraftApp) -> Vec<crate::widgets::prompt_field::ListedPrompt> {
     use crate::widgets::prompt_field::ListedPrompt;
@@ -102,7 +142,7 @@ pub fn toggle_favorite_prompt(app: &mut PhotocraftApp, prompt: &str) {
         // Back among the recent ones, newest, rather than gone from the list.
         let mut recent = recent_prompts(app);
         recent.insert(0, p);
-        recent.truncate(RECENT_PROMPTS);
+        recent.truncate(recent_limit(app));
         set(app, PROMPTS, json!(recent));
     } else if list.len() < FAVORITES_MAX {
         list.push(p);
@@ -130,7 +170,7 @@ pub fn remember_prompt(app: &mut PhotocraftApp, prompt: &str) {
     }
     list.retain(|q| *q != p);
     list.insert(0, p);
-    list.truncate(RECENT_PROMPTS);
+    list.truncate(recent_limit(app));
     set(app, PROMPTS, json!(list));
 }
 
@@ -339,6 +379,39 @@ mod tests {
     }
 
     /// User request (2026-12-01): a long prompt isn't cut at 500 characters.
+    #[test]
+    fn the_number_of_recent_prompts_kept_can_be_set() {
+        let mut a = app();
+        assert_eq!(recent_limit(&a), RECENT_PROMPTS);
+        set_recent_limit(&mut a, 8);
+        for i in 0..10 {
+            remember_prompt(&mut a, &format!("p{i}"));
+        }
+        assert_eq!(recent_prompts(&a), ["p9", "p8", "p7", "p6", "p5", "p4", "p3", "p2"]);
+        // Fewer drops the oldest at once; a favourite stays whatever the number.
+        toggle_favorite_prompt(&mut a, "p2");
+        set_recent_limit(&mut a, 2);
+        assert_eq!(recent_prompts(&a), ["p9", "p8"]);
+        assert_eq!(favorite_prompts(&a), ["p2"]);
+        set_recent_limit(&mut a, 5);
+        assert_eq!(recent_prompts(&a), ["p9", "p8"]);
+        // None kept at 0; out-of-range settings are capped.
+        set_recent_limit(&mut a, 0);
+        remember_prompt(&mut a, "new");
+        assert!(recent_prompts(&a).is_empty());
+        set_recent_limit(&mut a, 10_000);
+        assert_eq!(recent_limit(&a), RECENT_PROMPTS_MAX);
+        a.session.prefs.edit(|p| p.dialog_choices = json!({"recentPromptsKept": "lots"}));
+        assert_eq!(recent_limit(&a), RECENT_PROMPTS);
+        // It survives a restart (it lives in the preferences) and comes from the dialog.
+        let ctx = egui::Context::default();
+        request_recent_limit(&ctx, 3);
+        apply_recent_limit_request(&mut a, &ctx);
+        assert_eq!(recent_limit(&a), 3);
+        apply_recent_limit_request(&mut a, &ctx);
+        assert_eq!(recent_limit(&a), 3);
+    }
+
     #[test]
     fn long_prompts_are_kept_whole() {
         let mut a = app();

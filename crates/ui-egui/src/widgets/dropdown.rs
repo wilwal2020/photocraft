@@ -235,6 +235,8 @@ fn dropdown_with<T: PartialEq + Clone>(
     // combo box's list before the rows see it.
     let listed = blend && egui::Popup::is_id_open(ui.ctx(), press.popup_id());
     let mut list = |ui: &mut Ui| {
+        // The open list slides in (Preferences › Interface › Interaction Effects).
+        crate::flair::popup_motion(ui, false);
         if breaks.is_some() {
             let sp = ui.spacing_mut();
             sp.item_spacing.y = 0.0;

@@ -54,6 +54,10 @@ pub struct Drag {
     pub document: Option<DragDocument>,
     /// The pointer's recent positions as they came (document pixels), for [`Drag::dequantize`].
     pub raw: Vec<[f64; 2]>,
+    /// Brush sizes `[` / `]` set while this stroke was painted (`brush_key_repeat::resizes`):
+    /// from the point index on, that diameter. The first entry is the size at the press, the one
+    /// the stroke renders at; the others scale its points ([`Drag::scale_at`]). Empty: one size.
+    pub sizes: Vec<(usize, f32)>,
 }
 
 /// Most recent pointer positions [`Drag::dequantize`] keeps.
@@ -117,7 +121,33 @@ impl Drag {
             selection_at_press: true,
             document: None,
             raw: Vec::new(),
+            sizes: Vec::new(),
         }
+    }
+
+    /// `[` / `]` changed the brush from `before` to `after` during the stroke: the points from the
+    /// next one on paint at `after`, the ones before keep their size.
+    pub fn resize(&mut self, before: f32, after: f32) {
+        if self.sizes.is_empty() {
+            self.sizes.push((0, before));
+        }
+        let at = self.points.len();
+        let marked = self.sizes.len() > 1;
+        match self.sizes.last_mut() {
+            Some(last) if last.0 == at && marked => last.1 = after,
+            _ => self.sizes.push((at, after)),
+        }
+    }
+
+    /// The size the stroke renders at, once `[` / `]` changed it while painting.
+    pub fn base_size(&self) -> Option<f32> {
+        self.sizes.first().map(|s| s.1).filter(|s| s.is_finite() && *s > 0.0)
+    }
+
+    /// The share of [`Drag::base_size`] point `i` paints at (`StrokePoint::scale`).
+    pub fn scale_at(&self, i: usize) -> f32 {
+        let Some(base) = self.base_size() else { return 1.0 };
+        self.sizes.iter().rev().find(|(at, _)| *at <= i).map_or(1.0, |(_, s)| s / base)
     }
 
     /// Record whether the document has a selection at the press; an empty one counts as none, as

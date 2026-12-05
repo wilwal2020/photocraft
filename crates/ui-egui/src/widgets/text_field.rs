@@ -117,6 +117,10 @@ fn text_field_in(
     if !t.bevel {
         ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     }
+    // Accent Glow (Preferences › Interface › Interaction Effects): a halo while it has focus.
+    if ui.memory(|m| m.has_focus(id)) {
+        crate::flair::focus_glow(ui, rect, t.radius_sm, t.accent);
+    }
     let font = if mono { theme::mono(12.0) } else { egui::FontId::proportional(12.5) };
     let mut inner = rect.shrink2(TEXT_FIELD_PAD);
     inner.max.x = (inner.max.x - trailing).max(inner.min.x + 1.0);

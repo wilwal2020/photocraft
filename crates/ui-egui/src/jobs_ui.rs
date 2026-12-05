@@ -181,6 +181,9 @@ pub struct JobsUi {
     pub place: Option<PlaceJob>,
     /// Cached read-only canvas image of the current folder Batch input.
     batch_preview_texture: Option<(JobId, u64, egui::TextureHandle)>,
+    /// The prompt of the Generative Fill last started (`None`: none typed), for its progress
+    /// window.
+    pub(crate) generative_prompt: Option<String>,
 }
 
 /// Run command `id`: in the background when background jobs are on and the command is a job
@@ -981,6 +984,12 @@ pub fn dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
             j
         }
     };
+    if j.command == "edit.generativeFill" {
+        if generative::show(ctx, &j, app.jobs.generative_prompt.as_deref()) {
+            cancel(app, j.id);
+        }
+        return;
+    }
     let t = Tokens::get(ctx);
     let mut cancel_it = false;
     // Photoshop doesn't dim the window behind its progress dialog either.
@@ -1148,6 +1157,8 @@ pub fn inspect(app: &PhotocraftApp) -> Value {
 pub fn bytes(b: &[u8]) -> OpenSource {
     OpenSource::Bytes(Arc::new(b.to_vec()))
 }
+
+mod generative;
 
 #[cfg(test)]
 mod tests;

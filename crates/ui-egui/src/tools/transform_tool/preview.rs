@@ -217,6 +217,28 @@ fn plain(l: &photocraft_doc::Layer) -> bool {
         }
 }
 
+/// Whether the pixels of `id` can't be previewed as a picture drawn over the document: the layer
+/// itself or a group holding it blends with what is under it, it is clipped to another layer, or a
+/// visible layer over it isn't [`plain`] (a blend mode or an adjustment, which the box's preview
+/// left under the moving pixels). Such a box shows the document itself (exact.rs).
+pub(super) fn blends(layers: &[photocraft_doc::Layer], id: LayerId) -> bool {
+    let Some(at) = layers.iter().position(|l| contains(l, id)) else { return false };
+    let Some(l) = layers.get(at) else { return false };
+    let over = layers.get(at + 1..).unwrap_or_default();
+    if over.iter().any(|o| o.visible && !plain(o)) {
+        return true;
+    }
+    if l.id == id {
+        return l.clipped || !plain(l);
+    }
+    match &l.content {
+        LayerContent::Group(g) => {
+            !matches!(l.blend, photocraft_color::BlendMode::Normal | photocraft_color::BlendMode::PassThrough) || l.clipped || blends(&g.children, id)
+        }
+        _ => false,
+    }
+}
+
 /// The layers over `id` in `layers` (bottom to top, groups holding `id` searched too) that cover
 /// it in the preview, into `out`: every [`plain`] one, from the top down. A layer that isn't plain
 /// (an adjustment, a blend mode) is passed over and stays in the document under the box: it can't

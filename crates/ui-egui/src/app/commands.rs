@@ -38,6 +38,8 @@ impl PhotocraftApp {
         }
         if let (Ok(_), Some(p)) = (&result, &generative) {
             crate::dialog_memory::used_generative_fill(self, p);
+            // Its progress window shows what was asked for.
+            self.jobs.generative_prompt = prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
         }
         // Generative Fill's and the Remove tool's prompt go to the recent list (user request).
         if let (Ok(_), Some(prompt)) = (&result, &prompt) {

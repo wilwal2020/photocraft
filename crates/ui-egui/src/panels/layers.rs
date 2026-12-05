@@ -288,6 +288,14 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let mut hidden_groups: Vec<bool> = Vec::new();
             let inherited = inherited_labels(&rows);
             let clipped_hidden = super::layer_row::clipped_to_hidden(&doc.layers);
+            // Sliding Selection (Preferences › Interface › Interaction Effects): with one layer
+            // selected, its highlight glides under the rows from the layer selected before.
+            let mut slider =
+                if selection.len() == 1 { crate::flair::Slider::begin(ui, egui::Id::unique(("layer-selection", app.session.active_generation()))) } else { None };
+            // The selected row, when the pointer is on it: it keeps its hover fill until the
+            // highlight arrives (user report: hover, then a moment with no effect on the click,
+            // then the highlight).
+            let mut hovered_target: Option<Rect> = None;
             for (i, &(depth, l)) in rows.iter().enumerate() {
                 hidden_groups.truncate(depth);
                 let parent_hidden = hidden_groups.iter().any(|h| *h);
@@ -308,9 +316,19 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     parent_hidden,
                     base_hidden: clipped_hidden.contains(&l.id),
                     inherited_label,
+                    slid: slider.is_some(),
                 };
                 let top = ui.cursor().top();
-                drawn.push((l.id, layer_row(app, &ctx, ui, &doc, l, depth, row, &mut actions)));
+                let rect = layer_row(app, &ctx, ui, &doc, l, depth, row, &mut actions);
+                if row.selected
+                    && let Some(s) = slider.as_mut()
+                {
+                    s.target(rect);
+                    if app.hover_layer == Some(l.id) || app.canvas_hover_layer == Some(l.id) {
+                        hovered_target = Some(rect);
+                    }
+                }
+                drawn.push((l.id, rect));
                 if reveal == Some(l.id) {
                     crate::layer_reveal::scroll_to_row(ui, top);
                 }
@@ -320,6 +338,10 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 if !fx_collapsed.contains(&l.id) {
                     crate::smart_ui::filter_rows(app, ui, &doc, l, depth, &mut actions);
                 }
+            }
+            if let Some(s) = slider {
+                let t = Tokens::get(&ctx);
+                s.finish(ui, |r| super::layer_row::sliding_highlight(&t, r, hovered_target));
             }
             // The bottom of everything drawn: the last layer's effect and Smart Filter rows sit
             // under its own row (#8764).
@@ -695,7 +717,7 @@ pub(crate) fn fx_button(ui: &mut egui::Ui, size: f32, tip: &str) -> egui::Respon
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, t.radius_sm, t.hover);
+        ui.painter().rect_filled(r, t.control_radius(), t.hover);
     }
     let mut job = egui::text::LayoutJob::default();
     job.append("fx", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(15.0), color: t.icon, italics: true, ..Default::default() });

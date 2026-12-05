@@ -186,7 +186,9 @@ pub fn click_region_blocked(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &F
     let pockets = POCKET / 2 + 2 * pocket_reach(gap, finite(o.thin_lines, MAX_THIN)) + 2;
     // So are the tone dots beside the ones at the spot's rim ([`tone_dots`]), when gaps close.
     let dots = if gap >= 1.0 { dot_reach(gap).ceil() as usize + DOT_SIDE } else { 0 };
-    let pad = (gap / 2.0).ceil() as usize + amount.ceil() as usize + tucks + 4 + pockets.max(dots);
+    // And the valleys [`follow_valleys`] follows out of it, with their sides.
+    let valleys = VALLEY_REACH.ceil() as usize + VALLEY_SIDE as usize + 1;
+    let pad = (gap / 2.0).ceil() as usize + amount.ceil() as usize + tucks + 4 + INNER_INK.ceil() as usize + pockets.max(dots) + valleys;
     let (cx0, cy0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
     let (cx1, cy1) = ((x1 + pad + 1).min(w), (y1 + pad + 1).min(h));
     let (cw, ch) = (cx1 - cx0, cy1 - cy0);
@@ -223,13 +225,43 @@ pub fn click_region_blocked(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &F
         let soft = thin.as_deref().map(|t| (t, thin_rise(o.thin_lines)));
         let mut fill = seed_fill(&spot, cw, ch, gap, [o.image_border; 4], csi, soft)?;
         fill_pockets(&mut fill, &free, &strength, margin, cw, ch, gap, finite(o.thin_lines, MAX_THIN));
+        take_slivers(&mut fill, &free, &strength, margin, cw, ch);
         fill
     };
+    follow_valleys(&mut fill, &free, &strength, cw, ch);
     scale(&mut fill, &strength, &free, cw, ch, o);
+    cover_inner_ink(&mut fill, &free, cw, ch);
     if let Some(b) = &block {
         tuck(&mut fill, b, cw, ch);
     }
     to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free))
+}
+
+/// How far across ink [`cover_inner_ink`] looks for the fill on its other side, px: strokes up to
+/// twice this wide with the fill on both sides fill under whole.
+const INNER_INK: f32 = 3.0;
+
+/// Fills under the ink the fill lies on both sides of: hatching strokes, detail lines and stroke
+/// ends inside the area, the fill within [`INNER_INK`] all round (a closing of the fill, taken on
+/// the ink only). To Darkest Pixel tucks the fill under a line from one side only, as far as Area
+/// Scaling says, so a grey stroke inside the area showed a paler core through it (user report). A
+/// line with the fill on one side only (an outline) is left as it was: nothing crosses it.
+fn cover_inner_ink(fill: &mut [bool], free: &[bool], w: usize, h: usize) {
+    if free.len() != fill.len() || !fill.iter().zip(free).any(|(f, free)| !f && !free) {
+        return;
+    }
+    let near = edt(fill, w, h);
+    let reached: Vec<bool> = near.iter().map(|d| *d <= INNER_INK).collect();
+    let outside: Vec<bool> = reached.iter().map(|r| !r).collect();
+    let clear = edt(&outside, w, h);
+    if near.len() != fill.len() || clear.len() != fill.len() {
+        return;
+    }
+    for ((f, free), c) in fill.iter_mut().zip(free).zip(&clear) {
+        if !*f && !*free && *c > INNER_INK {
+            *f = true;
+        }
+    }
 }
 
 /// The seed's area of `spot` (the pixels a fill may cover around `seed`) with gaps up to `gap`
@@ -331,6 +363,22 @@ pub fn enclosed_region(img: &[[u8; 4]], area: Rect, inside: &[bool], target: Tar
 /// [`enclosed_region`] with the editing layer's paint (`block`, its alpha over `area`) a wall
 /// wherever it is at least [`BLOCK_ALPHA`], as in [`click_region_blocked`].
 pub fn enclosed_region_blocked(img: &[[u8; 4]], area: Rect, inside: &[bool], target: Target, o: &FillOptions, block: Option<&[u8]>) -> Option<Region> {
+    enclosed_region_painted(img, area, inside, &[], target, o, block)
+}
+
+/// [`enclosed_region_blocked`] for Paint Unfilled Area's stroke along `stroke` (`(x, y, radius)`,
+/// empty for a lasso). The areas fill as the Smart Fill brush's do (user request): with the
+/// pockets, slivers and grey valleys beside them, the ink inside them covered, and the ink painted
+/// over that the fill reaches (near the stroke's centre, or the outline beside the fill).
+pub fn enclosed_region_painted(
+    img: &[[u8; 4]],
+    area: Rect,
+    inside: &[bool],
+    stroke: &[(f32, f32, f32)],
+    target: Target,
+    o: &FillOptions,
+    block: Option<&[u8]>,
+) -> Option<Region> {
     let (w, h) = dims(img, area)?;
     if inside.len() != w * h {
         return None;
@@ -356,20 +404,28 @@ pub fn enclosed_region_blocked(img: &[[u8; 4]], area: Rect, inside: &[bool], tar
     let amount = if o.scale.is_finite() { o.scale.clamp(-MAX_SCALE, MAX_SCALE).abs() } else { 0.0 };
     let r = (gap + 2.0) / 2.0;
     let tucks = if block.is_some() { TUCK as usize } else { 0 };
-    let pad = if gap < 1.0 { 2 } else { (8.0 * r).ceil() as usize } + amount.ceil() as usize + tucks + 4;
+    // Room for the finishing steps too, as the Smart Fill brush leaves (`smart_region_blocked`).
+    let thin_w = finite(o.thin_lines, MAX_THIN);
+    let pockets = POCKET / 2 + 2 * pocket_reach(gap, thin_w) + 2;
+    let dots = if gap >= 1.0 { dot_reach(gap).ceil() as usize + DOT_SIDE } else { 0 };
+    let finishing = INNER_INK.ceil() as usize + pockets.max(dots) + VALLEY_REACH.ceil() as usize + VALLEY_SIDE as usize + 1;
+    let pad = if gap < 1.0 { 2 } else { (8.0 * r).ceil() as usize } + amount.ceil() as usize + tucks + 4 + finishing;
     let (cx0, cy0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
     let (cx1, cy1) = ((x1 + pad + 1).min(w), (y1 + pad + 1).min(h));
     // The canvas edge closes gaps only where it is the box's edge too, and with Image Border on.
     let border = [cx0 == 0, cy0 == 0, cx1 == w, cy1 == h].map(|edge| edge && o.image_border);
-    if (cx0, cy0, cx1, cy1) == (0, 0, w, h) {
-        return enclosed_in(img, area, inside, w, h, border, target, o, block);
-    }
     let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+    let centre = smart::centre_line(stroke, area, (cx0, cy0, cw, ch));
+    let radii: Vec<f32> = stroke.iter().map(|p| finite(p.2, MAX_RADIUS).max(0.5)).collect();
+    let radius = if radii.is_empty() { 0.0 } else { radii.iter().sum::<f32>() / radii.len() as f32 };
+    if (cx0, cy0, cx1, cy1) == (0, 0, w, h) {
+        return enclosed_in(img, area, inside, (&centre, radius), w, h, border, target, o, block);
+    }
     let img: Vec<[u8; 4]> = (cy0..cy1).flat_map(|y| img.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect();
     let inside: Vec<bool> = (cy0..cy1).flat_map(|y| inside.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect();
     let block: Option<Vec<u8>> = block.map(|b| (cy0..cy1).flat_map(|y| b.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect());
     let carea = Rect::new(area.x0 + cx0 as i32, area.y0 + cy0 as i32, area.x0 + cx1 as i32, area.y0 + cy1 as i32);
-    enclosed_in(&img, carea, &inside, cw, ch, border, target, o, block.as_deref())
+    enclosed_in(&img, carea, &inside, (&centre, radius), cw, ch, border, target, o, block.as_deref())
 }
 
 /// The box of the `true` pixels of a `w`-wide mask, inclusive (`None` when there are none).
@@ -384,12 +440,14 @@ fn mark_box(m: &[bool], w: usize) -> Option<(usize, usize, usize, usize)> {
 }
 
 /// [`enclosed_region`] over `img` (`w` × `h`, covering `area`), the canvas edge a line on the
-/// sides `border` says (left, top, right, bottom).
+/// sides `border` says (left, top, right, bottom); `stroke`, the stroke's centre line (pixel
+/// indices) and mean radius (none for a lasso).
 #[allow(clippy::too_many_arguments)]
 fn enclosed_in(
     img: &[[u8; 4]],
     area: Rect,
     inside: &[bool],
+    (centre, radius): (&[usize], f32),
     w: usize,
     h: usize,
     border: [bool; 4],
@@ -426,10 +484,19 @@ fn enclosed_in(
         }
     }
     let mut fill: Vec<bool> = labels.iter().map(|l| *l != 0 && !leaves.get(*l as usize).copied().unwrap_or(true)).collect();
+    if !fill.iter().any(|v| *v) {
+        return None;
+    }
+    // The Smart Fill brush's finishing steps (user request: the three fill brushes alike).
     if gap >= 1.0 || thin.is_some() {
         cover_seams(&mut fill, &labels, &passable, w, h);
+        fill_pockets(&mut fill, &free, &strength, margin, w, h, gap, finite(o.thin_lines, MAX_THIN));
+        take_slivers(&mut fill, &free, &strength, margin, w, h);
     }
+    follow_valleys(&mut fill, &free, &strength, w, h);
     scale(&mut fill, &strength, &free, w, h, o);
+    cover_inner_ink(&mut fill, &free, w, h);
+    smart::take_painted_ink(&mut fill, &free, &smart::dark_ink(img), inside, centre, w, h, radius);
     if let Some(b) = block {
         tuck(&mut fill, b, w, h);
     }
@@ -473,10 +540,17 @@ pub fn lasso_mask(points: &[(f32, f32)], area: Rect) -> Vec<bool> {
 
 /// The pixels of `area` a round brush of `radius` covers along `points`: a painted stroke.
 pub fn stroke_mask(points: &[(f32, f32)], radius: f32, area: Rect) -> Vec<bool> {
+    let sized: Vec<(f32, f32, f32)> = points.iter().map(|&(x, y)| (x, y, radius)).collect();
+    stroke_mask_sized(&sized, area)
+}
+
+/// [`stroke_mask`] with each point's own brush radius, `(x, y, radius)`: a stroke whose size was
+/// changed while it was painted (`[` / `]`). The radius changes smoothly between two points.
+pub fn stroke_mask_sized(points: &[(f32, f32, f32)], area: Rect) -> Vec<bool> {
     let (w, h) = (area.width() as usize, area.height() as usize);
     let mut m = vec![false; w * h];
-    let r = finite(radius, MAX_RADIUS).max(0.5);
-    let mut stamp = |cx: f32, cy: f32| {
+    // Dabs every half radius along the path (however densely it was sampled).
+    walk_dabs(points, 0.5, |cx, cy, r| {
         let (x0, x1) = (((cx - r).floor() as i32).max(area.x0), ((cx + r).ceil() as i32).saturating_add(1).min(area.x1));
         let (y0, y1) = (((cy - r).floor() as i32).max(area.y0), ((cy + r).ceil() as i32).saturating_add(1).min(area.y1));
         for y in y0..y1 {
@@ -489,36 +563,41 @@ pub fn stroke_mask(points: &[(f32, f32)], radius: f32, area: Rect) -> Vec<bool> 
                 }
             }
         }
-    };
-    // Dabs every half radius along the path (however densely it was sampled), up to a bound.
-    let step = (r / 2.0).max(0.5);
+    });
+    m
+}
+
+/// Calls `stamp(x, y, radius)` for round dabs along `points` (`(x, y, radius)`), `spacing` of
+/// the radius apart (however densely the path was sampled), at most [`MAX_DABS`]. The radius
+/// changes smoothly between two points.
+fn walk_dabs(points: &[(f32, f32, f32)], spacing: f32, mut stamp: impl FnMut(f32, f32, f32)) {
     let mut dabs = 0usize;
-    let mut prev: Option<(f32, f32)> = None;
+    let mut prev: Option<(f32, f32, f32)> = None;
     let mut since = 0.0f32;
-    for &(x, y) in points.iter().filter(|(x, y)| x.is_finite() && y.is_finite()) {
-        let (x, y) = (x.clamp(-1e6, 1e6), y.clamp(-1e6, 1e6));
-        let Some((px, py)) = prev else {
-            stamp(x, y);
-            prev = Some((x, y));
+    for &(x, y, r) in points.iter().filter(|(x, y, _)| x.is_finite() && y.is_finite()) {
+        let (x, y, r) = (x.clamp(-1e6, 1e6), y.clamp(-1e6, 1e6), finite(r, MAX_RADIUS).max(0.5));
+        let Some((px, py, pr)) = prev else {
+            stamp(x, y, r);
+            prev = Some((x, y, r));
             continue;
         };
         let len = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+        let step = (pr.min(r) * spacing).max(0.5);
         let mut at = step - since;
         let mut last = None;
         while at <= len && dabs < MAX_DABS {
             let t = at / len;
-            stamp(px + (x - px) * t, py + (y - py) * t);
+            stamp(px + (x - px) * t, py + (y - py) * t, pr + (r - pr) * t);
             dabs += 1;
             last = Some(at);
             at += step;
         }
         since = last.map_or(since + len, |a| len - a);
-        prev = Some((x, y));
+        prev = Some((x, y, r));
     }
-    if let Some((x, y)) = prev {
-        stamp(x, y);
+    if let Some((x, y, r)) = prev {
+        stamp(x, y, r);
     }
-    m
 }
 
 /// The most dabs [`stroke_mask`] paints.
@@ -1297,6 +1376,384 @@ fn fill_pockets(fill: &mut [bool], free: &[bool], strength: &[u8], margin: u8, w
     }
 }
 
+/// How deep a sliver [`take_slivers`] takes may be: no pixel further than this from a line, px (a
+/// strip about 4 px wide). A star or a claw drawn inside the area is wider than that and stays.
+const SLIVER_DEPTH: f32 = 2.5;
+
+/// The most pixels a sliver [`take_slivers`] takes holds.
+const SLIVER_SIZE: usize = 4096;
+
+/// How far across a line [`take_slivers`] looks for the fill, px: lines up to about this wide.
+const SLIVER_REACH: f32 = 4.0;
+
+/// The share of a sliver's rim (in tenths) that must have the fill just across the line.
+const SLIVER_SHARE: usize = 7;
+
+/// How many times [`take_slivers`] looks again from the slivers it took.
+const SLIVER_ROUNDS: usize = 32;
+
+/// Fills the slivers of paper the lines shut off beside the fill: thin strips no deeper than
+/// [`SLIVER_DEPTH`] and clear of the edge, with the fill just across the line (within
+/// [`SLIVER_REACH`]) along most of their rim ([`SLIVER_SHARE`]), and then the slivers beside those
+/// (the strips between hatching strokes, taken from the fill outwards). The tip of a wedge where
+/// two lines meet at a shallow angle, the slit between a lace edge and the line beside it and the
+/// strips of a hatched patch were left for the user to fill by hand, each one (user report).
+///
+/// Its rim must be lines (solid ink, the fill across a lighter line, or the next sliver: a speck
+/// that shading shuts in stays), touch the fill along a quarter of it at least, and have no more
+/// than a quarter beside another area's paper: a band between two areas is a flat of its own,
+/// and so is a patch of slivers with one such among them.
+fn take_slivers(fill: &mut [bool], free: &[bool], strength: &[u8], margin: u8, w: usize, h: usize) {
+    if free.len() != fill.len() || strength.len() != fill.len() || w == 0 {
+        return;
+    }
+    let open: Vec<bool> = free.iter().zip(fill.iter()).map(|(f, filled)| *f && !filled).collect();
+    let labels = components(&open, w, h);
+    drop(open);
+    let count = labels.iter().copied().max().unwrap_or(0) as usize + 1;
+    let shallow = shallow_spots(&labels, free, w, h);
+    if count < 2 || !shallow.iter().any(|v| *v) {
+        return;
+    }
+    let at = |x: i64, y: i64| (x >= 0 && y >= 0 && x < w as i64 && y < h as i64).then(|| y as usize * w + x as usize);
+    let sliver = |l: usize| shallow.get(l) == Some(&true);
+    // Each sliver's rim: the line pixels right beside it.
+    let mut rims: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, l) in labels.iter().enumerate() {
+        let l = *l as usize;
+        if !sliver(l) {
+            continue;
+        }
+        for j in neighbours8(i, w, h) {
+            if free.get(j) == Some(&false)
+                && let Some(r) = rims.get_mut(l)
+            {
+                r.push(j);
+            }
+        }
+    }
+    for r in &mut rims {
+        r.sort_unstable();
+        r.dedup();
+    }
+    // Lines all round (solid ink, or the fill across a lighter line): shading shuts in no sliver.
+    let level = solid_level(margin);
+    let solid = |j: usize| free.get(j) == Some(&false) && strength.get(j).is_some_and(|s| *s >= level);
+    let reach = SLIVER_REACH as usize;
+    // Within SLIVER_REACH of a rim pixel: a look round it, cheaper than a distance map of the
+    // whole box (a click on a page has a few rim pixels and millions of others).
+    let round = disc(SLIVER_REACH);
+    let near = |j: usize, what: &dyn Fn(usize) -> bool| {
+        let (x, y) = ((j % w) as i64, (j / w) as i64);
+        round.iter().any(|(dx, dy)| at(x + dx, y + dy).is_some_and(what))
+    };
+    // Another area's paper (not a sliver) just across the line: the sliver lies between two areas.
+    let other = |q: usize| labels.get(q).is_some_and(|l| *l != 0 && !sliver(*l as usize));
+    let between: Vec<bool> = rims.iter().map(|rim| rim.iter().filter(|&&j| near(j, &other)).count() * 4 > rim.len()).collect();
+    // The rim pixels with another sliver just across the line (looking outwards from this one):
+    // a strip between hatching strokes has the next strip there.
+    let across_to: Vec<Vec<Option<u32>>> = rims
+        .iter()
+        .enumerate()
+        .map(|(l, rim)| {
+            rim.iter()
+                .map(|&j| {
+                    let (x, y) = ((j % w) as i64, (j / w) as i64);
+                    DIRECTIONS.iter().find_map(|&(dx, dy)| {
+                        if !at(x - dx, y - dy).is_some_and(|i| labels.get(i).copied() == Some(l as u32)) {
+                            return None;
+                        }
+                        (1..=reach as i64).find_map(|k| {
+                            at(x + dx * k, y + dy * k).and_then(|q| labels.get(q)).copied().filter(|m| *m != 0 && *m as usize != l && sliver(*m as usize))
+                        })
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    // A patch of slivers (joined across their lines) that lies against another area anywhere is
+    // shading or texture drawn between the two (a hatched tree trunk beside the sky), and is
+    // left whole: taken from the one side, it filled with the wrong colour (user's flats).
+    block_patches(&mut rims, &between, &across_to);
+    let to_sliver: Vec<Vec<bool>> = across_to.iter().map(|to| to.iter().map(Option::is_some).collect()).collect();
+    drop(across_to);
+    let mut taken = vec![false; count];
+    for _ in 0..SLIVER_ROUNDS {
+        let mut more = false;
+        for (l, rim) in rims.iter().enumerate() {
+            if rim.is_empty() || taken.get(l) != Some(&false) {
+                continue;
+            }
+            let filled = |q: usize| fill.get(q) == Some(&true);
+            let at_fill: Vec<bool> = rim.iter().map(|&j| near(j, &filled)).collect();
+            let touching = at_fill.iter().filter(|v| **v).count();
+            let across = at_fill.iter().zip(to_sliver.get(l).map_or(&[][..], |v| &v[..])).filter(|&(f, s)| *f || *s).count();
+            if touching * 4 < rim.len() || across * 10 < rim.len() * SLIVER_SHARE {
+                continue;
+            }
+            let next = to_sliver.get(l).map_or(&[][..], |v| &v[..]);
+            let inked = rim.iter().zip(next).filter(|&(&j, s)| *s || lined(j, l as u32, &labels, fill, w, h, reach, &solid)).count();
+            if inked * 4 >= rim.len() * 3
+                && let Some(t) = taken.get_mut(l)
+            {
+                *t = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+        for (f, l) in fill.iter_mut().zip(&labels) {
+            if taken.get(*l as usize) == Some(&true) {
+                *f = true;
+            }
+        }
+    }
+}
+
+/// The offsets within `r` px of a pixel.
+fn disc(r: f32) -> Vec<(i64, i64)> {
+    let n = r.floor() as i64;
+    (-n..=n).flat_map(|dy| (-n..=n).map(move |dx| (dx, dy))).filter(|(dx, dy)| (dx * dx + dy * dy) as f32 <= r * r).collect()
+}
+
+/// Which of the spots `labels` numbers (the 4-connected open pixels, from 1; 0 elsewhere) are
+/// slivers, by label: no more than [`SLIVER_SIZE`] pixels, clear of the edge, and no deeper than
+/// [`SLIVER_DEPTH`] (a line, a pixel not `free`, within that of each of their pixels; looked for
+/// round the small spots' pixels only, not over the whole box).
+fn shallow_spots(labels: &[u32], free: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let count = labels.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut size = vec![0usize; count];
+    let mut edge = vec![false; count];
+    for (i, l) in labels.iter().enumerate() {
+        if *l == 0 {
+            continue;
+        }
+        let (x, y) = (i % w.max(1), i / w.max(1));
+        if let Some(n) = size.get_mut(*l as usize) {
+            *n += 1;
+        }
+        if (x == 0 || y == 0 || x + 1 == w || y + 1 == h)
+            && let Some(e) = edge.get_mut(*l as usize)
+        {
+            *e = true;
+        }
+    }
+    let mut shallow: Vec<bool> = (0..count).map(|l| l != 0 && size.get(l).is_some_and(|n| *n <= SLIVER_SIZE) && edge.get(l) == Some(&false)).collect();
+    if !shallow.iter().any(|v| *v) {
+        return shallow;
+    }
+    let at = |x: i64, y: i64| (x >= 0 && y >= 0 && x < w as i64 && y < h as i64).then(|| y as usize * w + x as usize);
+    let within = disc(SLIVER_DEPTH);
+    for (i, l) in labels.iter().enumerate() {
+        let l = *l as usize;
+        if shallow.get(l) != Some(&true) {
+            continue;
+        }
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        if !within.iter().any(|(dx, dy)| at(x + dx, y + dy).is_some_and(|q| free.get(q) == Some(&false)))
+            && let Some(v) = shallow.get_mut(l)
+        {
+            *v = false;
+        }
+    }
+    shallow
+}
+
+/// How much further from the filled colour than a pixel the ink on both sides of it must be for
+/// the pixel to lie in a valley [`follow_valleys`] follows (about a tenth).
+const VALLEY_RISE: u8 = 24;
+
+/// How far from a valley pixel its darker sides may lie, px: channels up to 3 px wide.
+const VALLEY_SIDE: i64 = 2;
+
+/// How far along the valleys [`follow_valleys`] reaches from the fill, px.
+const VALLEY_REACH: f32 = 32.0;
+
+/// The most pixels a slit of paper [`follow_valleys`] takes holds. The slit in a spike of hair
+/// is a few pixels; the strips of a hatched strap beside the fill (a flat of its own) were 7 to
+/// 50 (user's flats).
+const VALLEY_SLIT: usize = 16;
+
+/// Follows the valleys in the ink out of the fill: pixels past the colour margin with darker ink
+/// on both sides of them (across a row, a column or a diagonal), where a strip or a wedge narrows
+/// past its last paper pixel and runs on as a grey channel to its end, and the slivers of paper
+/// such a channel leads to (a slit in a spike of hair whose mouth grey ink chokes). The fill
+/// stopped where the paper did, short of the corner the strip ran into, and Area Scaling left a
+/// grey tip pixel that touched the fill only across a corner (user report).
+///
+/// A valley that runs on to another area's paper (a gap in a line between two areas) is shared:
+/// the fill takes the part of it nearer the fill than that paper, as flats meet in the middle of
+/// the line. `strength` is how far each pixel is from the filled colour.
+fn follow_valleys(fill: &mut [bool], free: &[bool], strength: &[u8], w: usize, h: usize) {
+    let n = fill.len();
+    if free.len() != n || strength.len() != n || w == 0 || !fill.iter().any(|f| *f) {
+        return;
+    }
+    let open: Vec<bool> = free.iter().zip(fill.iter()).map(|(f, filled)| *f && !filled).collect();
+    let labels = components(&open, w, h);
+    drop(open);
+    let mut slivers = shallow_spots(&labels, free, w, h);
+    // Only small slits: a strip of paper a valley leads to is a flat of its own as often as not
+    // (a strap, a strand of hair), and [`take_slivers`] judges those.
+    let mut size = vec![0usize; slivers.len()];
+    for l in &labels {
+        if let Some(n) = size.get_mut(*l as usize) {
+            *n += 1;
+        }
+    }
+    for (s, n) in slivers.iter_mut().zip(&size) {
+        *s &= *n <= VALLEY_SLIT;
+    }
+    // Another area's paper: open pixels outside the slits.
+    let rival = |i: usize| labels.get(i).is_some_and(|l| *l != 0 && slivers.get(*l as usize) != Some(&true));
+    let at = |x: i64, y: i64| (x >= 0 && y >= 0 && x < w as i64 && y < h as i64).then(|| y as usize * w + x as usize);
+    let valley = |i: usize| {
+        let Some(need) = strength.get(i).and_then(|s| s.checked_add(VALLEY_RISE)) else { return false };
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        let darker = |q: usize| strength.get(q).is_some_and(|s| *s >= need);
+        [(1, 0), (0, 1), (1, 1), (1, -1)].iter().any(|&(dx, dy)| {
+            let side = |sign: i64| (1..=VALLEY_SIDE).any(|k| at(x + sign * dx * k, y + sign * dy * k).is_some_and(darker));
+            side(1) && side(-1)
+        })
+    };
+    // Memo of the pixels the fill may follow: 0 not looked at, 1 yes, 2 no.
+    let mut passable = vec![0u8; n];
+    let mut may = |i: usize| -> bool {
+        match passable.get(i).copied() {
+            Some(1) => true,
+            Some(0) => {
+                let ok = fill.get(i) == Some(&false) && if free.get(i) == Some(&true) { !rival(i) } else { valley(i) };
+                if let Some(v) = passable.get_mut(i) {
+                    *v = if ok { 1 } else { 2 };
+                }
+                ok
+            }
+            _ => false,
+        }
+    };
+    let key = |c: f32| Reverse((c * 1024.0) as u32);
+    let step = |i: usize, j: usize| if i % w != j % w && i / w != j / w { std::f32::consts::SQRT_2 } else { 1.0 };
+    // Along the valleys from the fill.
+    let mut ours: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    let mut heap: BinaryHeap<(Reverse<u32>, usize)> = BinaryHeap::new();
+    for i in 0..n {
+        if fill.get(i) != Some(&true) {
+            continue;
+        }
+        for j in neighbours8(i, w, h) {
+            if fill.get(j) == Some(&false) {
+                let c = step(i, j);
+                if ours.get(&j).is_none_or(|d| c < *d) && may(j) {
+                    ours.insert(j, c);
+                    heap.push((key(c), j));
+                }
+            }
+        }
+    }
+    if ours.is_empty() {
+        return;
+    }
+    // A slit ends the way: the fill goes on from it only within it. Going on from slit to valley
+    // to slit took the strips of a hatched strap, a flat of its own, one after another.
+    let label = |i: usize| labels.get(i).copied().unwrap_or(0);
+    let walk = |heap: &mut BinaryHeap<(Reverse<u32>, usize)>, dist: &mut std::collections::HashMap<usize, f32>, may: &mut dyn FnMut(usize) -> bool| {
+        while let Some((_, i)) = heap.pop() {
+            let here = dist.get(&i).copied().unwrap_or(f32::INFINITY);
+            let from_slit = label(i) != 0;
+            for j in neighbours8(i, w, h) {
+                if from_slit && label(j) != label(i) {
+                    continue;
+                }
+                let c = here + step(i, j);
+                if c <= VALLEY_REACH && dist.get(&j).is_none_or(|d| c < *d) && may(j) {
+                    dist.insert(j, c);
+                    heap.push((key(c), j));
+                }
+            }
+        }
+    };
+    walk(&mut heap, &mut ours, &mut may);
+    // From another area's paper beside what the fill reached, through the same pixels.
+    let mut theirs: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    for &i in ours.keys() {
+        for j in neighbours8(i, w, h) {
+            if rival(j) {
+                let c = step(i, j);
+                if theirs.get(&i).is_none_or(|d| c < *d) {
+                    theirs.insert(i, c);
+                }
+            }
+        }
+    }
+    for (&i, &c) in &theirs {
+        heap.push((key(c), i));
+    }
+    let mut within = |j: usize| ours.contains_key(&j);
+    walk(&mut heap, &mut theirs, &mut within);
+    let nearer = |i: usize, c: f32| theirs.get(&i).is_none_or(|d| c <= *d);
+    // A slit is taken whole or not at all: all of it reached, and none of it nearer the other
+    // paper (half a slit filled is a ragged edge in the middle of the paper).
+    let mut whole = vec![true; slivers.len()];
+    let mut reached = vec![0usize; slivers.len()];
+    for (&i, &c) in &ours {
+        if free.get(i) == Some(&true) {
+            let l = labels.get(i).copied().unwrap_or(0) as usize;
+            if let Some(r) = reached.get_mut(l) {
+                *r += 1;
+            }
+            if !nearer(i, c)
+                && let Some(v) = whole.get_mut(l)
+            {
+                *v = false;
+            }
+        }
+    }
+    for (&i, &c) in &ours {
+        let take = if free.get(i) == Some(&true) {
+            let l = labels.get(i).copied().unwrap_or(0) as usize;
+            whole.get(l) == Some(&true) && reached.get(l) == size.get(l)
+        } else {
+            nearer(i, c)
+        };
+        if take && let Some(f) = fill.get_mut(i) {
+            *f = true;
+        }
+    }
+}
+
+/// Clears the rims (so [`take_slivers`] takes none of them) of every patch of slivers joined
+/// across their lines (`across_to`: the sliver just across each rim pixel) with a sliver
+/// `between` two areas among them.
+fn block_patches(rims: &mut [Vec<usize>], between: &[bool], across_to: &[Vec<Option<u32>>]) {
+    let mut parent: Vec<u32> = (0..rims.len() as u32).collect();
+    for (l, to) in across_to.iter().enumerate() {
+        for m in to.iter().flatten() {
+            let (a, b) = (find(&mut parent, l as u32), find(&mut parent, *m));
+            if a != b
+                && let Some(p) = parent.get_mut(a as usize)
+            {
+                *p = b;
+            }
+        }
+    }
+    let mut blocked = vec![false; rims.len()];
+    for (l, b) in between.iter().enumerate() {
+        if *b {
+            let root = find(&mut parent, l as u32) as usize;
+            if let Some(v) = blocked.get_mut(root) {
+                *v = true;
+            }
+        }
+    }
+    for (l, rim) in rims.iter_mut().enumerate() {
+        let root = find(&mut parent, l as u32) as usize;
+        if blocked.get(root) == Some(&true) {
+            rim.clear();
+        }
+    }
+}
+
 /// The spots [`fill_pockets`] may take: the open pixels (free and not filled) labelled by spot
 /// (from 1; 0 elsewhere), and for each label the pixels of a spot that is small, clear of the
 /// edge and no wider than the gap (4 px at least); empty for any other spot. `None` when there
@@ -1597,6 +2054,10 @@ fn square_grow(mask: &[bool], w: usize, h: usize, reach: usize) -> Vec<bool> {
 /// are soft, but where it meets free pixels it doesn't take (a closed gap, the next area) the edge
 /// is hard: the fill there is whole and nothing of it reaches over. Two fills meeting at a closed
 /// gap then cover it between them, where two soft edges left a faint line.
+///
+/// Every pixel the fill takes is whole, and the soft edge lies outside it, on the line: softened
+/// inwards too, the fill faded out under the line's soft edge and showed through a grey line as a
+/// paler band, and a slit two pixels wide was half covered (user report).
 fn to_region(fill: &[bool], w: usize, h: usize, area: Rect, anti_alias: bool, free: Option<&[bool]>) -> Option<Region> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for (y, row) in fill.chunks_exact(w).enumerate().take(h) {
@@ -1617,12 +2078,15 @@ fn to_region(fill: &[bool], w: usize, h: usize, area: Rect, anti_alias: bool, fr
         let i = (by + k / bw) * w + bx + k % bw;
         if open(i) {
             *m = 0;
-        } else if fill.get(i) == Some(&true) && neighbours8(i, w, h).any(open) {
+        } else if fill.get(i) == Some(&true) {
             *m = 255;
         }
     }
     Some(region)
 }
+
+mod smart;
+pub use smart::{smart_region_beside, smart_region_blocked};
 
 #[cfg(test)]
 mod tests;

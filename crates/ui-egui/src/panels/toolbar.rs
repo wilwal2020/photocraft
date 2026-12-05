@@ -409,6 +409,9 @@ fn toolbar_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     // Pro has no group dividers, so its two columns fill every row across groups.
                     let sections: Vec<Vec<(usize, Vec<Tool>)>> = if t.pro { vec![sections.into_iter().flatten().collect()] } else { sections };
+                    // Sliding Selection (Preferences › Interface › Interaction Effects): one
+                    // highlight under the tools glides to the selected one.
+                    let mut slider = crate::flair::Slider::begin(ui, egui::Id::unique("toolbar-selection"));
                     for (si, section) in sections.iter().enumerate() {
                         // Photoshop 2026 draws one uninterrupted column (no group dividers).
                         if si > 0 && !t.pro {
@@ -428,8 +431,19 @@ fn toolbar_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                                         Some(sc) => format!("{}  ({})", tl!(tool.label()), crate::shortcuts::pretty(&sc)),
                                         None => tl!(tool.label()).to_string(),
                                     };
-                                    let resp =
-                                        icons::button_with_icon_size_tip(ui, icons::tool_icon(tool), bx, toolbar_icon_size(bx, t.pro), sel, &tip, tool_tips);
+                                    let resp = icons::icon_button_ex(
+                                        ui,
+                                        icons::tool_icon(tool),
+                                        bx,
+                                        toolbar_icon_size(bx, t.pro),
+                                        sel,
+                                        slider.is_none(),
+                                        &tip,
+                                        tool_tips,
+                                    );
+                                    if sel && let Some(s) = slider.as_mut() {
+                                        s.target(resp.rect);
+                                    }
                                     if slot.len() > 1 {
                                         paint_toolbar_flyout_indicator(ui, &t, &resp);
                                     }
@@ -603,6 +617,19 @@ fn toolbar_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                                 }
                             });
                         }
+                    }
+                    if let Some(s) = slider {
+                        let (fill, border, radius) = (t.accent_soft, t.accent_border, t.control_radius());
+                        let glow = crate::flair::Flair::get(ui.ctx()).glow;
+                        s.finish(ui, |r| {
+                            let mut shapes = Vec::new();
+                            if glow {
+                                let halo = egui::Shadow { offset: [0, 0], blur: 12, spread: 0, color: t.accent.gamma_multiply(0.35) };
+                                shapes.push(halo.as_shape(r, radius).into());
+                            }
+                            shapes.push(egui::Shape::Rect(egui::epaint::RectShape::new(r, radius, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside)));
+                            shapes
+                        });
                     }
                     let more = icons::button(ui, "ellipsis", bx, false, tl!("Edit Toolbar…"));
                     if more.clicked()

@@ -271,6 +271,19 @@ impl Tokens {
         [Color32::from_black_alpha(160), Color32::from_white_alpha(235)]
     }
 
+    /// Corner radius of buttons and other controls: text and icon buttons, tabs, dropdowns,
+    /// selectable labels and menu rows. Pro themes used to draw Photoshop's pill buttons and 3 px
+    /// boxes; they now round controls as the Studio layout does, in their own colours (the user
+    /// picked the Studio design for every button kind, 2026-12-04).
+    pub fn control_radius(&self) -> f32 {
+        if self.pro { 6.0 } else { self.radius_sm }
+    }
+
+    /// Corner radius of menus and popups (Studio's in Pro themes too, see [`Self::control_radius`]).
+    pub fn menu_radius(&self) -> f32 {
+        if self.pro { 8.0 } else { self.radius }
+    }
+
     pub fn for_kind(kind: ThemeKind) -> Self {
         match kind {
             // Sampled from Photoshop 2026's default brightness (raw display values).
@@ -1163,7 +1176,7 @@ pub fn apply_tokens(ctx: &egui::Context, t: Tokens) {
     v.warn_fg_color = t.warning;
     v.error_fg_color = t.danger;
     v.window_corner_radius = CornerRadius::same(t.radius_lg as u8);
-    v.menu_corner_radius = CornerRadius::same(t.radius as u8);
+    v.menu_corner_radius = CornerRadius::same(t.menu_radius() as u8);
     v.window_shadow = egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: t.shadow };
     v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: t.shadow };
     v.selection.bg_fill = if t.bevel || t.pro { t.accent } else { t.accent_soft };
@@ -1178,6 +1191,7 @@ pub fn apply_tokens(ctx: &egui::Context, t: Tokens) {
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.separator);
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.text_dim);
     w.noninteractive.corner_radius = r;
+    let r = CornerRadius::same(t.control_radius() as u8);
     for (wv, bg, stroke) in [
         (&mut w.inactive, t.field, t.field_border),
         (&mut w.hovered, t.hover, t.field_border),

@@ -475,6 +475,8 @@ struct Draw<'a> {
     selected: &'a [BrushItem],
     /// The group pinned at the top of the panel (not the picker's cards).
     pinned: Option<&'a str>,
+    /// Preferences › Tools › Move Brushes Only Once Selected: only a selected item drags.
+    drag_locked: bool,
 }
 
 impl Draw<'_> {
@@ -482,6 +484,24 @@ impl Draw<'_> {
     fn drag_items(&self, item: &BrushItem) -> Vec<BrushItem> {
         if self.selected.len() > 1 && self.sel.has(item) { self.selected.to_vec() } else { vec![item.clone()] }
     }
+
+    /// May a drag that starts on `item` move it? Always, unless Move Brushes Only Once Selected
+    /// is on and `item` isn't selected (a pen touching down as it hovers over the list moved
+    /// brushes the user never picked).
+    fn may_drag(&self, item: &BrushItem) -> bool {
+        !self.drag_locked || self.sel.has(item)
+    }
+}
+
+/// Where the frame leaves Move Brushes Only Once Selected for the lists.
+fn drag_lock_id() -> egui::Id {
+    egui::Id::unique("brush-drag-needs-selection")
+}
+
+/// Hand the preset lists this frame's Preferences › Tools › Move Brushes Only Once Selected
+/// ([`photocraft_engine::prefs::Tools::brush_drag_needs_selection`]).
+pub fn set_drag_needs_selection(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(drag_lock_id(), on));
 }
 
 /// Is the pointer on the second half of `r` (lower in a column, right in a row)?
@@ -495,7 +515,7 @@ fn second_half(ui: &egui::Ui, r: egui::Rect, grid: bool) -> bool {
 fn preset_interactions(ui: &egui::Ui, d: &Draw, resp: &egui::Response, r: egui::Rect, p: &BrushPreset, parent: &[String], grid: bool, acts: &mut Vec<Action>) {
     let t = Tokens::get(ui.ctx());
     let item = BrushItem::Preset(p.name.clone());
-    if resp.drag_started() {
+    if resp.drag_started() && d.may_drag(&item) {
         resp.dnd_set_drag_payload(BrushDrag(d.drag_items(&item)));
     }
     let spot = if second_half(ui, r, grid) { Spot::After } else { Spot::Before };
@@ -957,7 +977,7 @@ fn folder_row(ui: &mut egui::Ui, d: &Draw, f: &FolderNode, open: bool, acts: &mu
     if chev.clicked() {
         acts.push(Action::ToggleGroup(folder_view_key(&f.path)));
     }
-    if resp.drag_started() {
+    if resp.drag_started() && d.may_drag(&item) {
         resp.dnd_set_drag_payload(BrushDrag(d.drag_items(&item)));
     }
     let spot = ui.ctx().pointer_interact_pos().map_or(Spot::Into, |p| {
@@ -1205,6 +1225,7 @@ pub fn preset_list(ui: &mut egui::Ui, presets: &[BrushPreset], current: Option<&
         sel: Sel::new(&st.selected),
         selected: &st.selected,
         pinned: pinned.as_deref(),
+        drag_locked: ui.ctx().data(|m| m.get_temp::<bool>(drag_lock_id())).unwrap_or(false),
     };
     let t = Tokens::get(ui.ctx());
     let well = (!layout.cards).then(|| list_colors(&t).well);

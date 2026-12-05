@@ -400,6 +400,28 @@ pub struct Interface {
     /// Play the short opening animation (the icon assembling, under two seconds) when the app
     /// starts. Read at launch.
     pub opening_animation: bool,
+    /// Interaction effects on the interface's own controls (buttons, icons, tabs, menus,
+    /// dialogs), never on the canvas or the document (user request). Off by default; the
+    /// `effect_*` settings below pick which effects run while it is on.
+    pub interaction_effects: bool,
+    /// Hover colours fade in and out (about 0.1 s) instead of switching at once.
+    pub effect_smooth_hover: bool,
+    /// Buttons and icon buttons sink a little while held and spring back on release.
+    pub effect_press_down: bool,
+    /// A soft circle spreads from where a button is pressed.
+    pub effect_click_ripple: bool,
+    /// The selected tool's and the selected layer's highlight glides to its new place.
+    pub effect_sliding_selection: bool,
+    /// Primary and red buttons glow on hover; a focused text field gets an accent halo.
+    pub effect_accent_glow: bool,
+    /// Icons rise a point and grow a little under the pointer.
+    pub effect_icon_lift: bool,
+    /// Menus, lists and dialogs slide and scale into place as they open.
+    pub effect_menu_motion: bool,
+    /// A check box pops and its tick draws itself when it is checked.
+    pub effect_check_pop: bool,
+    /// Tooltips and popups fade in more gently.
+    pub effect_tooltip_fade: bool,
 }
 
 impl Default for Interface {
@@ -431,6 +453,16 @@ impl Default for Interface {
             notification_auto_hide: true,
             notification_duration_seconds: 6,
             opening_animation: true,
+            interaction_effects: false,
+            effect_smooth_hover: true,
+            effect_press_down: true,
+            effect_click_ripple: true,
+            effect_sliding_selection: true,
+            effect_accent_glow: true,
+            effect_icon_lift: true,
+            effect_menu_motion: true,
+            effect_check_pop: true,
+            effect_tooltip_fade: true,
         }
     }
 }
@@ -538,6 +570,11 @@ pub struct Tools {
     /// Lists and panels let go of while moving keep gliding (kinetic scrolling); off, they stop
     /// where the drag stops (user request: "so they stop when you stop the pen").
     pub glide_after_drag: bool,
+    /// The Brushes panel and the Brush Preset picker move a brush or folder only when the drag
+    /// starts on one already selected: a press and move that lands on another (a pen that
+    /// touches down while hovering) moves nothing, and a plain click still selects it (user request: "add a setting so you cant move a brush
+    /// unless you are already clicked on it"). Off: any brush drags, as in Photoshop.
+    pub brush_drag_needs_selection: bool,
 }
 
 /// Most [`Tools::pen_drag_distance`] may be, in screen points.
@@ -564,6 +601,7 @@ impl Default for Tools {
             nudge_bundle_pause_ms: 1000,
             pen_drag_distance: 10,
             glide_after_drag: false,
+            brush_drag_needs_selection: false,
         }
     }
 }

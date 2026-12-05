@@ -2557,3 +2557,31 @@ fn reset_section_on_type_keeps_the_favourite_fonts() {
     assert_eq!(prefs.favorite_fonts, ["Bebas Neue"], "the favourites are kept");
     assert_eq!(stored(&store)["type"]["favoriteFonts"], json!(["Bebas Neue"]));
 }
+
+#[test]
+fn interaction_effects_have_their_own_group_and_wait_for_their_switch() {
+    // User request: the effects are an option in Preferences › Interface, each one on or off.
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let values = serde_json::to_value(prefs::Interface::default()).unwrap().as_object().unwrap().clone();
+    for (key, _, _) in super::fields::EFFECTS {
+        assert!(values.contains_key(key), "{key} is an Interface setting");
+    }
+    assert_eq!(humanize("effectMenuMotion"), "Menu and Dialog Motion");
+    let keys: Vec<String> = values.keys().cloned().collect();
+    let mut h = Harness::builder()
+        .with_size(vec2(680.0, 1600.0))
+        .build_ui_state(move |ui, v| section_fields(ui, "interface", v, &keys, crate::i18n::Lang::EN, None, ""), values);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Menu and Dialog Motion").accesskit_node().is_disabled(), "greyed out while the switch is off");
+    h.get_by_role_and_label(Role::CheckBox, "Interaction Effects").click();
+    h.run_steps(2);
+    assert_eq!(h.state()["interactionEffects"], true);
+    let motion = h.get_by_role_and_label(Role::CheckBox, "Menu and Dialog Motion");
+    assert!(!motion.accesskit_node().is_disabled());
+    motion.click();
+    h.run_steps(2);
+    assert_eq!(h.state()["effectMenuMotion"], false);
+    assert_eq!(h.state()["effectClickRipple"], true, "the others stay on");
+}

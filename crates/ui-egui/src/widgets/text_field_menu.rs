@@ -230,7 +230,7 @@ fn draw(ctx: &Context, open: &Open) -> Option<Action> {
             v.widgets.hovered.bg_fill = t.accent;
             v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
             v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-            v.widgets.hovered.corner_radius = egui::CornerRadius::same(3);
+            v.widgets.hovered.corner_radius = egui::CornerRadius::same(t.control_radius() as u8);
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(170.0);
             for row in ROWS {

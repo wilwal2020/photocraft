@@ -4341,3 +4341,104 @@ fn a_solid_color_layers_mask_previews_as_the_colour_under_the_layers_above() {
     assert_eq!(p.opacity, 0.5, "the layer's opacity");
     assert!(p.above.is_some(), "the layer above is drawn over the moving colour");
 }
+
+/// User report: free-transforming a Solid Color layer's mask changed how the other layers looked,
+/// as if some were hidden: a Multiply layer over it and a layer clipped to it were covered by the
+/// moving colour. "Everything should just look the same except for the transforming": the canvas
+/// shows the document itself with the mask moved, exactly as the commit leaves it.
+#[test]
+fn a_solid_color_layers_mask_under_the_box_leaves_the_other_layers_as_they_look() {
+    use photocraft_geom::Rect;
+    let mut app = app_with_square(64, Rect::new(8, 8, 24, 24));
+    let fill = photocraft_doc::LayerId(app.session.execute("layer.newFillLayer.solidColor", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap());
+    app.session
+        .edit("mask", |doc, _| {
+            let m = doc.layer_mut(fill).unwrap().mask.get_or_insert_with(photocraft_doc::LayerMask::reveal_all);
+            m.linked = false;
+            m.surface.fill_rect(Rect::new(0, 0, 64, 64), &[0.0]);
+            m.surface.fill_rect(Rect::new(16, 16, 40, 40), &[1.0]);
+            Ok(())
+        })
+        .unwrap();
+    // Shading clipped to the fill, and line art in Multiply over everything.
+    for (name, rect, colour) in [("Shade", Rect::new(20, 20, 30, 30), [0.0, 0.0, 1.0, 1.0]), ("Lines", Rect::new(10, 30, 50, 34), [0.2, 0.2, 0.2, 1.0])] {
+        app.session.execute("layer.new.layer", json!({ "name": name })).unwrap();
+        app.session
+            .edit(name, |doc, a| {
+                let l = doc.layer_mut(a.unwrap()).unwrap();
+                l.surface_mut().unwrap().fill_rect(rect, &colour);
+                if name == "Shade" {
+                    l.clipped = true;
+                } else {
+                    l.blend = photocraft_color::BlendMode::Multiply;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    app.session.execute("layer.select", json!({"layer": fill.0})).unwrap();
+    app.ui.mask_target = true;
+    begin(&mut app, &gpu_ctx()).unwrap();
+    let t = app.ui.transform.as_mut().unwrap();
+    t.quad = t.quad.map(|[x, y]| [x + 4.0, y + 2.0]);
+    let idx = app.session.active_index().unwrap();
+    let (shown, key) = crate::transform_tool::exact_display_doc(&mut app, idx).expect("the canvas shows the document with the mask moved");
+    assert!(super::exact::showing(&app), "so the box draws no moving colour over it");
+    assert_eq!(crate::transform_tool::exact_display_doc(&mut app, idx).unwrap().1, key, "made once for a box position");
+    let whole = Rect::new(0, 0, 64, 64);
+    let preview = preview::composite_image(&shown, whole, 4096).0;
+    commit(&mut app);
+    assert!(app.ui.transform.is_none());
+    let committed = preview::composite_image(&app.session.active().unwrap().doc, whole, 4096).0;
+    let px = |img: &egui::ColorImage, x: usize, y: usize| img.pixels[y * 64 + x];
+    assert_eq!(px(&committed, 32, 32), px(&preview, 32, 32), "the Multiply lines over the moved colour");
+    assert_ne!(px(&committed, 25, 25), px(&committed, 42, 42), "the clipped shading shows where the moved mask reveals");
+    assert!(preview.pixels == committed.pixels, "the canvas under the box is the committed document");
+}
+
+/// User report: "when free transforming a layer with a blend mode, it will revert back to normal".
+/// The moving pixels were drawn over the document in Normal; the box now shows the document with
+/// the layer moved, so its blend mode, and a Multiply layer over it, look as they will.
+#[test]
+fn a_blending_layer_under_the_box_keeps_its_blend_mode() {
+    use photocraft_geom::Rect;
+    let mut app = app_with_square(64, Rect::new(8, 8, 24, 24));
+    let square = app.session.active().unwrap().active_layer.unwrap();
+    // A plain Normal layer over a plain background keeps the quick preview.
+    begin(&mut app, &gpu_ctx()).unwrap();
+    let idx = app.session.active_index().unwrap();
+    assert!(crate::transform_tool::exact_display_doc(&mut app, idx).is_none(), "a Normal layer needs no document");
+    cancel(&mut app);
+    app.session
+        .edit("blend", |doc, _| {
+            let bg = doc.layers.first().unwrap().id;
+            doc.layer_mut(bg).unwrap().surface_mut().unwrap().fill_rect(Rect::new(0, 0, 64, 64), &[0.1, 0.5, 0.9, 1.0]);
+            doc.layer_mut(square).unwrap().blend = photocraft_color::BlendMode::Screen;
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("layer.new.layer", json!({ "name": "Lines" })).unwrap();
+    app.session
+        .edit("Lines", |doc, a| {
+            let l = doc.layer_mut(a.unwrap()).unwrap();
+            l.surface_mut().unwrap().fill_rect(Rect::new(10, 12, 50, 16), &[0.3, 0.3, 0.3, 1.0]);
+            l.blend = photocraft_color::BlendMode::Multiply;
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("layer.select", json!({"layer": square.0})).unwrap();
+    begin(&mut app, &gpu_ctx()).unwrap();
+    let t = app.ui.transform.as_mut().unwrap();
+    t.quad = t.quad.map(|[x, y]| [x + 6.0, y + 3.0]);
+    let (shown, _) = crate::transform_tool::exact_display_doc(&mut app, idx).expect("the canvas shows the document with the layer moved");
+    assert!(super::exact::showing(&app), "so the box draws no Normal copy of the layer over it");
+    let whole = Rect::new(0, 0, 64, 64);
+    let preview = preview::composite_image(&shown, whole, 4096).0;
+    commit(&mut app);
+    assert!(app.ui.transform.is_none());
+    let committed = preview::composite_image(&app.session.active().unwrap().doc, whole, 4096).0;
+    let px = |img: &egui::ColorImage, x: usize, y: usize| img.pixels[y * 64 + x];
+    assert_ne!(px(&committed, 20, 20), egui::Color32::from_rgb(255, 0, 0), "Screen over blue is not plain red");
+    assert_eq!(px(&committed, 20, 14), px(&preview, 20, 14), "the Multiply lines over the moved layer");
+    assert!(preview.pixels == committed.pixels, "the canvas under the box is the committed document");
+}

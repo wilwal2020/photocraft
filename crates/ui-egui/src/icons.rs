@@ -188,10 +188,10 @@ pub fn tool_icon(t: Tool) -> &'static str {
 pub fn button_chrome(ui: &egui::Ui, rect: Rect, selected: bool, hovered: bool) -> Color32 {
     let t = Tokens::get(ui.ctx());
     if selected {
-        ui.painter().rect_filled(rect, t.radius_sm, t.accent_soft);
-        ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(rect, t.control_radius(), t.accent_soft);
+        ui.painter().rect_stroke(rect, t.control_radius(), egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
     } else if hovered {
-        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+        ui.painter().rect_filled(rect, t.control_radius(), t.hover);
     }
     if selected {
         t.accent_text
@@ -215,34 +215,110 @@ pub fn button_with_icon_size(ui: &mut egui::Ui, name: &str, box_size: f32, icon_
 /// [`button_with_icon_size`] whose tooltip shows only when `show_tip`; the tooltip text still
 /// names the button (for screen readers and tests) when it is hidden.
 pub fn button_with_icon_size_tip(ui: &mut egui::Ui, name: &str, box_size: f32, icon_size: f32, selected: bool, tooltip: &str, show_tip: bool) -> Response {
+    icon_button_ex(ui, name, box_size, icon_size, selected, true, tooltip, show_tip)
+}
+
+/// [`button_with_icon_size_tip`] that leaves a selected button's box to the caller when
+/// `selected_box` is false: the toolbar draws one sliding highlight under its tools instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_button_ex(
+    ui: &mut egui::Ui,
+    name: &str,
+    box_size: f32,
+    icon_size: f32,
+    selected: bool,
+    selected_box: bool,
+    tooltip: &str,
+    show_tip: bool,
+) -> Response {
     let t = Tokens::get(ui.ctx());
-    let style = IconButtonStyle {
-        normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: egui::Stroke::NONE, icon: t.icon },
-        hovered: ButtonVisuals { fill: t.hover, stroke: egui::Stroke::NONE, icon: t.text },
-        pressed: None,
-        selected: ButtonVisuals { fill: t.accent_soft, stroke: egui::Stroke::new(1.0, t.accent_border), icon: t.accent_text },
-        corner_radius: t.radius_sm.into(),
-        focus_stroke: egui::Stroke::new(1.0, t.accent),
-    };
     let label = if tooltip.is_empty() { name } else { tl!(tooltip) };
-    let resp = IconButton::new(label, Vec2::splat(box_size), &style).selected(selected).show(ui, |ui, rect, tint| {
-        paint(ui, rect, name, icon_size, tint);
-    });
+    let flair = crate::flair::Flair::get(ui.ctx());
+    let resp = if flair.any_button() && box_size.is_finite() && box_size > 4.0 && box_size <= 4096.0 {
+        animated_icon_button(ui, name, box_size, icon_size, selected, selected_box, label)
+    } else {
+        let style = IconButtonStyle {
+            normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: egui::Stroke::NONE, icon: t.icon },
+            hovered: ButtonVisuals { fill: t.hover, stroke: egui::Stroke::NONE, icon: t.text },
+            pressed: None,
+            selected: if selected_box {
+                ButtonVisuals { fill: t.accent_soft, stroke: egui::Stroke::new(1.0, t.accent_border), icon: t.accent_text }
+            } else {
+                ButtonVisuals { fill: Color32::TRANSPARENT, stroke: egui::Stroke::NONE, icon: t.accent_text }
+            },
+            corner_radius: t.control_radius().into(),
+            focus_stroke: egui::Stroke::new(1.0, t.accent),
+        };
+        IconButton::new(label, Vec2::splat(box_size), &style).selected(selected).show(ui, |ui, rect, tint| {
+            paint(ui, rect, name, icon_size, tint);
+        })
+    };
     if tooltip.is_empty() || !show_tip { resp } else { resp.on_hover_text(label) }
+}
+
+/// An icon button with the interaction effects (Preferences › Interface): the same box, tint
+/// and focus ring as the shared [`IconButton`], with a fading hover, a press that sinks, a ripple
+/// and an icon that lifts.
+fn animated_icon_button(ui: &mut egui::Ui, name: &str, box_size: f32, icon_size: f32, selected: bool, selected_box: bool, label: &str) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+    let ctx = ui.ctx().clone();
+    let r = t.control_radius();
+    let hover = crate::flair::hover(&ctx, resp.id, resp.hovered());
+    let sunk = crate::flair::press(&ctx, resp.id, resp.is_pointer_button_down_on());
+    let shape = crate::flair::pressed_rect(rect, sunk, 0.1);
+    let tint = if selected {
+        if selected_box {
+            ui.painter().rect_filled(shape, r, t.accent_soft);
+            ui.painter().rect_stroke(shape, r, egui::Stroke::new(1.0, t.accent_border), egui::StrokeKind::Inside);
+        }
+        t.accent_text
+    } else {
+        if hover > 0.0 {
+            ui.painter().rect_filled(shape, r, t.hover.gamma_multiply(hover));
+        }
+        crate::flair::mix(t.icon, t.text, hover)
+    };
+    crate::flair::ripple(ui, &resp, shape, t.text);
+    let (lift, scale) = crate::flair::icon_lift(&ctx, resp.id, resp.hovered());
+    paint_scaled(ui, shape.translate(lift), name, icon_size, scale, tint);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(2.0), r, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    }
+    resp
+}
+
+/// [`paint`] at `scale` times `size`. Past 1 the icon is drawn from a slightly larger raster, so
+/// a lifted icon stays sharp and an icon at rest keeps its exact-size one.
+fn paint_scaled(ui: &egui::Ui, rect: Rect, name: &str, size: f32, scale: f32, tint: Color32) {
+    if (scale - 1.0).abs() < 1e-3 || !scale.is_finite() {
+        paint(ui, rect, name, size, tint);
+        return;
+    }
+    let r = Rect::from_center_size(rect.center(), Vec2::splat(size * scale));
+    image(name, (size * 1.1).round(), tint).paint_at(ui, r);
 }
 
 /// Rail toggle: "on" gets a quiet filled background and full-strength icon (no accent).
 pub fn rail_button(ui: &mut egui::Ui, name: &str, box_size: f32, on: bool, tooltip: &str) -> Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    // Interaction effects (Preferences › Interface; instant when off).
+    let ctx = ui.ctx().clone();
+    let hover = crate::flair::hover(&ctx, resp.id, resp.hovered());
+    let sunk = crate::flair::press(&ctx, resp.id, resp.is_pointer_button_down_on());
+    let shape = crate::flair::pressed_rect(rect, sunk, 0.1);
     if on {
-        ui.painter().rect_filled(rect, t.radius_sm, t.card);
-        ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+        ui.painter().rect_filled(shape, t.control_radius(), t.card);
+        ui.painter().rect_stroke(shape, t.control_radius(), egui::Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
+    } else if hover > 0.0 {
+        ui.painter().rect_filled(shape, t.control_radius(), t.hover.gamma_multiply(hover));
     }
-    let tint = if on || resp.hovered() { t.text } else { t.text_faint };
-    paint(ui, rect, name, (box_size * 0.52).round(), tint);
+    let tint = if on { t.text } else { crate::flair::mix(t.text_faint, t.text, hover) };
+    crate::flair::ripple(ui, &resp, shape, t.text);
+    let (lift, scale) = crate::flair::icon_lift(&ctx, resp.id, resp.hovered());
+    paint_scaled(ui, shape.translate(lift), name, (box_size * 0.52).round(), scale, tint);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tl!(tooltip)));
     resp.on_hover_text(tl!(tooltip))
 }

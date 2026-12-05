@@ -280,10 +280,11 @@ pub fn dispatch_pressed(app: &mut PhotocraftApp, ctx: &egui::Context, focus: Foc
         }
         let id = clip_key_command(app, delete_key_command(app, id));
         let owner = key_owner(app, ctx);
-        // A brush key during a stroke waits for it to end (`brush_key_repeat::painting`).
-        let waits = crate::brush_key_repeat::IDS.contains(&id.as_str()) && crate::brush_key_repeat::painting(app);
+        // A brush key during a stroke waits for it to end, but for the size keys of a stroke
+        // that takes them as it goes (`brush_key_repeat::waits`).
+        let waits = crate::brush_key_repeat::waits(app, &id);
         if !waits {
-            dispatch_as(app, ctx, &id, last);
+            crate::brush_key_repeat::run(app, &id, |app| dispatch_as(app, ctx, &id, last));
         }
         crate::brush_key_repeat::pressed(app, ctx, &id, key, !waits);
         ran = true;

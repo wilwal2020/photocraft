@@ -282,7 +282,10 @@ fn specks_narrower_than_the_gap_still_fill() {
         for x in [6, 10, 13, 31] {
             assert!(filled(&r, x, 15), "gap {gap}: the speck at x {x}");
         }
-        assert!(!filled(&r, 8, 15) && !filled(&r, 2, 2), "gap {gap}: lines and outside stay");
+        // The strokes between the specks are filled under, as the Smart Fill brush does (user
+        // request); the outline's outer side and the paper past it stay.
+        assert!(filled(&r, 8, 15), "gap {gap}: under the stroke between two specks");
+        assert!(!filled(&r, 4, 15) && !filled(&r, 2, 2), "gap {gap}: outside stays");
     }
 }
 
@@ -302,9 +305,12 @@ fn anti_aliasing_softens_the_edge() {
     let mut img = Img::new(20, 20, CLEAR);
     img.outline(5, 5, 15, 15);
     let r = img.click(10, 10, FillOptions::default()).unwrap();
-    let edge = r.at(6, 10);
+    // The soft edge lies on the line; the paper the fill takes is whole up to it.
+    let edge = r.at(5, 10);
     assert!(edge > 0.0 && edge < 1.0, "{edge}");
+    assert_eq!(r.at(6, 10), 1.0);
     assert_eq!(r.at(10, 10), 1.0);
+    assert_eq!(r.at(3, 10), 0.0, "nothing past the line");
 }
 
 #[test]
@@ -368,9 +374,12 @@ fn click_region_whole_page(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &Fi
     } else {
         let mut fill = seed_fill(&spot, w, h, gap, [o.image_border; 4], si, None)?;
         fill_pockets(&mut fill, &free, &strength, margin, w, h, gap, 0.0);
+        take_slivers(&mut fill, &free, &strength, margin, w, h);
         fill
     };
+    follow_valleys(&mut fill, &free, &strength, w, h);
     scale(&mut fill, &strength, &free, w, h, o);
+    cover_inner_ink(&mut fill, &free, w, h);
     to_region(&fill, w, h, area, o.anti_alias, Some(&free))
 }
 
@@ -529,7 +538,7 @@ fn the_lasso_box_gives_what_the_whole_page_gave() {
                     for border in [false, true] {
                         let o = FillOptions { close_gap: gap, scale: amount, scaling, image_border: border, tolerance: 20.0, ..FillOptions::default() };
                         let got = enclosed_region(&img.px, img.area(), &lasso, Target::Transparent, &o);
-                        let want = enclosed_in(&img.px, img.area(), &lasso, w, h, [border; 4], Target::Transparent, &o, None);
+                        let want = enclosed_in(&img.px, img.area(), &lasso, (&[], 0.0), w, h, [border; 4], Target::Transparent, &o, None);
                         assert_eq!(got, want, "page {page}, lasso {k} {poly:?}, gap {gap}, {scaling:?} {amount}, border {border}");
                         checked += 1;
                         let r = (gap + 2.0) / 2.0;
@@ -969,8 +978,8 @@ fn the_far_edge_of_a_line_beside_another_flat_stays() {
 }
 
 /// A patch of cross-hatching drawn inside the area is an island in the fill: all its cells fill,
-/// the middle ones too (only the cells at its rim did). The same patch joined to the outline is
-/// part of the outline, and its cells are left for Paint Unfilled Area.
+/// the middle ones too (only the cells at its rim did). Joined to the outline, its cells are
+/// slivers beside the fill and fill as well, from the fill inwards.
 #[test]
 fn a_patch_of_cross_hatching_inside_the_area_fills_whole() {
     let grid = |img: &mut Img, x0: usize, y0: usize| {
@@ -994,7 +1003,101 @@ fn a_patch_of_cross_hatching_inside_the_area_fills_whole() {
         img.set(x, 16, INK);
     }
     let r = img.click(5, 5, o).unwrap();
-    assert!(!filled(&r, 16, 16), "the middle cell of a patch that is part of the outline");
+    for (cx, cy) in [(12, 12), (16, 16), (20, 20)] {
+        assert!(filled(&r, cx, cy), "the cell at ({cx}, {cy}) of a patch joined to the outline");
+    }
+}
+
+/// A box whose upper part is cut off by a heavy line `heavy` px thick from y = 20, with a thin
+/// line at y = 17 above it from wall to wall: a slit 2 px high between the two.
+fn slit_above_a_line(heavy: usize) -> Img {
+    let mut img = Img::new(60, 40, WHITE);
+    img.outline(1, 1, 58, 38);
+    for x in 1..59 {
+        img.set(x, 17, INK);
+        for y in 20..20 + heavy {
+            img.set(x, y, INK);
+        }
+    }
+    img
+}
+
+/// User report: the slit between a lace edge and the heavy line beside it, and the tips of wedges
+/// where two lines meet at a shallow angle, stayed unfilled, to be filled by hand each time.
+#[test]
+fn a_slit_between_a_thin_line_and_a_heavy_one_fills() {
+    let img = slit_above_a_line(6);
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, anti_alias: false, ..FillOptions::default() };
+    let r = img.click(10, 8, o).unwrap();
+    for x in [3, 30, 56] {
+        assert!(filled(&r, x, 18) && filled(&r, x, 19), "the slit at x = {x}");
+    }
+    assert!(filled(&r, 30, 17), "the thin line between, filled under");
+    assert!(!filled(&r, 30, 30), "the area below the heavy line");
+}
+
+/// A slit with another area just across its line is a band between the two (a flat of its own).
+#[test]
+fn a_band_between_two_areas_stays() {
+    let img = slit_above_a_line(2);
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, anti_alias: false, ..FillOptions::default() };
+    let r = img.click(10, 8, o).unwrap();
+    assert!(!filled(&r, 30, 18) && !filled(&r, 30, 19), "the band");
+}
+
+/// Hatching between the area and another one (a hatched tree trunk against the sky) is the
+/// other one's shading: its strips stay, all of them, not just the one beside that area.
+#[test]
+fn hatching_against_another_area_stays() {
+    let mut img = Img::new(60, 40, WHITE);
+    img.outline(1, 1, 58, 38);
+    for x in [20usize, 25, 30] {
+        for y in 6..=32 {
+            img.set(x, y, INK);
+        }
+    }
+    for x in 20..=35 {
+        img.set(x, 6, INK);
+        img.set(x, 32, INK);
+    }
+    // The last stroke is a wall from top to bottom: another area lies beyond it.
+    for y in 1..39 {
+        img.set(35, y, INK);
+    }
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, anti_alias: false, ..FillOptions::default() };
+    let r = img.click(5, 5, o).unwrap();
+    for x in [22, 27, 32] {
+        assert!(!filled(&r, x, 15), "the strip at x = {x}");
+    }
+    assert!(!filled(&r, 45, 15), "the other area");
+}
+
+/// User report: the strips of paper between grey hatching strokes stayed unfilled, too long for
+/// pockets, and the grey strokes showed the paper behind them.
+#[test]
+fn the_strips_between_grey_hatching_strokes_fill() {
+    let grey = [135, 135, 135, 255];
+    let mut img = Img::new(60, 40, WHITE);
+    img.outline(1, 1, 58, 38);
+    // A patch of four strokes 2 px wide, closed at both ends: strips 3 px wide and 25 px long.
+    for x in [20usize, 25, 30, 35] {
+        for y in 6..=32 {
+            img.set(x, y, grey);
+            img.set(x + 1, y, grey);
+        }
+    }
+    for x in 20..=36 {
+        img.set(x, 6, grey);
+        img.set(x, 32, grey);
+    }
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, scale: 1.0, ..FillOptions::default() };
+    let r = img.click(5, 5, o).unwrap();
+    for x in [23, 28, 33] {
+        assert!(r.at(x, 15) == 1.0, "the strip at x = {x}");
+    }
+    for x in [20, 21, 26, 36] {
+        assert!(r.at(x, 15) == 1.0, "the stroke at x = {x}, under whole");
+    }
 }
 
 /// A box with ink from wall to wall across its middle: `dot(x, y)` says where, for `x` in
@@ -1022,12 +1125,13 @@ fn a_fill_runs_through_a_field_of_tone_dots() {
     let img = box_with_band(|x, y| (y - 18) % 4 < 2 && (x + 2 * ((y - 18) / 4)) % 4 < 2);
     let o = FillOptions { close_gap: 4.0, anti_alias: false, ..FillOptions::default() };
     let r = img.click(30, 8, o).unwrap();
+    // All the box, the dots too: the fill lies all round them, so it goes on under them.
     for y in 2..42 {
         for x in 2..58 {
-            let paper = img.px[y * 60 + x] == WHITE;
-            assert_eq!(filled(&r, x as i32, y as i32), paper, "({x}, {y}): all the paper in the box, and no dot");
+            assert!(filled(&r, x, y), "({x}, {y})");
         }
     }
+    assert!(!filled(&r, 0, 20), "nothing past the outline");
     // Ignore Thin Lines takes the dots for paper, and fills them with the rest.
     let r = img.click(30, 8, FillOptions { thin_lines: 3.0, ..o }).unwrap();
     assert!(filled(&r, 30, 36), "through the field with thin lines ignored too");
@@ -1047,4 +1151,136 @@ fn a_dotted_line_still_closes() {
         }
     }
     assert!(img.click(30, 8, FillOptions { close_gap: 0.0, ..o }).is_some_and(|r| filled(&r, 30, 36)), "open without Close Gap");
+}
+
+/// A soft grey stroke 3 px wide down x = 20..=22 (strength 120, 200, 120), inside a box.
+fn grey_stroke_in_box() -> Img {
+    let mut img = Img::new(44, 30, WHITE);
+    img.outline(1, 1, 42, 28);
+    for y in 6..24 {
+        for (x, v) in [(20, 135u8), (21, 55), (22, 135)] {
+            img.set(x, y, [v, v, v, 255]);
+        }
+    }
+    img
+}
+
+/// User report: a grey stroke inside the area showed a paler core through it: the fill tucked
+/// under it from each side only as far as Area Scaling reached, and its soft edge faded out there.
+/// The fill now lies whole under ink it is on both sides of.
+#[test]
+fn a_grey_stroke_inside_the_area_fills_under_whole() {
+    let img = grey_stroke_in_box();
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, scale: 1.0, ..FillOptions::default() };
+    let r = img.click(8, 14, o).unwrap();
+    for x in 19..=23 {
+        assert_eq!(r.at(x, 14), 1.0, "x = {x}");
+    }
+    // Its ends, inside the area, too.
+    assert_eq!(r.at(21, 6), 1.0);
+    assert_eq!(r.at(21, 23), 1.0);
+    // The outline has the fill on one side only: Area Scaling's pixel into it, and nothing past.
+    assert_eq!(r.at(0, 14), 0.0);
+}
+
+/// A box split in two by a black slab over x = 20..=40 from wall to wall (the rest white paper).
+fn black_slab() -> Img {
+    let mut img = Img::new(60, 40, WHITE);
+    img.outline(1, 1, 58, 38);
+    for y in 2..=37 {
+        for x in 20..=40 {
+            img.set(x, y, INK);
+        }
+    }
+    img
+}
+
+/// The Fill options of the user's reports: colour margin 33 %, Close Gap 2, Darkest 1.
+fn user_fill() -> FillOptions {
+    FillOptions { tolerance: 33.0, close_gap: 2.0, scale: 1.0, anti_alias: false, ..FillOptions::default() }
+}
+
+/// User report: a strip between two lines narrowed past its last paper pixel and ran on into the
+/// corner as a grey channel, and the fill stopped where the paper did. It follows the channel (a
+/// valley: darker ink on both sides) to its end.
+#[test]
+fn a_strip_running_on_as_a_grey_channel_fills_to_its_end() {
+    let mut img = black_slab();
+    let grey = [125, 125, 125, 255];
+    for x in 20..=34 {
+        img.set(x, 20, grey);
+    }
+    let r = img.click(8, 20, user_fill()).unwrap();
+    for x in [20, 27, 34] {
+        assert!(filled(&r, x, 20), "the channel at x = {x}");
+    }
+    assert!(!filled(&r, 30, 15) && !filled(&r, 50, 20), "the slab round it, and the paper past it");
+}
+
+/// User report: a slit of paper inside a spike of hair, its mouth choked by grey ink, stayed
+/// white. The fill follows the grey mouth into it and takes it whole.
+#[test]
+fn a_slit_behind_a_grey_mouth_fills() {
+    let mut img = black_slab();
+    let grey = [125, 125, 125, 255];
+    for x in 20..=24 {
+        img.set(x, 20, grey);
+    }
+    for x in 25..=32 {
+        img.set(x, 20, WHITE);
+        img.set(x, 21, WHITE);
+    }
+    let r = img.click(8, 20, user_fill()).unwrap();
+    for x in [22, 25, 28, 32] {
+        assert!(filled(&r, x, 20) && filled(&r, x, 21), "the slit at x = {x}");
+    }
+    assert!(!filled(&r, 50, 20), "the paper past the slab");
+}
+
+/// User report: a grey pixel at the tip of a strip touched the fill only across a corner, and Area
+/// Scaling's one pixel didn't reach it (a diagonal step is longer), so it showed grey.
+#[test]
+fn a_grey_tip_pixel_across_a_corner_fills() {
+    let mut img = black_slab();
+    img.set(19, 20, INK);
+    img.set(20, 20, [65, 65, 65, 255]);
+    let r = img.click(8, 20, user_fill()).unwrap();
+    assert!(filled(&r, 20, 20));
+    assert!(!filled(&r, 22, 20), "the slab behind it");
+}
+
+/// A grey channel through a wall between two areas is shared: the fill takes the half nearer it,
+/// as flats meet in the middle of a line, and nothing of the area beyond.
+#[test]
+fn a_grey_channel_through_a_wall_is_shared() {
+    let mut img = Img::new(60, 40, WHITE);
+    img.outline(1, 1, 58, 38);
+    for y in 1..39 {
+        for x in 27..=33 {
+            img.set(x, y, if y == 20 { [125, 125, 125, 255] } else { INK });
+        }
+    }
+    let r = img.click(8, 20, FillOptions { scale: 0.0, ..user_fill() }).unwrap();
+    for x in 27..=30 {
+        assert!(filled(&r, x, 20), "our half at x = {x}");
+    }
+    for x in [32, 33, 34, 45] {
+        assert!(!filled(&r, x, 20), "their half at x = {x}");
+    }
+}
+
+/// The same grey line as an outline between two areas: the fill tucks under it from its side and
+/// doesn't cover it whole, so the area beyond keeps its own colour through the grey line.
+#[test]
+fn a_grey_outline_is_not_covered_from_one_side() {
+    let mut img = grey_stroke_in_box();
+    for y in 2..28 {
+        for x in [20, 21, 22] {
+            img.set(x, y, img.px[14 * 44 + x]);
+        }
+    }
+    let o = FillOptions { tolerance: 33.0, close_gap: 2.0, scale: 1.0, ..FillOptions::default() };
+    let r = img.click(8, 14, o).unwrap();
+    assert_eq!(r.at(19, 14), 1.0);
+    assert!(r.at(22, 14) < 1.0 && r.at(23, 14) == 0.0, "{} {}", r.at(22, 14), r.at(23, 14));
 }

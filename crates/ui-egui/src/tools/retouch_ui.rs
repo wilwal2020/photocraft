@@ -1382,7 +1382,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                         .clicked()
                     {
                         remove_pending_commit(app);
-                    } else if crate::widgets::secondary_button(ui, "⊘", 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
+                    } else if crate::widgets::cancel_button(ui, 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
                         remove_pending_cancel(app);
                     }
                 });

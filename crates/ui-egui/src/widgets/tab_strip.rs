@@ -42,7 +42,7 @@ pub fn overflow_button(ui: &mut Ui, id: egui::Id, r: Rect, tip: &str, labels: &[
     let mut paint_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
     paint_ui.set_clip_rect(r.intersect(ui.clip_rect()));
     if resp.hovered() {
-        paint_ui.painter().rect_filled(r.shrink2(vec2(1.0, 3.0)), t.radius_sm, t.hover.gamma_multiply(0.6));
+        paint_ui.painter().rect_filled(r.shrink2(vec2(1.0, 3.0)), t.control_radius(), t.hover.gamma_multiply(0.6));
     }
     crate::icons::paint(&paint_ui, r, "chevrons-right", 16.0, t.text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
@@ -143,12 +143,12 @@ pub fn pill_tabs(ui: &mut Ui, id: egui::Id, area: Rect, tabs: &[&str], selected:
             // 2 pt between pills, as the old horizontal layout had.
             let r = Rect::from_min_max(r.min, pos2((r.right() - 2.0).max(r.left()), r.bottom()));
             if active {
-                crate::widgets::surface(ui, r, t.hover, true);
+                crate::widgets::surface_rounded(ui, r, t.hover, true, t.control_radius());
                 if !t.bevel {
-                    ui.painter().rect_stroke(r, t.radius_sm, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+                    ui.painter().rect_stroke(r, t.control_radius(), Stroke::new(1.0, t.field_border), StrokeKind::Inside);
                 }
             } else if resp.hovered() {
-                ui.painter().rect_filled(r, t.radius_sm, t.hover.gamma_multiply(0.6));
+                ui.painter().rect_filled(r, t.control_radius(), t.hover.gamma_multiply(0.6));
             }
             let color = if active { t.text } else { t.text_dim };
             ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).galley_with_override_text_color(r.center() - galley.size() / 2.0, galley, color);

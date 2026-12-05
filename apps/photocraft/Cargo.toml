@@ -115,6 +115,9 @@ winit = { version = "=0.30.13", default-features = false, features = ["wayland-c
 # Safe Windows screen-capture bindings; Linux uses the pure-Rust X11 client/portal.
 xcap = "=0.9.8"
 winsafe = { version = "=0.0.29", default-features = false, features = ["user"] }
+# The process allocator on Windows (main.rs): the system heap's alloc and free were about 14 % of the UI
+# thread in a frame (upstream #15493). MIT.
+mimalloc = { version = "=0.1.52", default-features = false }
 
 # tests/mac_menu_appkit.rs: reads AppKit's menu bar back and sends it real key events.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

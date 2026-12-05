@@ -762,6 +762,8 @@ pub struct PuppetSolver {
     pin_tris: Vec<Vec<usize>>,
     /// Vertices of components without pins (held at rest).
     anchored: Vec<bool>,
+    /// Each vertex's connected component (a representative vertex of it).
+    component: Vec<usize>,
     matrix: Csr,
     chol: Option<BandChol>,
     pin_weight: f64,
@@ -838,6 +840,7 @@ impl PuppetSolver {
             }
         }
         let anchored: Vec<bool> = (0..nv).map(|v| !pinned_root[find(&mut parent, v)]).collect();
+        let component: Vec<usize> = (0..nv).map(|v| find(&mut parent, v)).collect();
         // Rotation-fixed pins: the triangles around the pin's nearest vertex.
         let pin_tris: Vec<Vec<usize>> = bound
             .iter()
@@ -879,7 +882,7 @@ impl PuppetSolver {
         }
         let matrix = Csr::from_triplets(nv, trip);
         let chol = BandChol::new(&matrix);
-        PuppetSolver { mesh, w, bound, pin_tris, anchored, matrix, chol, pin_weight }
+        PuppetSolver { mesh, w, bound, pin_tris, anchored, component, matrix, chol, pin_weight }
     }
 
     /// The ARAP energy of `v` for the given per-triangle linear maps (plus the pin terms).
@@ -1009,6 +1012,13 @@ impl PuppetSolver {
         if nv == 0 {
             return (v, Vec::new());
         }
+        if mode == PuppetMode::Distort
+            && let Some(v) = self.two_pin_similarity(pin_dst, rotations)
+        {
+            let rigid = self.local(&v, PuppetMode::Rigid, rotations);
+            let e = self.energy_with(&v, &rigid, pin_dst);
+            return (v, vec![e; iterations]);
+        }
         if init.is_none_or(|i| i.len() != nv) {
             // Start from R = I, or with rotated pins, each triangle turned by the inverse-distance
             // weighted angle of the rotated pins (ARAP alone propagates a turn only slowly).
@@ -1056,6 +1066,51 @@ impl PuppetSolver {
             energies.push(self.energy_with(&v, &rigid, pin_dst));
         }
         (v, energies)
+    }
+
+    /// Distort with exactly two pins, both on one piece and neither's rotation fixed: that piece
+    /// only scaled and turned so each pin lands on its place, nothing skewed or bent, as in
+    /// Photoshop (user report, 2026-12-03). This is also where Distort's energy (similarities per
+    /// triangle) is lowest, exactly zero, but the local/global rounds only creep towards it and
+    /// left the shape sheared. Other pieces stay where they are. `None` when it doesn't apply.
+    fn two_pin_similarity(&self, pin_dst: &[[f64; 2]], rotations: &[Option<f64>]) -> Option<Vec<[f64; 2]>> {
+        let ([b0, b1], [d0, d1]) = (self.bound.as_slice(), pin_dst) else { return None };
+        if rotations.iter().any(Option::is_some) {
+            return None;
+        }
+        let x = &self.mesh.verts;
+        let piece = |b: &Bound| self.component.get(b.verts[0]).copied();
+        if piece(b0).is_none() || piece(b0) != piece(b1) {
+            return None;
+        }
+        let at = |b: &Bound| {
+            (0..3).try_fold([0.0, 0.0], |a, k| {
+                let p = x.get(b.verts[k])?;
+                Some([a[0] + b.bary[k] * p[0], a[1] + b.bary[k] * p[1]])
+            })
+        };
+        let (s0, s1) = (at(b0)?, at(b1)?);
+        let ds = [s1[0] - s0[0], s1[1] - s0[1]];
+        let dd = [d1[0] - d0[0], d1[1] - d0[1]];
+        let n = ds[0] * ds[0] + ds[1] * ds[1];
+        // Pins on one spot fix no scale or turn: leave it to the solver.
+        if n.is_nan() || n <= 1e-12 || !dd.iter().chain(d0).all(|c| c.is_finite()) {
+            return None;
+        }
+        // Scale × rotation as a complex number: (d1 − d0) / (s1 − s0).
+        let a = [(dd[0] * ds[0] + dd[1] * ds[1]) / n, (dd[1] * ds[0] - dd[0] * ds[1]) / n];
+        Some(
+            x.iter()
+                .zip(&self.anchored)
+                .map(|(p, &held)| {
+                    if held {
+                        return *p;
+                    }
+                    let q = [p[0] - s0[0], p[1] - s0[1]];
+                    [d0[0] + a[0] * q[0] - a[1] * q[1], d0[1] + a[0] * q[1] + a[1] * q[0]]
+                })
+                .collect(),
+        )
     }
 
     /// Energy of the current state with the rigid best fit (for monitoring).
@@ -1494,6 +1549,48 @@ mod tests {
         }
         let (vd, _) = solver.solve(&dst, &rot, PuppetMode::Distort, 30, None);
         assert_ne!(v, vd);
+    }
+
+    /// The pinned shape's vertices as `f` maps their rest positions, within `tol`.
+    fn follows(solver: &PuppetSolver, v: &[[f64; 2]], tol: f64, f: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+        solver.mesh.verts.iter().zip(v).zip(&solver.anchored).all(|((x, p), &held)| held || dist2(f(*x), *p) < tol * tol)
+    }
+
+    #[test]
+    fn distort_with_two_pins_only_scales_and_turns_the_shape() {
+        let s = blob(SampleType::U8);
+        let b = s.content_bounds();
+        let mesh = build_mesh(&s, b, PuppetDensity::Normal, 2.0);
+        let src = [[28.0, 14.0], [64.0, 62.0]];
+        // Pulled apart 1.5× and turned 30° about the first pin.
+        let (sn, cs) = 30f64.to_radians().sin_cos();
+        let similar = |p: [f64; 2]| {
+            let q = [1.5 * (p[0] - src[0][0]), 1.5 * (p[1] - src[0][1])];
+            [src[0][0] + 5.0 + cs * q[0] - sn * q[1], src[0][1] - 3.0 + sn * q[0] + cs * q[1]]
+        };
+        let dst = [similar(src[0]), similar(src[1])];
+        let solver = PuppetSolver::new(mesh, &src, &[false; 2]);
+        let (v, e) = solver.solve(&dst, &[None; 2], PuppetMode::Distort, ITERATIONS, None);
+        assert_eq!(e.len(), ITERATIONS);
+        // Every vertex sits where scaling and turning puts it: nothing sheared or bent.
+        assert!(follows(&solver, &v, 1e-6, similar));
+        // Warm-started (a drag) it is the same.
+        let (w, _) = solver.solve(&dst, &[None; 2], PuppetMode::Distort, 4, Some(&v));
+        assert!(follows(&solver, &w, 1e-6, similar));
+        // Pins swapped round: turned half a circle.
+        let flipped = [src[1], src[0]];
+        let (v, _) = solver.solve(&flipped, &[None; 2], PuppetMode::Distort, ITERATIONS, None);
+        let mid = [(src[0][0] + src[1][0]) / 2.0, (src[0][1] + src[1][1]) / 2.0];
+        assert!(follows(&solver, &v, 1e-6, |p| [2.0 * mid[0] - p[0], 2.0 * mid[1] - p[1]]));
+        // Rigid and Normal still bend as before, and a fixed pin rotation goes through the solver.
+        let (r, _) = solver.solve(&dst, &[None; 2], PuppetMode::Rigid, ITERATIONS, None);
+        assert!(!follows(&solver, &r, 0.5, similar));
+        let (f, _) = solver.solve(&dst, &[Some(90.0), None], PuppetMode::Distort, ITERATIONS, None);
+        assert!(!follows(&solver, &f, 1e-6, similar));
+        // Both pins on one spot: nothing to scale by, so the solver decides (and doesn't blow up).
+        let same = PuppetSolver::new(solver.mesh.clone(), &[src[0], src[0]], &[false; 2]);
+        let (v, _) = same.solve(&[dst[0], dst[1]], &[None; 2], PuppetMode::Distort, 5, None);
+        assert!(v.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
     }
 
     #[test]

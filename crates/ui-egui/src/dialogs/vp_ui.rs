@@ -1284,7 +1284,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             .clicked()
         {
             let _ = commit(app);
-        } else if crate::widgets::secondary_button(ui, "⊘", 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
+        } else if crate::widgets::cancel_button(ui, 32.0).on_hover_text(tl!("Cancel (Esc)")).clicked() {
             app.distort.vanishing = None;
         }
     });

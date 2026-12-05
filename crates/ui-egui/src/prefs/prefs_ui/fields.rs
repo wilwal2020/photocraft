@@ -54,6 +54,10 @@ pub(super) fn humanize(key: &str) -> String {
     if key == "notificationDurationSeconds" {
         return "Notification Duration (seconds)".into();
     }
+    // Interface › Interaction Effects: the master switch and its effects.
+    if let Some((_, label, _)) = EFFECTS.iter().find(|(k, _, _)| *k == key) {
+        return (*label).into();
+    }
     if key == "floatPanelsInOwnWindows" {
         return "Float Panels in Own Windows".into();
     }
@@ -74,6 +78,10 @@ pub(super) fn humanize(key: &str) -> String {
     }
     if key == "glideAfterDrag" {
         return "Lists Glide On After a Drag".into();
+    }
+    // A brush moves only when dragged from the selection (a pen grazing the list moves nothing).
+    if key == "brushDragNeedsSelection" {
+        return "Move Brushes Only Once Selected".into();
     }
     // Performance: presentation without vsync (#1343); like the other graphics settings, it
     // takes effect when the window next opens.
@@ -346,6 +354,55 @@ fn pref_group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
+/// Interface › Interaction Effects, in the dialog's order: (key, label, what it does). The first
+/// is the switch for all of them; the rest only act while it is on (see `crate::flair`).
+pub(super) const EFFECTS: [(&str, &str, &str); 10] = [
+    ("interactionEffects", "Interaction Effects", "Small motions on buttons, icons, tabs, menus and dialogs. Never on the canvas."),
+    ("effectSmoothHover", "Smooth Hover", "Hover colours fade in and out instead of switching at once."),
+    ("effectPressDown", "Press Down", "Buttons and icon buttons sink a little while held and spring back."),
+    ("effectClickRipple", "Click Ripple", "A soft circle spreads from where a button is pressed."),
+    ("effectSlidingSelection", "Sliding Selection", "The selected tool's and layer's highlight glides to its new place."),
+    ("effectAccentGlow", "Accent Glow", "Blue and red buttons glow on hover; a focused text field gets a blue halo."),
+    ("effectIconLift", "Icon Lift", "Icons rise a little and grow slightly under the pointer."),
+    ("effectMenuMotion", "Menu and Dialog Motion", "Menus, lists and dialogs slide and scale into place as they open."),
+    ("effectCheckPop", "Check Box Pop", "A check box pops and its tick draws itself when checked."),
+    ("effectTooltipFade", "Tooltip Fade", "Tooltips and popups fade in more gently."),
+];
+
+/// The Interaction Effects group: the switch, then each effect, greyed out while it is off.
+fn effects_group(ui: &mut egui::Ui, obj: &mut Map<String, Value>, shown: &[&str]) {
+    let keys: Vec<&(&str, &str, &str)> = EFFECTS.iter().filter(|(k, _, _)| shown.contains(k)).collect();
+    if keys.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    pref_group(ui, "Interaction Effects", |ui| {
+        let master = obj.get("interactionEffects").and_then(Value::as_bool).unwrap_or(false);
+        for &&(key, label, what) in &keys {
+            let Some(mut on) = obj.get(key).and_then(Value::as_bool) else { continue };
+            let is_master = key == "interactionEffects";
+            let changed = ui
+                .add_enabled_ui(is_master || master, |ui| {
+                    ui.horizontal(|ui| {
+                        if !is_master {
+                            ui.add_space(18.0);
+                        }
+                        crate::widgets::checkbox(ui, &mut on, label).on_hover_text(tl!(what)).changed()
+                    })
+                    .inner
+                })
+                .inner;
+            if changed {
+                obj.insert(key.to_string(), json!(on));
+            }
+            if is_master {
+                ui.label(RichText::new(tl!(what)).small().color(t.text_dim));
+                ui.add_space(2.0);
+            }
+        }
+    });
+}
+
 /// Preferences › Interface laid out like Photoshop's: the theme and canvas settings, then UI
 /// language, font size and scaling, then everything else, and the Custom Theme editor. Compact enough that the language
 /// shows without scrolling in a small window (#2532). A search (`query`, lowercased) hides the
@@ -358,7 +415,9 @@ fn interface_groups(ui: &mut egui::Ui, obj: &mut Map<String, Value>, keys: &[Str
     let pick = |names: &[&str]| names.iter().filter(|n| shown(n)).map(|n| n.to_string()).collect::<Vec<_>>();
     let appearance = pick(&APPEARANCE);
     let presentation = pick(&PRESENTATION);
-    let rest = keys.iter().filter(|k| !APPEARANCE.contains(&k.as_str()) && !PRESENTATION.contains(&k.as_str()) && shown(k));
+    let effect = |k: &str| EFFECTS.iter().any(|(e, _, _)| *e == k);
+    let effects: Vec<&str> = EFFECTS.iter().map(|(k, _, _)| *k).filter(|k| shown(k)).collect();
+    let rest = keys.iter().filter(|k| !APPEARANCE.contains(&k.as_str()) && !PRESENTATION.contains(&k.as_str()) && !effect(k) && shown(k));
     // Checkboxes line up at the left edge, as in Photoshop; the other options keep a label column.
     let (checks, other): (Vec<String>, Vec<String>) = rest.cloned().partition(|k| obj.get(k).is_some_and(Value::is_boolean));
     let rows = AppearanceRows::matching(query);
@@ -382,6 +441,7 @@ fn interface_groups(ui: &mut egui::Ui, obj: &mut Map<String, Value>, keys: &[Str
             grid("interface-options").show(ui, |ui| field_rows(ui, "interface", obj, other, lang));
         });
     }
+    effects_group(ui, obj, &effects);
     // Last, so Presentation still shows without scrolling in a small window (#2532).
     if obj.contains_key("customTheme") && custom_theme_matches(query) {
         pref_group(ui, "Custom Theme", |ui| custom_theme_editor(ui, obj, system));

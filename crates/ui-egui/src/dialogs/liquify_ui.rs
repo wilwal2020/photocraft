@@ -23,6 +23,11 @@ use crate::widgets;
 /// Longest side of the preview proxy (px).
 const PROXY_SIDE: usize = 1600;
 const MAX_VIEW_PREVIEW_PIXELS: usize = 8 * 1024 * 1024;
+/// The largest Liquify brush diameter (px).
+const MAX_SIZE: f32 = 15000.0;
+/// Time a frame may spend rendering new tiles of the zoomed-in preview ([`DetailTile`]) beyond
+/// the first; the rest wait for the next frames, with the proxy in their place meanwhile.
+const DETAIL_BUDGET_MS: f64 = 6.0;
 const LEFT_W: f32 = 48.0;
 const RIGHT_W: f32 = 292.0;
 const REDO_STACK_LIMIT: usize = 100;
@@ -160,7 +165,7 @@ impl LiquifyOpts {
         let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n as f32);
         let flag = |k: &str| v.get(k).and_then(Value::as_bool);
         if let Some(n) = num("size") {
-            self.size = n.clamp(1.0, 15000.0);
+            self.size = n.clamp(1.0, MAX_SIZE);
         }
         for (k, slot) in
             [("density", &mut self.density), ("pressure", &mut self.pressure), ("rate", &mut self.rate), ("backdropOpacity", &mut self.backdrop_opacity)]
@@ -244,12 +249,13 @@ pub struct LiquifyDialog {
     tex: Option<TextureHandle>,
     /// Proxy pixels to re-render and upload (x0, y0, x1, y1).
     dirty: Option<[usize; 4]>,
-    /// Document-pixel preview used above 100% zoom.
+    /// Document-pixel preview used above 100% zoom: the part of the image in view, drawn from
+    /// tiles of `tile_side` document pixels a side ([`DetailTile`]), keyed by their column and row
+    /// from the canvas's corner.
     view_bounds: Option<Rect>,
-    view_out: Vec<[u8; 4]>,
+    tile_side: i32,
+    tiles: std::collections::HashMap<(i32, i32), DetailTile>,
     view_source_scratch: Vec<[f32; 4]>,
-    view_tex: Option<TextureHandle>,
-    view_dirty: Option<Rect>,
     /// The backdrop and the Use it shows (see [`LiquifyOpts::backdrop_layer`]).
     backdrop: Option<(Option<u64>, TextureHandle)>,
     mask_tex: Option<TextureHandle>,
@@ -261,6 +267,8 @@ pub struct LiquifyDialog {
     hover: Option<[f64; 2]>,
     /// Alt+right-drag (or Control+Alt-drag) resizing the brush: screen anchor, starting size, starting density.
     brush_resize: Option<(Pos2, f32, f32)>,
+    /// A brush size key being held ([`size_keys`]).
+    size_key: Option<SizeKey>,
     last_dab: f64,
     /// Last dab + proxy update time (ms), shown in the footer.
     pub dab_ms: f64,
@@ -277,6 +285,31 @@ pub struct LiquifyDialog {
     /// The document's selection when the dialog opened, which OK applies Liquify through: the
     /// preview mixes the same way (#9541). `None` without one.
     selection: Option<PreviewSelection>,
+}
+
+/// A tile of the preview above 100 % zoom: the layer at its own resolution through the field.
+/// Panning renders only the tiles it brings into view, a few a frame, rather than the whole view
+/// again every frame, which made panning a zoomed-in Liquify lag (user report).
+struct DetailTile {
+    /// Its document pixels (within the canvas).
+    bounds: Rect,
+    /// Premultiplied RGBA8, row-major over `bounds`.
+    out: Vec<[u8; 4]>,
+    tex: Option<TextureHandle>,
+    /// Pixels to render again (document px, within `bounds`).
+    dirty: Option<Rect>,
+    /// Rendering it was refused (`render_full_resolution`'s source limit): the proxy shows there.
+    failed: bool,
+}
+
+/// A brush size key being held: which way it steps, and when it went down and last stepped
+/// (seconds, egui's clock), so it repeats on the brush keys' own clock (`brush_key_repeat`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SizeKey {
+    key: egui::Key,
+    up: bool,
+    pressed: f64,
+    last: f64,
 }
 
 /// The selection a Liquify preview is shown through, as the engine applies it on OK
@@ -338,6 +371,63 @@ fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
     })
 }
 
+/// The side of the zoomed-in preview's tiles for a view `longest` document pixels across: about
+/// a third of it, so a pan brings in a few tiles at a time, from 64 to 512 px.
+fn detail_tile_side(longest: f64) -> i32 {
+    let third = if longest.is_finite() { (longest / 3.0).clamp(1.0, 4096.0) as u32 } else { 512 };
+    third.max(64).next_power_of_two().min(512) as i32
+}
+
+/// Mixes `dirty` pixels (document px, within `bounds`) of a source-resolution preview `out` over
+/// the original by the selection `sel`.
+fn select_into(sel: Option<&PreviewSelection>, source: &Surface, bounds: Rect, dirty: Rect, out: &mut [[u8; 4]]) {
+    let Some(sel) = sel else { return };
+    let (w, dw) = (bounds.width() as usize, dirty.width() as usize);
+    // One row of originals at a time.
+    let mut old = vec![[0.0f32; 4]; dw];
+    for y in dirty.y0..dirty.y1 {
+        sel.base.as_ref().map_or(source, |(b, _)| b).read_rgba_into(Rect::new(dirty.x0, y, dirty.x1, y + 1), &mut old);
+        for x in dirty.x0..dirty.x1 {
+            let c = sel.mask.value(x, y).clamp(0.0, 1.0);
+            if c >= 1.0 {
+                continue;
+            }
+            let at = ((y - bounds.y0) as usize) * w + (x - bounds.x0) as usize;
+            if let (Some(new), Some(o)) = (out.get_mut(at), old.get((x - dirty.x0) as usize)) {
+                // Straight to premultiplied, as the preview's pixels are.
+                let o = [o[0] * o[3], o[1] * o[3], o[2] * o[3], o[3]];
+                *new = mix(*new, o, c);
+            }
+        }
+    }
+}
+
+/// Uploads tile `key`'s `dirty` pixels: a partial update, or the whole tile as its first texture.
+fn upload_tile(ctx: &egui::Context, tile: &mut DetailTile, key: (i32, i32), dirty: Rect) {
+    let b = tile.bounds;
+    let w = b.width() as usize;
+    let color = |p: &[u8; 4]| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]);
+    match &mut tile.tex {
+        Some(tex) => {
+            let (x0, y0) = ((dirty.x0 - b.x0) as usize, (dirty.y0 - b.y0) as usize);
+            let (x1, y1) = ((dirty.x1 - b.x0) as usize, (dirty.y1 - b.y0) as usize);
+            let mut px = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            for y in y0..y1 {
+                if let Some(row) = tile.out.get(y * w + x0..y * w + x1) {
+                    px.extend(row.iter().map(color));
+                }
+            }
+            if px.len() == (x1 - x0) * (y1 - y0) {
+                tex.set_partial([x0, y0], egui::ColorImage::new([x1 - x0, y1 - y0], px), egui::TextureOptions::NEAREST);
+            }
+        }
+        None => {
+            let image = egui::ColorImage::new([w, b.height() as usize], tile.out.iter().map(color).collect());
+            tile.tex = Some(ctx.load_texture(format!("liquify-detail-{}-{}", key.0, key.1), image, egui::TextureOptions::NEAREST));
+        }
+    }
+}
+
 impl LiquifyDialog {
     pub fn describe(&self) -> Value {
         json!({
@@ -371,13 +461,31 @@ impl LiquifyDialog {
         }
     }
 
+    /// The field changed in `doc_rect`: the proxy's pixels there are drawn again now, and the
+    /// frame's upload takes everything changed since the last one. Only this change's pixels are
+    /// rendered: rendering the frame's whole union again after every dab made a quick stroke's
+    /// frames cost more with each pointer move.
     fn mark(&mut self, doc_rect: Rect, mask: bool) {
         if doc_rect.is_empty() {
             return;
         }
-        self.dirty = union(self.dirty, self.proxy.proxy_rect(doc_rect));
-        self.view_dirty = union_rect(self.view_dirty, doc_rect);
+        let r = self.proxy.proxy_rect(doc_rect);
+        if r[0] < r[2] && r[1] < r[3] {
+            self.render_proxy(r);
+        }
+        self.dirty = union(self.dirty, r);
+        self.dirty_tiles(doc_rect);
         self.mask_dirty |= mask;
+    }
+
+    /// The zoomed-in preview's tiles must render `r` (document px) again.
+    fn dirty_tiles(&mut self, r: Rect) {
+        for t in self.tiles.values_mut() {
+            let hit = r.intersect(&t.bounds);
+            if !hit.is_empty() {
+                t.dirty = union_rect(t.dirty, hit);
+            }
+        }
     }
 
     /// Starts a stroke; `alt` draws with the selected tool's opposite (see [`alt_tool`]).
@@ -391,7 +499,6 @@ impl LiquifyDialog {
         let t0 = crate::gpu_canvas::now_ms();
         let d = self.field.stroke_begin(&s, p);
         self.mark(d, matches!(s.tool, LiquifyTool::Freeze | LiquifyTool::Thaw));
-        self.render_dirty();
         self.dab_ms = crate::gpu_canvas::now_ms() - t0;
         self.cur = Some((s, p));
         self.last_dab = now;
@@ -407,7 +514,6 @@ impl LiquifyDialog {
         let d = self.field.stroke_segment_live(&s, last, p, ms);
         s.points.push(vec![p[0], p[1], p[2], ms]);
         self.mark(d, matches!(s.tool, LiquifyTool::Freeze | LiquifyTool::Thaw));
-        self.render_dirty();
         self.dab_ms = crate::gpu_canvas::now_ms() - t0;
         self.cur = Some((s, p));
         self.last_dab = now;
@@ -437,7 +543,6 @@ impl LiquifyDialog {
         let d = self.field.apply_stroke(&s);
         self.strokes.push(s);
         self.mark(d, true);
-        self.render_dirty();
     }
 
     /// Applies a whole-field operation (Reconstruct…, mask buttons) as a stroke.
@@ -449,7 +554,6 @@ impl LiquifyDialog {
         let d = self.field.apply_stroke(&s);
         self.strokes.push(s);
         self.mark(d, true);
-        self.render_dirty();
     }
 
     fn rebuild(&mut self) {
@@ -457,7 +561,7 @@ impl LiquifyDialog {
         self.dirty = Some([0, 0, self.proxy.w, self.proxy.h]);
         // Undo rebuilds the whole field. The zoomed viewport is a separate buffer; leaving it
         // clean kept the pre-undo pixels on screen until the next zoom (#4100).
-        self.view_dirty = self.view_bounds;
+        self.dirty_tiles(self.canvas);
         self.mask_dirty = true;
         self.render_dirty();
     }
@@ -479,7 +583,6 @@ impl LiquifyDialog {
             let d = self.field.apply_stroke(&stroke);
             self.strokes.push(stroke);
             self.mark(d, true);
-            self.render_dirty();
         }
     }
 
@@ -526,30 +629,6 @@ impl LiquifyDialog {
         }
     }
 
-    /// Mixes the source-resolution preview's `dirty` pixels (document px, within `bounds`) over
-    /// the original by the selection.
-    fn select_view(&mut self, bounds: Rect, dirty: Rect) {
-        let Some(sel) = &self.selection else { return };
-        let (w, dw) = (bounds.width() as usize, dirty.width() as usize);
-        // One row of originals at a time: the crop can be millions of pixels.
-        let mut old = vec![[0.0f32; 4]; dw];
-        for y in dirty.y0..dirty.y1 {
-            sel.base.as_ref().map_or(&self.source, |(b, _)| b).read_rgba_into(Rect::new(dirty.x0, y, dirty.x1, y + 1), &mut old);
-            for x in dirty.x0..dirty.x1 {
-                let c = sel.mask.value(x, y).clamp(0.0, 1.0);
-                if c >= 1.0 {
-                    continue;
-                }
-                let at = ((y - bounds.y0) as usize) * w + (x - bounds.x0) as usize;
-                if let (Some(new), Some(o)) = (self.view_out.get_mut(at), old.get((x - dirty.x0) as usize)) {
-                    // Straight to premultiplied, as the preview's pixels are.
-                    let o = [o[0] * o[3], o[1] * o[3], o[2] * o[3], o[3]];
-                    *new = mix(*new, o, c);
-                }
-            }
-        }
-    }
-
     /// Turns Preview on or off: the whole preview is redrawn with, or without, the warp.
     pub fn set_preview(&mut self, on: bool) {
         if on == self.preview {
@@ -559,13 +638,20 @@ impl LiquifyDialog {
         self.preview = on;
         self.dirty = Some([0, 0, self.proxy.w, self.proxy.h]);
         self.render_dirty();
-        self.view_dirty = self.view_bounds;
+        self.dirty_tiles(self.canvas);
     }
 
     /// Builds or updates the visible source-resolution viewport. At ordinary zoom the whole-layer
-    /// proxy remains cheaper; above 100%, a full-resolution crop is enough to fill the preview.
+    /// proxy remains cheaper; above 100%, the layer's own pixels fill the preview, in tiles
+    /// ([`DetailTile`]): changed pixels of tiles in view render at once (a stroke shows on its
+    /// frame), and tiles a pan brings into view render nearest the middle first, then the ring
+    /// around the view ahead of the next pan, as long as [`DETAIL_BUDGET_MS`] lasts (at least one
+    /// a frame). Re-rendering and re-uploading the whole view on every pan frame made panning a
+    /// zoomed-in Liquify lag (user report).
     fn update_view_preview(&mut self, ctx: &egui::Context, area: ERect) {
         if self.zoom <= 1.0 {
+            self.view_bounds = None;
+            self.tiles.clear();
             return;
         }
         let half_w = f64::from(area.width() / self.zoom) * 0.5;
@@ -578,75 +664,107 @@ impl LiquifyDialog {
             clamp_x((self.center[0] + half_w).ceil()),
             clamp_y((self.center[1] + half_h).ceil()),
         );
-        if bounds.is_empty() {
+        let pixels = (bounds.width() as usize).checked_mul(bounds.height() as usize);
+        if bounds.is_empty() || pixels.is_none_or(|n| n > MAX_VIEW_PREVIEW_PIXELS) {
             self.view_bounds = None;
-            self.view_tex = None;
-            self.view_dirty = None;
+            self.tiles.clear();
             return;
         }
-        let (w, h) = (bounds.width() as usize, bounds.height() as usize);
-        let Some(len) = w.checked_mul(h).filter(|n| *n <= MAX_VIEW_PREVIEW_PIXELS) else {
-            self.view_bounds = None;
-            self.view_tex = None;
-            self.view_dirty = None;
-            return;
-        };
-        if self.view_bounds != Some(bounds) || self.view_out.len() != len {
-            if self.view_out.try_reserve(len.saturating_sub(self.view_out.len())).is_err() {
-                self.view_bounds = None;
-                self.view_tex = None;
-                self.view_dirty = None;
-                return;
-            }
-            self.view_out.resize(len, [0; 4]);
-            self.view_bounds = Some(bounds);
-            self.view_tex = None;
-            self.view_dirty = Some(bounds);
-        }
-        let Some(dirty) = self.view_dirty.take().map(|r| r.intersect(&bounds)) else { return };
-        if dirty.is_empty() {
-            return;
+        self.view_bounds = Some(bounds);
+        // From the view's size, not the part of it over the image, so a pan to the image's edge
+        // keeps the tiles.
+        let side = detail_tile_side(2.0 * half_w.max(half_h));
+        if side != self.tile_side {
+            self.tiles.clear();
+            self.tile_side = side;
         }
         let started = crate::gpu_canvas::now_ms();
-        let field = self.identity.as_ref().filter(|_| !self.preview).unwrap_or(&self.field);
-        let rendered = if self.native_proxy.is_some() {
-            render_components(&self.source, self.canvas, field, 1.0, &self.target, bounds, dirty, &mut self.view_out)
-        } else {
-            ProxyImage::render_full_resolution(&self.source, field, bounds, dirty, &mut self.view_out, &mut self.view_source_scratch)
-        };
-        if !rendered {
-            self.view_bounds = None;
-            self.view_tex = None;
+        let [i0, j0, i1, j1] = self.tile_range(bounds);
+        let all = self.tile_range(self.canvas);
+        let ring = [(i0 - 1).max(all[0]), (j0 - 1).max(all[1]), (i1 + 1).min(all[2]), (j1 + 1).min(all[3])];
+        // Tiles past the ring are forgotten: the memory stays about the view's.
+        self.tiles.retain(|&(i, j), _| i >= ring[0] && i < ring[2] && j >= ring[1] && j < ring[3]);
+        let (ci, cj) = (f64::from(i0 + i1 - 1) / 2.0, f64::from(j0 + j1 - 1) / 2.0);
+        let mut order: Vec<(bool, (i32, i32))> =
+            (ring[1]..ring[3]).flat_map(|j| (ring[0]..ring[2]).map(move |i| ((i0..i1).contains(&i) && (j0..j1).contains(&j), (i, j)))).collect();
+        let far = |(i, j): (i32, i32)| (f64::from(i) - ci).hypot(f64::from(j) - cj);
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(far(a.1).total_cmp(&far(b.1))));
+        let (mut made, mut waiting, mut rendered) = (0usize, false, false);
+        for (visible, key) in order {
+            if !self.tiles.contains_key(&key) {
+                if made > 0 && crate::gpu_canvas::now_ms() - started > DETAIL_BUDGET_MS {
+                    waiting |= visible;
+                    continue;
+                }
+                let b = self.tile_rect(key);
+                let len = (b.width() as usize).saturating_mul(b.height() as usize);
+                let mut out = Vec::new();
+                if b.is_empty() || out.try_reserve_exact(len).is_err() {
+                    continue;
+                }
+                out.resize(len, [0; 4]);
+                self.tiles.insert(key, DetailTile { bounds: b, out, tex: None, dirty: Some(b), failed: false });
+                made += 1;
+            }
+            rendered |= self.render_tile(ctx, key);
+        }
+        if waiting {
+            ctx.request_repaint();
+        }
+        if rendered {
             self.preview_ms = crate::gpu_canvas::now_ms() - started;
-            return;
         }
-        self.select_view(bounds, dirty);
-        let x0 = (dirty.x0 - bounds.x0) as usize;
-        let y0 = (dirty.y0 - bounds.y0) as usize;
-        let x1 = (dirty.x1 - bounds.x0) as usize;
-        let y1 = (dirty.y1 - bounds.y0) as usize;
-        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
-        for y in y0..y1 {
-            if let Some(row) = self.view_out.get(y * w + x0..y * w + x1) {
-                pixels.extend(row.iter().map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])));
+    }
+
+    /// The tiles (columns `[0]..[2]`, rows `[1]..[3]`) that cover `r`.
+    fn tile_range(&self, r: Rect) -> [i32; 4] {
+        if r.is_empty() {
+            return [0; 4];
+        }
+        let s = self.tile_side.max(1);
+        let (ox, oy) = (self.canvas.x0, self.canvas.y0);
+        [(r.x0 - ox).div_euclid(s), (r.y0 - oy).div_euclid(s), (r.x1 - 1 - ox).div_euclid(s) + 1, (r.y1 - 1 - oy).div_euclid(s) + 1]
+    }
+
+    /// Tile `(i, j)`'s document pixels.
+    fn tile_rect(&self, (i, j): (i32, i32)) -> Rect {
+        let s = self.tile_side.max(1);
+        let (x, y) = (self.canvas.x0.saturating_add(i.saturating_mul(s)), self.canvas.y0.saturating_add(j.saturating_mul(s)));
+        Rect::new(x, y, x.saturating_add(s), y.saturating_add(s)).intersect(&self.canvas)
+    }
+
+    /// Renders tile `key`'s changed pixels (all of them while it has no texture yet) and uploads
+    /// them; whether there were any.
+    fn render_tile(&mut self, ctx: &egui::Context, key: (i32, i32)) -> bool {
+        let Some(mut tile) = self.tiles.remove(&key) else { return false };
+        let dirty = tile.dirty.take().map(|r| if tile.tex.is_none() { tile.bounds } else { r.intersect(&tile.bounds) }).filter(|r| !r.is_empty());
+        if let Some(dirty) = dirty {
+            let field = self.identity.as_ref().filter(|_| !self.preview).unwrap_or(&self.field);
+            let ok = if self.native_proxy.is_some() {
+                render_components(&self.source, self.canvas, field, 1.0, &self.target, tile.bounds, dirty, &mut tile.out)
+            } else {
+                ProxyImage::render_full_resolution(&self.source, field, tile.bounds, dirty, &mut tile.out, &mut self.view_source_scratch)
+            };
+            tile.failed = !ok;
+            if ok {
+                select_into(self.selection.as_ref(), &self.source, tile.bounds, dirty, &mut tile.out);
+                upload_tile(ctx, &mut tile, key, dirty);
             }
         }
-        let image = egui::ColorImage::new([x1 - x0, y1 - y0], pixels);
-        match &mut self.view_tex {
-            Some(tex) => tex.set_partial([x0, y0], image, egui::TextureOptions::NEAREST),
-            None => {
-                // A new viewport always starts dirty over its full bounds.
-                self.view_tex = Some(ctx.load_texture(
-                    "liquify-detail",
-                    {
-                        let pixels = self.view_out.iter().map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])).collect();
-                        egui::ColorImage::new([w, h], pixels)
-                    },
-                    egui::TextureOptions::NEAREST,
-                ));
-            }
+        self.tiles.insert(key, tile);
+        dirty.is_some()
+    }
+
+    /// Where document rect `r` lies in the proxy texture.
+    fn proxy_uv(&self, r: Rect) -> ERect {
+        let p = &self.proxy;
+        let (pw, ph) = (p.w as f64 * p.scale, p.h as f64 * p.scale);
+        if !(pw > 0.0 && ph > 0.0) {
+            return ERect::NOTHING;
         }
-        self.preview_ms = crate::gpu_canvas::now_ms() - started;
+        let u = |x: i32| ((f64::from(x) - f64::from(p.bounds.x0)) / pw) as f32;
+        let v = |y: i32| ((f64::from(y) - f64::from(p.bounds.y0)) / ph) as f32;
+        ERect::from_min_max(pos2(u(r.x0), v(r.y0)), pos2(u(r.x1), v(r.y1)))
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
@@ -775,10 +893,9 @@ fn open_on(
         tex: None,
         dirty: None,
         view_bounds: None,
-        view_out: Vec::new(),
+        tile_side: 0,
+        tiles: std::collections::HashMap::new(),
         view_source_scratch: Vec::new(),
-        view_tex: None,
-        view_dirty: None,
         backdrop: None,
         mask_tex: None,
         mask_dirty: true,
@@ -787,6 +904,7 @@ fn open_on(
         center,
         hover: None,
         brush_resize: None,
+        size_key: None,
         last_dab: 0.0,
         dab_ms: 0.0,
         preview_ms: 0.0,
@@ -916,15 +1034,15 @@ fn brush_resize_gesture(mods: egui::Modifiers, secondary: bool) -> bool {
     if secondary { crate::brush_resize::is_right_gesture(mods) } else { crate::brush_resize::is_gesture(mods) }
 }
 
-/// Horizontal motion sets the diameter (the circle's edge follows the pointer). Vertical motion
-/// sets density, Liquify's edge falloff, over 200 px of travel.
+/// The brush tools' resize drag (`brush_resize::resized`), on Liquify's brush: horizontal motion
+/// sets the diameter (the circle's edge follows the pointer), vertical motion the density,
+/// Liquify's edge falloff, at the rate the brushes' hardness takes and the same way round (down is
+/// denser, as down is harder). Density had its own, nearly twice as quick rate, so the same
+/// drag felt different in Liquify (user report).
 fn resized_brush(start_size: f32, start_density: f32, dx: f32, dy: f32, zoom: f32) -> (f32, f32) {
-    // Liquify stores density as 0–100; the shared brush gesture works on normalized hardness.
-    // Use the same zoom-corrected screen movement and size limits as the main canvas.
     let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
-    // Density keeps its 200 px travel; the canvas hardness took Photoshop's slower rate (#11891).
-    let dy = dy * crate::brush_resize::HARDNESS_TRAVEL / 200.0;
-    let (size, density) = crate::brush_resize::resized((start_size, start_density / 100.0), f64::from(dx / zoom), f64::from(dy / zoom), zoom);
+    let start = (start_size, start_density / 100.0);
+    let (size, density) = crate::brush_resize::resized_up_to(start, f64::from(dx / zoom), f64::from(dy / zoom), zoom, MAX_SIZE);
     (size, (density * 100.0).round())
 }
 
@@ -1008,8 +1126,96 @@ pub fn history_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The brush size keys as Edit › Keyboard Shortcuts binds them (`tools.decreaseBrushSize` and
+/// `tools.increaseBrushSize`: `[` and `]` unless changed there, with their alternates), each with
+/// whether it grows the brush. Liquify sizes its brush with the brush tools' keys (user report: a
+/// rebound key did nothing here).
+fn size_keys(app: &PhotocraftApp) -> Vec<(bool, egui::KeyboardShortcut)> {
+    let prefs = app.session.prefs();
+    let mut keys = Vec::new();
+    for (id, up) in [("tools.decreaseBrushSize", false), ("tools.increaseBrushSize", true)] {
+        let main = prefs.shortcut(id, photocraft_engine::commands::find(id).and_then(|c| c.shortcut));
+        let all = main.map(str::to_string).into_iter().chain(prefs.alternates(id, main));
+        keys.extend(all.filter_map(|k| crate::shortcuts::parse(&k)).map(|sc| (up, sc)));
+    }
+    keys
+}
+
+/// The next Liquify brush size from `size`: the brush tools' `[` / `]` steps
+/// (`brush_key_cmds::size_step`), then on in 100 px steps to Liquify's larger maximum.
+fn size_step(size: f32, up: bool) -> f32 {
+    use photocraft_engine::brush_key_cmds::{MAX_SIZE as TABLE_MAX, size_step};
+    if size >= TABLE_MAX && (up || size > TABLE_MAX) {
+        let hundreds = size / 100.0;
+        let next = if up { (hundreds.floor() + 1.0) * 100.0 } else { (hundreds.ceil() - 1.0) * 100.0 };
+        return next.clamp(TABLE_MAX, MAX_SIZE);
+    }
+    size_step(size, up).min(MAX_SIZE)
+}
+
+/// The brush size keys ([`size_keys`]): a press steps the size, and holding the key steps it on
+/// the brush keys' own clock (Size Key Repeat, `brush_key_repeat`), the system's repeats dropped,
+/// as with the brush tools. They come before the tool letters, so a size key rebound to a letter
+/// (S, W…) sizes the brush rather than picking that tool.
+fn brush_size_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let bound = size_keys(app);
+    let repeat = app.ui.tool_options.brush_key_repeat.clone();
+    let Some(d) = app.distort.liquify.as_mut() else { return };
+    let presses: Vec<(bool, egui::Key, bool)> = ctx.input_mut(|i| {
+        let mut hits = Vec::new();
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, repeat, .. } => {
+                match bound.iter().find(|(_, sc)| crate::shortcuts::key_matches(sc, *key, *modifiers)) {
+                    Some((up, _)) => {
+                        hits.push((*up, *key, *repeat));
+                        false
+                    }
+                    None => true,
+                }
+            }
+            _ => true,
+        });
+        hits
+    });
+    let now = ctx.input(|i| i.time);
+    for (up, key, system_repeat) in presses {
+        if system_repeat && d.size_key.is_some_and(|h| h.key == key) {
+            continue;
+        }
+        d.opts.size = size_step(d.opts.size, up);
+        d.size_key = Some(SizeKey { key, up, pressed: now, last: now });
+    }
+    let Some(held) = d.size_key else { return };
+    if !ctx.input(|i| i.key_down(held.key)) {
+        d.size_key = None;
+        return;
+    }
+    let mut due = repeat.due(held.pressed, held.last);
+    if now + 1e-6 >= due {
+        d.opts.size = size_step(d.opts.size, held.up);
+        d.size_key = Some(SizeKey { last: now, ..held });
+        due = repeat.due(held.pressed, now);
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).clamp(0.0, 5.0)));
+}
+
+/// Liquify's tool letters, as the tool strip's tips name them.
+const TOOL_KEYS: [(egui::Key, LiquifyTool); 10] = [
+    (egui::Key::W, LiquifyTool::ForwardWarp),
+    (egui::Key::R, LiquifyTool::Reconstruct),
+    (egui::Key::E, LiquifyTool::Smooth),
+    (egui::Key::C, LiquifyTool::TwirlCw),
+    (egui::Key::S, LiquifyTool::Pucker),
+    (egui::Key::B, LiquifyTool::Bloat),
+    (egui::Key::O, LiquifyTool::PushLeft),
+    (egui::Key::F, LiquifyTool::Freeze),
+    (egui::Key::D, LiquifyTool::Thaw),
+    (egui::Key::L, LiquifyTool::LassoMask),
+];
+
 pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
     history_keys(app, ctx);
+    brush_size_keys(app, ctx);
     // ⌘+ / ⌘− / ⌘0 / ⌘1 (or their overrides) zoom the preview, not the canvas behind it (#7210).
     let nav = if app.distort.liquify.is_some() { crate::shortcuts::nav_shortcut(app, ctx) } else { None };
     let Some(d) = app.distort.liquify.as_mut() else { return };
@@ -1038,26 +1244,7 @@ pub fn keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
         d.global(LiquifyTool::ThawAll, None);
     }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)) {
-        // At least one pixel, or 2 px * 0.9 rounds back to 2 and `[` never reaches 1.
-        d.opts.size = (d.opts.size * 0.9).round().min(d.opts.size - 1.0).clamp(1.0, 15000.0);
-    }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)) {
-        d.opts.size = (d.opts.size * 1.1).round().max(d.opts.size + 1.0).min(15000.0);
-    }
-    let tools = [
-        (egui::Key::W, LiquifyTool::ForwardWarp),
-        (egui::Key::R, LiquifyTool::Reconstruct),
-        (egui::Key::E, LiquifyTool::Smooth),
-        (egui::Key::C, LiquifyTool::TwirlCw),
-        (egui::Key::S, LiquifyTool::Pucker),
-        (egui::Key::B, LiquifyTool::Bloat),
-        (egui::Key::O, LiquifyTool::PushLeft),
-        (egui::Key::F, LiquifyTool::Freeze),
-        (egui::Key::D, LiquifyTool::Thaw),
-        (egui::Key::L, LiquifyTool::LassoMask),
-    ];
-    for (k, t) in tools {
+    for (k, t) in TOOL_KEYS {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k)) {
             d.opts.tool = t;
         }
@@ -1080,20 +1267,9 @@ fn tool_icon(t: LiquifyTool) -> &'static str {
     }
 }
 
-fn shortcut(t: LiquifyTool) -> &'static str {
-    match t {
-        LiquifyTool::ForwardWarp => "W",
-        LiquifyTool::Reconstruct => "R",
-        LiquifyTool::Smooth => "E",
-        LiquifyTool::TwirlCw => "C",
-        LiquifyTool::Pucker => "S",
-        LiquifyTool::Bloat => "B",
-        LiquifyTool::PushLeft => "O",
-        LiquifyTool::Freeze => "F",
-        LiquifyTool::Thaw => "D",
-        LiquifyTool::LassoMask => "L",
-        _ => "",
-    }
+/// Tool `t`'s letter, unless a brush size key took it (`taken`, [`brush_size_keys`]).
+fn shortcut(t: LiquifyTool, taken: &[egui::Key]) -> Option<egui::Key> {
+    TOOL_KEYS.iter().find(|(_, tool)| *tool == t).map(|(k, _)| *k).filter(|k| !taken.contains(k))
 }
 
 /// The backdrop for Show Backdrop › Use `of`: the document as it is (All Layers, the liquified
@@ -1160,7 +1336,7 @@ fn backdrop_layering<T: Copy>(backdrop: Option<T>, mode: BackdropMode, opacity: 
 }
 
 /// Draws the dialog (a full-window layer over the app).
-fn draw_tool_strip(ui: &mut egui::Ui, painter: &egui::Painter, t: &Tokens, d: &mut LiquifyDialog, body: ERect) -> ERect {
+fn draw_tool_strip(ui: &mut egui::Ui, painter: &egui::Painter, t: &Tokens, d: &mut LiquifyDialog, body: ERect, taken: &[egui::Key]) -> ERect {
     // Left tool strip.
     let left = ERect::from_min_size(body.min, vec2(LEFT_W, body.height()));
     painter.rect_filled(left, 0.0, t.dock);
@@ -1171,7 +1347,10 @@ fn draw_tool_strip(ui: &mut egui::Ui, painter: &egui::Painter, t: &Tokens, d: &m
         let tip = match tool {
             // The lasso works on the same freeze mask as Freeze/Thaw.
             LiquifyTool::LassoMask => tl!("Freeze Lasso: drag to freeze an area, Alt-drag to thaw it (L)").to_string(),
-            _ => format!("{} ({})", tl!(tool.label()), shortcut(tool)),
+            _ => match shortcut(tool, taken) {
+                Some(k) => format!("{} ({})", tl!(tool.label()), k.name()),
+                None => tl!(tool.label()).to_string(),
+            },
         };
         if crate::icons::button(&mut strip, tool_icon(tool), 34.0, d.opts.tool == tool, &tip).clicked() {
             d.opts.tool = tool;
@@ -1242,6 +1421,15 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let mut mods = egui::Modifiers::NONE;
     let pinch_zooms = app.session.prefs().enhanced_controls.zoom_with_trackpad_pinch;
     let animated_zoom = app.session.prefs().general.animated_zoom;
+    // The brush resize drag's tip preview takes the brush tools' colour (Preferences ▸ Cursors).
+    let resize_tint = crate::brush_resize::preview_tint(app);
+    // The pen, as the canvas reads it for the brush tools (once a frame, whichever runs first).
+    app.stylus.use_pressure = app.session.prefs().tools.use_tablet_pressure;
+    let curve = app.session.prefs().tools.pressure_curve.clone();
+    app.stylus.set_pressure_curve(&curve);
+    app.stylus.update_for_frame(ctx.cumulative_frame_nr(), &ctx.input(|i| i.events.clone()));
+    // Tool letters the brush size keys took (a plain letter bound to one).
+    let taken: Vec<egui::Key> = size_keys(app).iter().filter(|(_, sc)| sc.modifiers.is_none()).map(|(_, sc)| sc.logical_key).collect();
     egui::Area::new(egui::Id::unique("liquify-dialog")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let Some(d) = app.distort.liquify.as_mut() else { return };
         d.upload(ctx);
@@ -1261,7 +1449,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             t.text,
         );
         let body = ERect::from_min_max(pos2(full.left(), title.bottom()), full.max);
-        let left = draw_tool_strip(ui, &painter, &t, d, body);
+        let left = draw_tool_strip(ui, &painter, &t, d, body, &taken);
         // Right properties panel.
         let right = ERect::from_min_size(pos2(body.right() - RIGHT_W, body.top()), vec2(RIGHT_W, body.height()));
         painter.rect_filled(right, 0.0, t.dock);
@@ -1269,80 +1457,7 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         // The properties scroll above the Preview row and the buttons.
         let props_rect = ERect::from_min_max(right.min + vec2(14.0, 12.0), pos2(right.right() - 14.0, (right.bottom() - 84.0).max(right.top() + 12.0)));
         let mut props = ui.new_child(egui::UiBuilder::new().max_rect(props_rect));
-        egui::ScrollArea::vertical().id_salt("liquify-props").show(&mut props, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            widgets::section_label(ui, tl!("Brush Tool Options"));
-            widgets::slider_row(ui, tl!("Size"), &mut d.opts.size, 1.0..=3000.0, "", None);
-            widgets::slider_row(ui, tl!("Density"), &mut d.opts.density, 0.0..=100.0, "", None);
-            widgets::slider_row(ui, tl!("Pressure"), &mut d.opts.pressure, 0.0..=100.0, "", None);
-            widgets::slider_row(ui, tl!("Rate"), &mut d.opts.rate, 0.0..=100.0, "", None);
-            widgets::hairline(ui);
-            widgets::section_label(ui, tl!("Brush Reconstruct Options"));
-            widgets::slider_row(ui, tl!("Amount"), &mut d.opts.reconstruct_amount, 0.0..=100.0, "%", None);
-            ui.horizontal(|ui| {
-                if widgets::secondary_button(ui, tl!("Reconstruct"), 110.0).clicked() {
-                    let a = f64::from(d.opts.reconstruct_amount);
-                    d.global(LiquifyTool::ReconstructAll, Some(a));
-                }
-                if widgets::secondary_button(ui, tl!("Restore All"), 110.0).clicked() {
-                    d.restore_all();
-                }
-            });
-            widgets::hairline(ui);
-            widgets::section_label(ui, tl!("Mask Options"));
-            ui.horizontal(|ui| {
-                if widgets::secondary_button(ui, tl!("None"), 70.0).clicked() {
-                    d.global(LiquifyTool::ThawAll, None);
-                }
-                if widgets::secondary_button(ui, tl!("Mask All"), 80.0).clicked() {
-                    d.global(LiquifyTool::FreezeAll, None);
-                }
-                if widgets::secondary_button(ui, tl!("Invert All"), 80.0).clicked() {
-                    d.global(LiquifyTool::InvertFreeze, None);
-                }
-            });
-            widgets::hairline(ui);
-            widgets::section_label(ui, tl!("View Options"));
-            widgets::checkbox(ui, &mut d.opts.show_mesh, tl!("Show Mesh"));
-            ui.horizontal(|ui| {
-                ui.label(tl!("Mesh Size"));
-                widgets::dropdown(
-                    ui,
-                    "liquify-mesh-size",
-                    tl!("Mesh Size"),
-                    &mut d.opts.mesh_size,
-                    &[(0, tl!("Small")), (1, tl!("Medium")), (2, tl!("Large"))],
-                    110.0,
-                );
-            });
-            widgets::checkbox(ui, &mut d.opts.show_mask, tl!("Show Mask"));
-            widgets::checkbox(ui, &mut d.opts.show_backdrop, tl!("Show Backdrop"));
-            if d.opts.show_backdrop {
-                ui.horizontal(|ui| {
-                    ui.label(tl!("Use"));
-                    let names: Vec<(Option<u64>, &str)> = backdrop_layers.iter().map(|(id, n)| (*id, n.as_str())).collect();
-                    widgets::dropdown_literal(ui, "liquify-backdrop-use", tl!("Layer"), &mut d.opts.backdrop_layer, &names, 150.0);
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tl!("Mode"));
-                    let modes = [(BackdropMode::InFront, tl!("In Front")), (BackdropMode::Behind, tl!("Behind")), (BackdropMode::Blend, tl!("Blend"))];
-                    widgets::dropdown(ui, "liquify-backdrop-mode", tl!("Mode"), &mut d.opts.backdrop_mode, &modes, 150.0);
-                });
-                widgets::slider_row(ui, tl!("Opacity"), &mut d.opts.backdrop_opacity, 0.0..=100.0, "", None);
-            }
-            widgets::hairline(ui);
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} stroke(s) · field {} px/node · dab {:.2} ms · preview {:.2} ms",
-                    d.strokes.len(),
-                    d.cell,
-                    d.dab_ms,
-                    d.preview_ms
-                ))
-                .color(t.text_faint)
-                .size(11.0),
-            );
-        });
+        egui::ScrollArea::vertical().id_salt("liquify-props").show(&mut props, |ui| draw_properties(ui, d, &t, &backdrop_layers));
         // Preview, centred above OK and Cancel as in Photoshop (#7905).
         let label_w = ui.fonts_mut(|f| f.layout_no_wrap(tl!("Preview").to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x);
         let row_w = (label_w + 30.0).min(RIGHT_W - 28.0);
@@ -1384,47 +1499,10 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             to_screen(d, area, [f64::from(d.canvas.x1), f64::from(d.canvas.y1)]),
         );
         let clip = painter.with_clip_rect(area);
-        widgets::checker(&clip, img.intersect(area), 8.0);
-        let uv = ERect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        let backdrop = d.backdrop.as_ref().filter(|_| d.opts.show_backdrop).map(|(_, t)| t.id());
-        let Layering { image: image_tint, behind, front } = backdrop_layering(backdrop, d.opts.backdrop_mode, d.opts.backdrop_opacity / 100.0);
-        if let Some((b, c)) = behind {
-            clip.image(b, img, uv, c);
-        }
-        if d.zoom > 1.0
-            && let (Some(bounds), Some(tex)) = (d.view_bounds, &d.view_tex)
-        {
-            let detail = ERect::from_min_max(
-                to_screen(d, area, [f64::from(bounds.x0), f64::from(bounds.y0)]),
-                to_screen(d, area, [f64::from(bounds.x1), f64::from(bounds.y1)]),
-            );
-            clip.image(tex.id(), detail, uv, image_tint);
-        } else {
-            // The proxy covers whole proxy pixels, a little past the canvas edge.
-            let pr = ERect::from_min_max(
-                img.min,
-                img.min + vec2(d.proxy.w as f32 * d.proxy.scale as f32 * d.zoom, d.proxy.h as f32 * d.proxy.scale as f32 * d.zoom),
-            );
-            if let Some(tex) = &d.tex {
-                clip.image(tex.id(), pr, uv, image_tint);
-            }
-        }
-        if let Some((b, c)) = front {
-            clip.image(b, img, uv, c);
-        }
-        if d.opts.show_mask
-            && let Some(m) = &d.mask_tex
-        {
-            let f = &d.field;
-            let mr = ERect::from_min_size(
-                img.min - vec2(0.5, 0.5) * d.zoom * f.cell as f32 + vec2(0.5, 0.5) * d.zoom,
-                vec2(f.w as f32, f.h as f32) * f.cell as f32 * d.zoom,
-            );
-            clip.image(m.id(), mr, uv, Color32::WHITE);
-        }
-        if d.opts.show_mesh {
-            draw_mesh(d, &clip, area);
-        }
+        // One textured rectangle: square by square, a zoomed-in preview was thousands of shapes
+        // to tessellate every frame.
+        widgets::checker_rounded(&clip, img.intersect(area), 8.0, 0.0);
+        draw_preview_image(d, &clip, area, img);
         // The lasso polygon being drawn (danger colour freezes, accent thaws; the mask overlay paints the
         // applied area red like the Freeze brush).
         if let Some((subtract, pts)) = &d.lasso
@@ -1434,38 +1512,39 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let line: Vec<Pos2> = pts.iter().map(|p| to_screen(d, area, *p)).collect();
             clip.add(egui::Shape::line(line, Stroke::new(1.0, color)));
         }
-        // Brush outline (the lasso has none). While Alt-dragging its size it stays where the drag
-        // started, so only its size changes (#7884).
+        // Brush outline (the lasso has none): the OS cursor, as the brush tools' outline is
+        // (`tool_cursor`), so it moves with the pointer at the mouse's own rate. Painted, it
+        // trailed the pointer at the dialog's frame rate (user report). While Alt-dragging its
+        // size it stays where the drag started and only its size changes (#7884), drawn as the
+        // brush tools' resize draws it (`brush_resize::feedback`).
+        // Space (or the middle button) is the Hand, as over the canvas: its open hand, a fist
+        // while it drags, and no brush.
+        let pan = ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down()) && d.brush_resize.is_none() && d.cur.is_none() && d.lasso.is_none();
         if let Some(hp) = brush_circle_at(d.brush_resize, resp.hover_pos()) {
-            if d.opts.tool != LiquifyTool::LassoMask {
-                let center = d.brush_resize.map_or(hp, |(anchor, _, _)| anchor);
+            if pan {
+                ui.ctx().set_cursor_icon(crate::tool_cursor::hand(ui.ctx(), resp.dragged()));
+            } else if d.opts.tool != LiquifyTool::LassoMask {
                 let r = d.opts.size * 0.5 * d.zoom;
-                if d.brush_resize.is_some() {
-                    crate::brush_resize::liquify_tip_preview(
+                if let Some((anchor, ..)) = d.brush_resize {
+                    crate::brush_resize::liquify_tip_preview(&clip, anchor, r, d.opts.density / 100.0, resize_tint);
+                    crate::brush_resize::feedback(
                         &clip,
-                        center,
+                        anchor,
                         r,
-                        d.opts.density / 100.0,
-                        Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 110),
-                    );
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    crate::canvas::draw_readout(
-                        ui.ctx(),
                         "liquify-brush-resize-readout",
-                        hp,
                         [tl!("Diameter:"), tl!("Density:")],
                         [format!("{} px", d.opts.size.round() as i64), format!("{}%", d.opts.density.round() as i64)],
                     );
+                } else {
+                    let icon = if r < 3.0 { crate::tool_cursor::crosshair(&clip, hp, 4.0, 0.0) } else { crate::tool_cursor::circle(&clip, hp, r, false) };
+                    ui.ctx().set_cursor_icon(icon);
                 }
-                clip.circle_stroke(center, r, Stroke::new(1.5, Color32::BLACK));
-                clip.circle_stroke(center, r, Stroke::new(0.75, Color32::WHITE));
             }
             d.hover = Some(to_doc(d, area, hp));
         }
         clip.rect_stroke(img, 0.0, Stroke::new(1.0, t.separator), egui::StrokeKind::Outside);
         // Mouse → strokes (Space or middle button pans). Alt+right-drag resizes the brush (#4702).
-        let (pan, secondary, mods_now) =
-            ui.input(|i| (i.key_down(egui::Key::Space) || i.pointer.middle_down(), i.pointer.button_down(egui::PointerButton::Secondary), i.modifiers));
+        let (secondary, mods_now) = ui.input(|i| (i.pointer.button_down(egui::PointerButton::Secondary), i.modifiers));
         // From the press, not once the drag is recognised a few points later: that first frame
         // would otherwise start a stroke.
         let resize = d.brush_resize.is_some() || (resp.is_pointer_button_down_on() && brush_resize_gesture(mods_now, secondary));
@@ -1487,12 +1566,18 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 d.brush_resize = None;
             }
             ctx.request_repaint();
-        } else if pan && resp.dragged() {
-            let dl = resp.drag_delta();
-            d.center = [d.center[0] - f64::from(dl.x / d.zoom), d.center[1] - f64::from(dl.y / d.zoom)];
+        } else if pan {
+            // From the press on: the frame of the press, before egui calls it a drag, used to
+            // start a stroke, so every Space-drag pan left a dab where it began.
+            if resp.dragged() {
+                let dl = resp.drag_delta();
+                d.center = [d.center[0] - f64::from(dl.x / d.zoom), d.center[1] - f64::from(dl.y / d.zoom)];
+            }
         } else if let Some(pp) = resp.interact_pointer_pos() {
             let q = to_doc(d, area, pp);
-            let pr = 1.0;
+            // Pen pressure as the brush tools read it (`stylus`: Use Tablet Pressure and the
+            // Pressure Curve in Preferences › Tools; 1 for a mouse). The dialog sent 1 for a pen too.
+            let pr = app.stylus.pressure();
             mods = ui.input(|i| i.modifiers);
             if d.lasso.is_some() {
                 // A lasso in progress: collect the polygon, no brush dabs.
@@ -1515,13 +1600,18 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 let path: Vec<Pos2> =
                     ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
                 let detour = path.len() > 1;
-                for p in path.iter().take(path.len().saturating_sub(1)) {
+                // Each move takes the pen samples at its share of the frame, as the canvas's do.
+                let n = path.len().max(1);
+                for (k, p) in path.iter().take(path.len().saturating_sub(1)).enumerate() {
                     let m = to_doc(d, area, *p);
-                    events.push(ToolEvent::Move { x: m[0], y: m[1], pressure: pr });
+                    app.stylus.select(k, n);
+                    events.push(ToolEvent::Move { x: m[0], y: m[1], pressure: app.stylus.pressure() });
                 }
                 if moved || held || detour {
-                    events.push(ToolEvent::Move { x: q[0], y: q[1], pressure: pr });
+                    app.stylus.select(n - 1, n);
+                    events.push(ToolEvent::Move { x: q[0], y: q[1], pressure: app.stylus.pressure() });
                 }
+                app.stylus.clear_selection();
                 ctx.request_repaint();
             }
         }
@@ -1539,6 +1629,125 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
         Some("cancel") => cancel(app),
         _ => {}
+    }
+}
+
+/// The right panel's properties: brush, reconstruct, mask and view options.
+fn draw_properties(ui: &mut egui::Ui, d: &mut LiquifyDialog, t: &Tokens, backdrop_layers: &[(Option<u64>, String)]) {
+    ui.spacing_mut().item_spacing.y = 6.0;
+    widgets::section_label(ui, tl!("Brush Tool Options"));
+    widgets::slider_row(ui, tl!("Size"), &mut d.opts.size, 1.0..=3000.0, "", None);
+    widgets::slider_row(ui, tl!("Density"), &mut d.opts.density, 0.0..=100.0, "", None);
+    widgets::slider_row(ui, tl!("Pressure"), &mut d.opts.pressure, 0.0..=100.0, "", None);
+    widgets::slider_row(ui, tl!("Rate"), &mut d.opts.rate, 0.0..=100.0, "", None);
+    widgets::hairline(ui);
+    widgets::section_label(ui, tl!("Brush Reconstruct Options"));
+    widgets::slider_row(ui, tl!("Amount"), &mut d.opts.reconstruct_amount, 0.0..=100.0, "%", None);
+    ui.horizontal(|ui| {
+        if widgets::secondary_button(ui, tl!("Reconstruct"), 110.0).clicked() {
+            let a = f64::from(d.opts.reconstruct_amount);
+            d.global(LiquifyTool::ReconstructAll, Some(a));
+        }
+        if widgets::secondary_button(ui, tl!("Restore All"), 110.0).clicked() {
+            d.restore_all();
+        }
+    });
+    widgets::hairline(ui);
+    widgets::section_label(ui, tl!("Mask Options"));
+    ui.horizontal(|ui| {
+        if widgets::secondary_button(ui, tl!("None"), 70.0).clicked() {
+            d.global(LiquifyTool::ThawAll, None);
+        }
+        if widgets::secondary_button(ui, tl!("Mask All"), 80.0).clicked() {
+            d.global(LiquifyTool::FreezeAll, None);
+        }
+        if widgets::secondary_button(ui, tl!("Invert All"), 80.0).clicked() {
+            d.global(LiquifyTool::InvertFreeze, None);
+        }
+    });
+    widgets::hairline(ui);
+    widgets::section_label(ui, tl!("View Options"));
+    widgets::checkbox(ui, &mut d.opts.show_mesh, tl!("Show Mesh"));
+    ui.horizontal(|ui| {
+        ui.label(tl!("Mesh Size"));
+        widgets::dropdown(ui, "liquify-mesh-size", tl!("Mesh Size"), &mut d.opts.mesh_size, &[(0, tl!("Small")), (1, tl!("Medium")), (2, tl!("Large"))], 110.0);
+    });
+    widgets::checkbox(ui, &mut d.opts.show_mask, tl!("Show Mask"));
+    widgets::checkbox(ui, &mut d.opts.show_backdrop, tl!("Show Backdrop"));
+    if d.opts.show_backdrop {
+        ui.horizontal(|ui| {
+            ui.label(tl!("Use"));
+            let names: Vec<(Option<u64>, &str)> = backdrop_layers.iter().map(|(id, n)| (*id, n.as_str())).collect();
+            widgets::dropdown_literal(ui, "liquify-backdrop-use", tl!("Layer"), &mut d.opts.backdrop_layer, &names, 150.0);
+        });
+        ui.horizontal(|ui| {
+            ui.label(tl!("Mode"));
+            let modes = [(BackdropMode::InFront, tl!("In Front")), (BackdropMode::Behind, tl!("Behind")), (BackdropMode::Blend, tl!("Blend"))];
+            widgets::dropdown(ui, "liquify-backdrop-mode", tl!("Mode"), &mut d.opts.backdrop_mode, &modes, 150.0);
+        });
+        widgets::slider_row(ui, tl!("Opacity"), &mut d.opts.backdrop_opacity, 0.0..=100.0, "", None);
+    }
+    widgets::hairline(ui);
+    ui.label(
+        egui::RichText::new(format!("{} stroke(s) · field {} px/node · dab {:.2} ms · preview {:.2} ms", d.strokes.len(), d.cell, d.dab_ms, d.preview_ms))
+            .color(t.text_faint)
+            .size(11.0),
+    );
+}
+
+/// The preview's pixels at `img`: backdrop, the layer (source-resolution tiles above 100 %, else
+/// the proxy), the mask overlay and the mesh.
+fn draw_preview_image(d: &LiquifyDialog, clip: &egui::Painter, area: ERect, img: ERect) {
+    let uv = ERect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let backdrop = d.backdrop.as_ref().filter(|_| d.opts.show_backdrop).map(|(_, t)| t.id());
+    let Layering { image: image_tint, behind, front } = backdrop_layering(backdrop, d.opts.backdrop_mode, d.opts.backdrop_opacity / 100.0);
+    if let Some((b, c)) = behind {
+        clip.image(b, img, uv, c);
+    }
+    if d.zoom > 1.0
+        && let Some(view) = d.view_bounds
+    {
+        // The layer's own pixels, tile by tile; the proxy stands in for a tile not rendered yet.
+        let [i0, j0, i1, j1] = d.tile_range(view);
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let r = d.tile_rect((i, j));
+                let at = ERect::from_min_max(to_screen(d, area, [f64::from(r.x0), f64::from(r.y0)]), to_screen(d, area, [f64::from(r.x1), f64::from(r.y1)]));
+                match d.tiles.get(&(i, j)).filter(|t| !t.failed).and_then(|t| t.tex.as_ref()) {
+                    Some(tex) => {
+                        clip.image(tex.id(), at, uv, image_tint);
+                    }
+                    None => {
+                        if let Some(tex) = &d.tex {
+                            clip.image(tex.id(), at, d.proxy_uv(r), image_tint);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // The proxy covers whole proxy pixels, a little past the canvas edge.
+        let pr =
+            ERect::from_min_max(img.min, img.min + vec2(d.proxy.w as f32 * d.proxy.scale as f32 * d.zoom, d.proxy.h as f32 * d.proxy.scale as f32 * d.zoom));
+        if let Some(tex) = &d.tex {
+            clip.image(tex.id(), pr, uv, image_tint);
+        }
+    }
+    if let Some((b, c)) = front {
+        clip.image(b, img, uv, c);
+    }
+    if d.opts.show_mask
+        && let Some(m) = &d.mask_tex
+    {
+        let f = &d.field;
+        let mr = ERect::from_min_size(
+            img.min - vec2(0.5, 0.5) * d.zoom * f.cell as f32 + vec2(0.5, 0.5) * d.zoom,
+            vec2(f.w as f32, f.h as f32) * f.cell as f32 * d.zoom,
+        );
+        clip.image(m.id(), mr, uv, Color32::WHITE);
+    }
+    if d.opts.show_mesh {
+        draw_mesh(d, clip, area);
     }
 }
 

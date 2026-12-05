@@ -276,6 +276,37 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     camera_data(ui, f);
 }
 
+/// Generative Fill's "Prompts to remember": how many recent prompts the prompt field's ▾ keeps,
+/// a label and a number box laid out in `ui`'s direction. It sits on the dialog's OK / Cancel
+/// row (user request, 2026-12-04), so nothing is drawn for any other dialog. A change is saved
+/// at once and shortens the list shown.
+pub fn keep_prompts(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
+    use crate::dialog_memory::{RECENT_PROMPTS as DEFAULT_KEPT, RECENT_PROMPTS_MAX};
+    if f.get("__command").and_then(Value::as_str) != Some("edit.generativeFill") || !f.contains_key("__form") {
+        return;
+    }
+    let label = ui.label(tl!("Prompts to remember"));
+    let was = f.get(KEEP_PROMPTS).and_then(Value::as_u64).map_or(DEFAULT_KEPT, |n| usize::try_from(n).unwrap_or(RECENT_PROMPTS_MAX)).min(RECENT_PROMPTS_MAX);
+    let mut n = was;
+    ui.add(egui::DragValue::new(&mut n).range(0..=RECENT_PROMPTS_MAX).speed(0.1).custom_parser(crate::widgets::parse_num))
+        .labelled_by(label.id)
+        .on_hover_text(tl!("How many of the prompts you last used the ▾ beside the prompt lists. Favourites are kept as well, whatever the number."));
+    if n != was {
+        f.insert(KEEP_PROMPTS.into(), json!(n));
+        crate::dialog_memory::request_recent_limit(ui.ctx(), n);
+        if let Some(Value::Array(listed)) = f.get_mut(RECENT_PROMPTS) {
+            let mut recent = 0;
+            listed.retain(|p| {
+                if p.get("favorite").and_then(Value::as_bool).unwrap_or(false) {
+                    return true;
+                }
+                recent += 1;
+                recent <= n
+            });
+        }
+    }
+}
+
 /// The prompt field's list as the dialog's shell field keeps it.
 fn listed_json(listed: &[crate::widgets::prompt_field::ListedPrompt]) -> Value {
     Value::Array(listed.iter().map(|p| json!({"text": p.text, "favorite": p.favorite})).collect())
@@ -285,6 +316,9 @@ fn listed_json(listed: &[crate::widgets::prompt_field::ListedPrompt]) -> Value {
 const BATCH_QUALITY: &str = "__batchQuality";
 /// Generative Fill's recent prompts, for the prompt field's ▾ (a shell field, never a parameter).
 const RECENT_PROMPTS: &str = "__recentPrompts";
+/// How many recent prompts Generative Fill keeps (user request, 2026-12-03): a setting of the
+/// dialog, saved as it changes, never a parameter.
+const KEEP_PROMPTS: &str = "__keepPrompts";
 /// An export-to-files dialog's Custom checkbox and its quality (#11481), kept while the format
 /// is not JPEG or Custom is off: shell state, never command parameters.
 const JPEG_CUSTOM: &str = "__jpegCustom";
@@ -572,6 +606,7 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
             let model = crate::dialog_memory::generative_model(app);
             let mut fields = json!({"prompt": "", "model": model});
             fields[RECENT_PROMPTS] = listed_json(&crate::dialog_memory::prompt_list(app));
+            fields[KEEP_PROMPTS] = json!(crate::dialog_memory::recent_limit(app));
             dialog(app, fields, json!({"model": crate::dialog_memory::generative_models()}))
         }
         "file.scripts.loadFilesIntoStack" => Some(Ok(json!({"dialog": crate::stack_dialog::open(app)}))),

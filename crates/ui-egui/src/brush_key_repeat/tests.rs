@@ -124,8 +124,9 @@ fn the_settings_live_beside_the_size_field() {
 }
 
 /// User report: resizing with ] while starting to paint drew the cursor at a size the stroke
-/// wasn't using, and the release re-rendered the stroke at it. The brush now stays as the stroke
-/// began until it ends; a press made meanwhile takes its step afterwards, and a held key resumes.
+/// wasn't using, and the release re-rendered the stroke at it. With a tool whose stroke can't
+/// change size as it goes (here the Smudge tool) the brush stays as the stroke began until it
+/// ends; a press made meanwhile takes its step afterwards, and a held key resumes.
 #[test]
 fn brush_keys_wait_for_the_stroke_being_painted() {
     use crate::canvas::{ToolEvent, tool_event};
@@ -133,7 +134,7 @@ fn brush_keys_wait_for_the_stroke_being_painted() {
     app.run("file.new", json!({"width": 200, "height": 100, "background": "white"})).unwrap();
     app.run("tools.setBrush", json!({"brush": {"size": 10, "hardness": 1.0}})).unwrap();
     app.session.tools.foreground = [0.0, 0.0, 0.0, 1.0];
-    app.ui.tool = crate::state::Tool::Brush;
+    app.ui.tool = crate::state::Tool::Smudge;
     let ctx = egui::Context::default();
     let key = |ctx: &egui::Context, app: &mut PhotocraftApp, t: f64, pressed: bool| {
         let raw = egui::RawInput { time: Some(t), events: bracket(pressed), ..Default::default() };
@@ -155,11 +156,6 @@ fn brush_keys_wait_for_the_stroke_being_painted() {
     key(&ctx, &mut app, 0.1, false);
     assert_eq!(app.session.tools.brush.size, 10.0, "still painting");
     tool_event(&mut app, ToolEvent::Up { x: 180.0, y: 50.0 }, m);
-    // The committed stroke is the 10 px one that was shown: about 10 px tall at its middle.
-    let doc = app.session.active().unwrap().doc.clone();
-    let px = photocraft_compose::flatten(&doc);
-    let inked = (0..100).filter(|y| px.px[(y * 200 + 100) as usize][0] < 0.5).count();
-    assert!((9..=11).contains(&inked), "the stroke is {inked} px wide, not the resized brush");
     // Then the tap takes its step.
     key(&ctx, &mut app, 0.2, false);
     assert!(app.session.tools.brush.size > 10.0, "the deferred press applies after the stroke");
@@ -181,4 +177,48 @@ fn brush_keys_wait_for_the_stroke_being_painted() {
         ctx.run_ui(raw, |ui| tick(&mut app, ui.ctx())).textures_delta.clear();
     }
     assert!(app.session.tools.brush.size > size, "still held after the stroke: it steps again");
+}
+
+/// User request: `[` / `]` while painting with the Brush change the size from there on, as
+/// they would between strokes. The part already painted keeps its size, the rest of the stroke
+/// takes the new one, and the release commits it so.
+#[test]
+fn size_keys_resize_a_brush_stroke_as_it_goes() {
+    use crate::canvas::{ToolEvent, tool_event};
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 240, "height": 100, "background": "white"})).unwrap();
+    app.run("tools.setBrush", json!({"brush": {"size": 10, "hardness": 1.0, "smoothing": {"enabled": false}}})).unwrap();
+    app.session.tools.foreground = [0.0, 0.0, 0.0, 1.0];
+    app.ui.tool = crate::state::Tool::Brush;
+    let ctx = egui::Context::default();
+    let key = |ctx: &egui::Context, app: &mut PhotocraftApp, t: f64, pressed: bool| {
+        let raw = egui::RawInput { time: Some(t), events: bracket(pressed), ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            tick(app, ui.ctx());
+            crate::shortcut_dispatch::dispatch_pressed(app, ui.ctx(), crate::shortcut_dispatch::Focus::None, false);
+        })
+        .textures_delta
+        .clear();
+    };
+    let m = Modifiers::NONE;
+    tool_event(&mut app, ToolEvent::Down { x: 20.0, y: 50.0, pressure: 1.0 }, m);
+    for x in (30..=110).step_by(10) {
+        tool_event(&mut app, ToolEvent::Move { x: f64::from(x), y: 50.0, pressure: 1.0 }, m);
+    }
+    // A ] tap mid-stroke: the brush grows at once (the cursor shows it) and the stroke with it.
+    key(&ctx, &mut app, 0.0, true);
+    key(&ctx, &mut app, 0.02, false);
+    let grown = app.session.tools.brush.size;
+    assert!(grown > 10.0, "the size key ran during the stroke");
+    for x in (120..=220).step_by(10) {
+        tool_event(&mut app, ToolEvent::Move { x: f64::from(x), y: 50.0, pressure: 1.0 }, m);
+    }
+    tool_event(&mut app, ToolEvent::Up { x: 220.0, y: 50.0 }, m);
+    assert_eq!(app.session.tools.brush.size, grown, "the brush stays resized after the stroke");
+    let doc = app.session.active().unwrap().doc.clone();
+    let px = photocraft_compose::flatten(&doc);
+    let inked = |x: u32| (0..100).filter(|y| px.px[(y * 240 + x) as usize][0] < 0.5).count();
+    assert!((9..=11).contains(&inked(60)), "the part before the key keeps its size: {} px", inked(60));
+    let big = grown.round() as usize;
+    assert!((big - 1..=big + 1).contains(&inked(180)), "the part after it is {} px, not {big}", inked(180));
 }

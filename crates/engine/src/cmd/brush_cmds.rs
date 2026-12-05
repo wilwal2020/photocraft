@@ -68,6 +68,7 @@ pub fn parse_points(p: &Value, cmd: &str) -> Result<Vec<StrokePoint>> {
                 sp.rotation = g(5).unwrap_or(0.0) as f32;
                 sp.time = g(6).unwrap_or(0.0);
                 sp.wheel = g(7).unwrap_or(1.0) as f32;
+                sp.scale = g(8).unwrap_or(1.0) as f32;
                 Some(sp)
             }
             Value::Object(_) => serde_json::from_value(v.clone()).ok(),

@@ -44,6 +44,29 @@ pub struct Trail {
     /// Coverage earlier strokes in the same mask left (the Remove Tool's waiting strokes); empty
     /// when there are none. A dab stroke's restamp keeps the larger of the two.
     base: Vec<u8>,
+    /// [`Self::pooled`]: the texture comes from the last pooled trail of this size and goes back
+    /// when this one is dropped; the context it goes back to, once drawn.
+    pooled: bool,
+    pool_ctx: Option<egui::Context>,
+}
+
+/// A pooled trail's texture between drags: its mask size and the mask pixels it still shows.
+type PoolEntry = (TextureHandle, [usize; 2], Option<[usize; 4]>);
+
+fn pool_id() -> egui::Id {
+    egui::Id::unique("photocraft-stroke-trail-pool")
+}
+
+impl Drop for Trail {
+    fn drop(&mut self) {
+        if let (true, Some(ctx), Some(tex)) = (self.pooled, self.pool_ctx.take(), self.tex.take()) {
+            let shown = match (self.covered, self.dirty) {
+                (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
+                (a, b) => a.or(b),
+            };
+            ctx.data_mut(|d| d.insert_temp::<Option<PoolEntry>>(pool_id(), Some((tex, [self.w, self.h], shown))));
+        }
+    }
 }
 
 /// The brush stroke behind a [`Trail::feed_dabs`] trail.
@@ -63,7 +86,31 @@ impl Trail {
             k = k.saturating_add(1);
         }
         let (w, h) = (doc[0].div_ceil(k).max(1) as usize, doc[1].div_ceil(k).max(1) as usize);
-        Self { doc, k: k as f32, w, h, cov: vec![0; w * h], fed: 0, dirty: None, covered: None, clip: None, tex: None, dabs: None, base: Vec::new() }
+        Self {
+            doc,
+            k: k as f32,
+            w,
+            h,
+            cov: vec![0; w * h],
+            fed: 0,
+            dirty: None,
+            covered: None,
+            clip: None,
+            tex: None,
+            dabs: None,
+            base: Vec::new(),
+            pooled: false,
+            pool_ctx: None,
+        }
+    }
+
+    /// Take the texture of the last pooled trail of this size, clearing only what that one showed,
+    /// and give it back when dropped: one drag after another then don't each upload a blank
+    /// page-sized texture at the press (75 ms on a 3000 × 4000 page). For the one trail a drag
+    /// keeps (`PhotocraftApp::trail`).
+    pub fn pooled(mut self) -> Self {
+        self.pooled = true;
+        self
     }
 
     /// Coverage at a mask pixel (tests).
@@ -339,6 +386,19 @@ impl Trail {
     pub fn draw(&mut self, painter: &egui::Painter, quad: [Pos2; 4], color: Color32) {
         let opts = TextureOptions::LINEAR;
         let dirty = self.dirty.take();
+        if self.tex.is_none() && self.pooled {
+            let ctx = painter.ctx().clone();
+            if let Some((mut tex, size, shown)) = ctx.data_mut(|d| d.remove_temp::<Option<PoolEntry>>(pool_id())).flatten()
+                && size == [self.w, self.h]
+            {
+                if let Some([x0, y0, x1, y1]) = shown.filter(|r| r[2] > r[0] && r[3] > r[1]) {
+                    let clear = ColorImage::new([x1 - x0, y1 - y0], vec![Color32::TRANSPARENT; (x1 - x0) * (y1 - y0)]);
+                    tex.set_partial([x0, y0], clear, opts);
+                }
+                self.tex = Some(tex);
+            }
+            self.pool_ctx = Some(ctx);
+        }
         if self.tex.is_none() {
             // Blank, then what is stamped so far: colouring every pixel of a page-sized mask
             // would make the press wait.
@@ -544,5 +604,44 @@ mod tests {
         // A second, shorter stroke is stamped whole.
         open.feed_stroke_reach(&[[10.0, 90.0, 1.0], [12.0, 90.0, 1.0]], || BrushSettings { size: 4.0, hardness: 1.0, ..Default::default() });
         assert!(open.coverage(10, 90) > 0);
+    }
+
+    /// A pooled trail takes the last one's texture and clears only what that one showed: no
+    /// page-sized upload at each press (user report: the Smart Fill brush felt slower than the
+    /// Brush). A trail of another size, or one not pooled, gets its own.
+    #[test]
+    fn a_pooled_trail_reuses_the_last_ones_texture_and_clears_only_its_stroke() {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+        let quad = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 100.0), pos2(0.0, 100.0)];
+        let mut first_id = None;
+        let mut out = ctx.run_ui(input(), |ui| {
+            let mut t = Trail::new([3000, 4000]).pooled();
+            t.feed(&[[100.0, 100.0, 1.0], [300.0, 120.0, 1.0]], 40.0);
+            t.draw(ui.painter(), quad, Color32::RED);
+            first_id = t.tex.as_ref().map(TextureHandle::id);
+        });
+        assert!(out.textures_delta.set.values().flat_map(|ds| ds.iter()).any(|d| d.pos.is_none() && d.image.size() == [3000, 4000]), "the first one uploads its blank page");
+        out.textures_delta.clear();
+        let mut second_id = None;
+        let mut out = ctx.run_ui(input(), |ui| {
+            let mut t = Trail::new([3000, 4000]).pooled();
+            t.feed(&[[2000.0, 3000.0, 1.0]], 40.0);
+            t.draw(ui.painter(), quad, Color32::RED);
+            second_id = t.tex.as_ref().map(TextureHandle::id);
+        });
+        assert!(first_id.is_some());
+        assert_eq!(second_id, first_id, "the same texture");
+        assert!(out.textures_delta.set.values().flat_map(|ds| ds.iter()).all(|d| d.pos.is_some()), "only partial uploads");
+        let cleared: Vec<[usize; 2]> = out.textures_delta.set.values().flat_map(|ds| ds.iter()).map(|d| d.image.size()).collect();
+        assert!(cleared.iter().all(|[w, h]| w * h < 300 * 100), "the first stroke's rect and the new stamp: {cleared:?}");
+        out.textures_delta.clear();
+        // Another size is a fresh texture.
+        let mut out = ctx.run_ui(input(), |ui| {
+            let mut t = Trail::new([500, 500]).pooled();
+            t.draw(ui.painter(), quad, Color32::RED);
+        });
+        assert!(out.textures_delta.set.values().flat_map(|ds| ds.iter()).any(|d| d.pos.is_none() && d.image.size() == [500, 500]));
+        out.textures_delta.clear();
     }
 }

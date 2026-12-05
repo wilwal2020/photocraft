@@ -4,6 +4,9 @@ use super::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, To
 /// secondary menus (status bar, dock hamburger, layer context menus; #2187).
 /// The setting is local to this popup's Ui and leaves other themes unchanged.
 pub fn style_spectrum_popup_menu(ui: &mut Ui) {
+    // Every app menu styles itself here, so its opening motion starts here too (Preferences ›
+    // Interface › Interaction Effects › Menu & Dialog Motion).
+    crate::flair::popup_motion(ui, false);
     let t = Tokens::get(ui.ctx());
     // The 6 pt gap between rows was outside both buttons, so a drag across a menu
     // dropped the highlight (#4602). Padding stays inside the row, which is the hit target.
@@ -17,9 +20,11 @@ pub fn style_spectrum_popup_menu(ui: &mut Ui) {
     v.widgets.hovered.bg_fill = t.accent;
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.corner_radius = CornerRadius::ZERO;
-    v.widgets.hovered.corner_radius = CornerRadius::ZERO;
-    v.widgets.active.corner_radius = CornerRadius::ZERO;
+    // Rounded rows inside the menu's margin, as the Studio layout draws them, with Pro's blue.
+    let r = CornerRadius::same(t.control_radius() as u8);
+    v.widgets.inactive.corner_radius = r;
+    v.widgets.hovered.corner_radius = r;
+    v.widgets.active.corner_radius = r;
 }
 
 /// An accent insertion line on one edge of `r` while a drag hovers it (vertical: on its left or,
@@ -37,9 +42,14 @@ pub fn drop_line(ui: &Ui, r: Rect, after: bool, vertical: bool, t: &Tokens) {
 
 /// Draw a bevelled box (Classic theme) or a flat rounded box.
 pub fn surface(ui: &Ui, rect: Rect, fill: Color32, raised: bool) {
+    surface_rounded(ui, rect, fill, raised, Tokens::get(ui.ctx()).radius_sm);
+}
+
+/// [`surface`] with corners of `radius` (bevels stay square: Classic's radii are all 0).
+pub fn surface_rounded(ui: &Ui, rect: Rect, fill: Color32, raised: bool, radius: f32) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter();
-    p.rect_filled(rect, t.radius_sm, fill);
+    p.rect_filled(rect, radius, fill);
     if t.bevel {
         let (hi, lo) = if raised { (Color32::WHITE, Color32::from_gray(64)) } else { (Color32::from_gray(64), Color32::WHITE) };
         p.line_segment([rect.left_bottom(), rect.left_top()], Stroke::new(1.0, hi));
@@ -108,13 +118,14 @@ pub fn pill_tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(translated.to_string(), font, t.text);
     let size = vec2(galley.size().x + 20.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let r = t.control_radius();
     if selected {
-        surface(ui, rect, t.hover, true);
+        surface_rounded(ui, rect, t.hover, true, r);
         if !t.bevel {
-            ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
         }
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, t.radius_sm, t.hover.gamma_multiply(0.6));
+        ui.painter().rect_filled(rect, r, t.hover.gamma_multiply(0.6));
     }
     let color = if selected { t.text } else { t.text_dim };
     ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);

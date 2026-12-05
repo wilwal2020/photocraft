@@ -280,6 +280,53 @@ mod tests {
     }
 
     /// The same in Edit › Generative Fill's dialog.
+    /// Prompts to remember sits on the OK / Cancel row, at its left end (user request,
+    /// 2026-12-04), and still saves what is typed there.
+    #[test]
+    fn prompts_to_remember_sits_on_the_button_row() {
+        use crate::PhotocraftApp;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut s = photocraft_engine::Session::new();
+        s.execute("file.new", serde_json::json!({"width": 100, "height": 60})).unwrap();
+        s.execute("select.rect", serde_json::json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        // PHOTOCRAFT_GENFILL_IMAGES set: also saves a picture of the dialog there, to look at.
+        let shots = std::env::var_os("PHOTOCRAFT_GENFILL_IMAGES").map(std::path::PathBuf::from);
+        let builder = Harness::builder().with_size(vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).with_max_steps(64);
+        let builder = if shots.is_some() { builder.wgpu() } else { builder };
+        let mut h = builder.build_eframe(move |cc| {
+            PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
+            PhotocraftApp::new(s, crate::Services::default())
+        });
+        h.run_steps(4);
+        let ctx = h.ctx.clone();
+        crate::menus::invoke(h.state_mut(), &ctx, "edit.generativeFill", serde_json::json!({})).unwrap();
+        h.run_steps(6);
+        if let Some(dir) = &shots {
+            std::fs::create_dir_all(dir).unwrap();
+            h.render().unwrap().save(dir.join("generative-fill-dialog.png")).unwrap();
+        }
+        let label = h.get_by_role_and_label(egui::Role::Label, "Prompts to remember").rect();
+        let number = h.get_by_role_and_label(egui::Role::SpinButton, "Prompts to remember").rect();
+        let ok = h.get_by_role_and_label(egui::Role::Button, "OK").rect();
+        let cancel = h.get_by_role_and_label(egui::Role::Button, "Cancel").rect();
+        // The "Model" label (its dropdown shares the name and sits right of it).
+        let model = h.query_all_by_label("Model").map(|n| n.rect()).min_by(|a, b| a.left().total_cmp(&b.left())).unwrap();
+        assert!((label.center().y - ok.center().y).abs() < 2.0, "on the buttons' line: {label:?} vs {ok:?}");
+        assert!((number.center().y - ok.center().y).abs() < 2.0, "the number too: {number:?} vs {ok:?}");
+        assert!(label.right() <= number.left() && number.right() < ok.left().min(cancel.left()), "left of the buttons");
+        assert!((label.left() - model.left()).abs() < 2.0, "lined up with the labels above: {label:?} vs {model:?}");
+        assert_eq!(h.query_all_by_role_and_label(egui::Role::Label, "Prompts to remember").count(), 1, "shown once, not in the form too");
+        // Typing a number there saves it.
+        let field = h.get_by_role_and_label(egui::Role::SpinButton, "Prompts to remember");
+        field.click();
+        h.run_steps(2);
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text("9".into()));
+        h.event(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(4);
+        assert_eq!(crate::dialog_memory::recent_limit(h.state()), 9);
+    }
+
     #[test]
     fn a_drag_selects_the_prompt_in_the_generative_fill_dialog() {
         use crate::PhotocraftApp;

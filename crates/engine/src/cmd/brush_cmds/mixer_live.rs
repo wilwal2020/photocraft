@@ -276,6 +276,7 @@ impl LiveMixer {
                             rotation: start.rotation + (point.rotation - start.rotation) * ff,
                             wheel: start.wheel + (point.wheel - start.wheel) * ff,
                             time: start.time + (point.time - start.time) * f,
+                            scale: start.scale + (point.scale - start.scale) * ff,
                         }
                     };
                     let (mut dabs, mut dual) = (Vec::new(), Vec::new());

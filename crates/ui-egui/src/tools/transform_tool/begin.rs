@@ -101,6 +101,15 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     let adjustment_mask = layer.mask.as_ref().filter(|_| matches!(layer.content, LayerContent::Adjustment(_))).map(|m| m.surface.clone());
     let opacity = if adjustment_mask.is_some() { 0.6 } else { layer.opacity * layer.fill_opacity };
     let whole = lifted.is_none();
+    // A layer that blends with what is under it, or under blending or adjustment layers: the
+    // canvas shows the document itself with the layer moved (exact.rs), since the moving pixels
+    // drawn over the document would show in Normal (user report).
+    let exact = (!frame_only && adjustment_mask.is_none() && !photocraft_engine::transform_cmds::moves_whole(layer) && super::preview::blends(&doc.layers, id))
+        .then(|| match &lifted {
+            Some(l) => Some((l.clone(), pd.layer(id).and_then(|p| p.surface()).cloned())),
+            None => layer.surface().map(|s| (s.clone(), None)),
+        })
+        .flatten();
     // Reading the moving pixels and compositing the layers over them is the heavy part: hundreds
     // of megapixels on a large canvas. Done on the UI thread, the window stopped answering for
     // long enough that a Wayland compositor dropped it, so a large layer prepares as a job
@@ -146,6 +155,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
             path: None,
             content_aware: None,
             several: None,
+            exact: exact.map(|(lifted, rest)| super::exact::ExactMask::pixels(id, lifted, rest)),
         });
         app.ui.transform = Some(TransformSession {
             session,
@@ -363,6 +373,7 @@ fn begin_several(app: &mut PhotocraftApp, ctx: &egui::Context, doc: Arc<Document
         path: None,
         content_aware: None,
         several: Some(several),
+        exact: None,
     });
     app.ui.transform = Some(TransformSession {
         session,
@@ -523,6 +534,7 @@ pub(crate) fn begin_content_aware(
         content_aware: Some(live),
         styled: None,
         several: None,
+        exact: None,
     });
     app.ui.transform = Some(TransformSession {
         session,
@@ -623,6 +635,7 @@ fn begin_lone(
     let layer = app.session.active().and_then(|st| st.active_layer).map_or(0, |l| l.0);
     let mut pd = (*doc).clone();
     let tp = json!({ "target": target });
+    let kept = (lifted.clone(), rest.clone());
     if let Ok(Some(s)) = tc::lone_target_mut(&mut pd, Some(LayerId(layer)), &tp) {
         *s = rest;
     }
@@ -653,6 +666,9 @@ fn begin_lone(
         }
         None => (0.6, None),
     };
+    // The canvas shows the document itself with the mask moved (exact.rs); the moving colour and
+    // the layers over it are for a drag that it can't keep up with.
+    let exact = solid.map(|_| super::exact::ExactMask::new(LayerId(layer), target.clone(), kept.0, kept.1));
     let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
     app.transform_preview = Some(TransformPreview {
         session,
@@ -675,6 +691,7 @@ fn begin_lone(
         path: None,
         content_aware: None,
         several: None,
+        exact,
     });
     app.ui.transform = Some(TransformSession {
         session,
@@ -731,6 +748,7 @@ fn begin_path(app: &mut PhotocraftApp, ctx: &egui::Context, params: serde_json::
         committing: None,
         other_texels: None,
         several: None,
+        exact: None,
     });
     app.ui.transform = Some(TransformSession {
         session,
@@ -819,6 +837,7 @@ pub fn begin_selection(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(
         path: None,
         content_aware: None,
         several: None,
+        exact: None,
     });
     app.ui.transform = Some(TransformSession {
         session,

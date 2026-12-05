@@ -1308,7 +1308,9 @@ fn handle_canvas_tool_stroke(
     // and a click (or a long press that never moved) just ends it.
     let physical_right = app.services.right_button_down.as_ref().is_some_and(|f| f());
     let right_down = ui.input(|i| i.pointer.secondary_down()) || physical_right;
-    if (strokes_on_press(tool) || crate::fill_tool_ui::acts_on_press(app, tool))
+    // The Fill tool's lasso and brushes too: their stroke starts where the pen went down, not
+    // only once egui sees a drag (user report: the Smart Fill brush ran at a lower rate).
+    if (strokes_on_press(tool) || crate::fill_tool_ui::acts_on_press(app, tool) || crate::fill_tool_ui::drags(app, tool))
         && !right_down
         && !input.menu_dismiss_press
         && app.drag.is_none()
@@ -1327,6 +1329,22 @@ fn handle_canvas_tool_stroke(
             Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
         );
         app.press_stroke = app.drag.is_some();
+    }
+    // Smart Fill: the left button pressed while the right one paints fills there (user request).
+    if right_down
+        && ui.input(|i| i.pointer.primary_pressed())
+        && let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p))
+    {
+        let d = xf.to_doc(p);
+        // Not a ⇧ line from the stroke's end: that is where the next stroke starts.
+        let mods = egui::Modifiers { shift: false, ..mods };
+        crate::fill_tool_ui::chord(app, d, |app, down| {
+            let ev = if down { ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() } } else { ToolEvent::Up { x: d[0], y: d[1] } };
+            tool_input::tool_event_with_view(app, ev, mods, Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))));
+        });
+    }
+    if app.fill_chord_resume {
+        chord_drag_and_release(app, ui, input, mods, right_down);
     }
     let press_stroke = app.press_stroke;
     // A live tool's press that went to the ⌥ eyedropper keeps sampling for the whole press: the
@@ -1350,6 +1368,9 @@ fn handle_canvas_tool_stroke(
                 Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
             );
         }
+    }
+    if buttons.started && !gesture_active_before && app.drag.is_some() {
+        right_stroke_start(app, ui, input, mods, right_down);
     }
     // A stroke started on the press takes its moves from the press on, not only once egui
     // recognises a drag (past its click distance): otherwise the first few points are lost
@@ -1377,7 +1398,7 @@ fn handle_canvas_tool_stroke(
         let down_at_start = !press_this_frame && (gesture_active_before || buttons.started);
         let mut positions = if app.brush_resize.is_some() {
             response.interact_pointer_pos().into_iter().collect()
-        } else if freehand_tool(tool) {
+        } else if freehand_tool(tool) || crate::fill_tool_ui::drags(app, tool) {
             let moves = pointer_moves(&events, button, down_at_start);
             // The moves Windows merged while the last frame was busy (a heavy brush), up to
             // egui's latest one; on the release frame egui's own, bounded by the release.
@@ -1483,6 +1504,111 @@ fn handle_canvas_tool_stroke(
     }
     if press_stroke && (app.drag.is_none() || !ui.input(|i| i.pointer.primary_down())) {
         app.press_stroke = false;
+    }
+    keep_right_pre_moves(app, ui, response, tool);
+}
+
+/// Both buttons still held after a both-buttons fill (`fill_tool_ui::chord`): a drag fills on as
+/// the Fill tool's does (user request); the left button let go with the right still down paints
+/// on from there.
+fn chord_drag_and_release(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>, mods: egui::Modifiers, right_down: bool) {
+    let xf = input.xf;
+    let (left_down, left_up) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+    let moves: Vec<Pos2> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
+    if left_down || left_up {
+        for p in &moves {
+            let d = xf.to_doc(*p);
+            crate::fill_tool_ui::chord_drag(app, d[0], d[1]);
+        }
+    }
+    if left_up || !left_down {
+        let at = ui.input(|i| i.pointer.latest_pos()).map(|p| xf.to_doc(p));
+        let mods = egui::Modifiers { shift: false, ..mods };
+        crate::fill_tool_ui::chord_release(app, right_down, |app, down| {
+            if let Some(d) = at.filter(|_| down) {
+                tool_input::tool_event_with_view(
+                    app,
+                    ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() },
+                    mods,
+                    Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
+                );
+            }
+        });
+    }
+}
+
+/// A stroke that began this frame, once egui recognised its drag, starts the system's move history
+/// over: the last move it kept was the previous stroke's, and the next frame took every move since
+/// then, the pointer's way between the two strokes, into this one (user report: the Smart Fill
+/// brush's right button "will like jump a distance right when brushing"). A right-button stroke
+/// (`right_down`) then takes the moves from its press to here ([`keep_right_pre_moves`]), not a
+/// straight line from the press to where egui saw the drag.
+fn right_stroke_start(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>, mods: egui::Modifiers, right_down: bool) {
+    let ctx = input.ctx;
+    let mut moves = ctx.data_mut(|d| d.remove_temp::<Vec<Pos2>>(right_pre_moves_id(input.response))).unwrap_or_default();
+    let right = right_down && !ui.input(|i| i.pointer.primary_down());
+    if right {
+        let events = ui.input(|i| i.events.clone());
+        moves.extend(pointer_moves(&events, PointerButton::Secondary, true));
+    } else {
+        moves.clear();
+    }
+    let latest = moves.last().copied().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+    let _ = merged_moves::frame_moves(app, ctx, latest, false);
+    if moves.is_empty() {
+        return;
+    }
+    let xf = input.xf;
+    let now_ms = ui.input(|i| i.time) * 1000.0;
+    let n = moves.len();
+    app.defer_live_stroke = true;
+    for (k, p) in moves.into_iter().enumerate() {
+        app.stylus.clock_ms = spread_ms(now_ms, now_ms, k, n);
+        let d = xf.to_doc(p);
+        tool_input::tool_event_with_view(
+            app,
+            ToolEvent::Move { x: d[0], y: d[1], pressure: app.stylus.pressure() },
+            mods,
+            Some(tool_input::ToolViewContext::new(xf, Some(ctx.viewport_id()))),
+        );
+    }
+    app.stylus.clock_ms = now_ms;
+    app.defer_live_stroke = false;
+    feed_live_stroke(app);
+}
+
+/// Where the moves of a right-button press that has not yet become a stroke are kept
+/// ([`keep_right_pre_moves`]).
+fn right_pre_moves_id(response: &egui::Response) -> egui::Id {
+    response.id.with("right-pre-moves")
+}
+
+/// The right button drives a stroke (an erasing right stroke, the Smart Fill brush's right
+/// button) only once egui sees a drag, a few points from the press: until then its moves are
+/// kept here, and the stroke takes them first. Dropped once the stroke is under way or the
+/// button is up.
+fn keep_right_pre_moves(app: &PhotocraftApp, ui: &egui::Ui, response: &egui::Response, tool: Tool) {
+    let id = right_pre_moves_id(response);
+    let waiting = app.drag.is_none() && crate::paint_mouse::right_drags(app, tool);
+    let events = ui.input(|i| if waiting && (i.pointer.secondary_down() || i.pointer.button_released(PointerButton::Secondary)) { Some(i.events.clone()) } else { None });
+    let Some(events) = events else {
+        ui.ctx().data_mut(|d| d.remove_temp::<Vec<Pos2>>(id));
+        return;
+    };
+    let mut kept = ui.ctx().data_mut(|d| d.remove_temp::<Vec<Pos2>>(id));
+    for e in &events {
+        match e {
+            egui::Event::PointerButton { button: PointerButton::Secondary, pressed, .. } => kept = pressed.then(Vec::new),
+            egui::Event::PointerMoved(p) => {
+                if let Some(k) = kept.as_mut().filter(|k| k.len() < 512) {
+                    k.push(*p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(k) = kept {
+        ui.ctx().data_mut(|d| d.insert_temp(id, k));
     }
 }
 
@@ -2159,7 +2285,7 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
         crate::tool_feedback::draw_badge(painter, p, b, tool == Tool::QuickSelection);
     }
     // ⇧ after a stroke: the straight line a click would paint (#257).
-    crate::stroke_constraint::draw_line_preview(app, painter, xf, p, tool, held.shift);
+    crate::stroke_constraint::draw_line_preview(app, painter, xf, p, crate::fill_tool_ui::line_tool(app, tool), held.shift);
 }
 
 struct CanvasTailInput<'a> {

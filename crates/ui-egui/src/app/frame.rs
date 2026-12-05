@@ -58,6 +58,8 @@ impl PhotocraftApp {
         for p in crate::widgets::prompt_field::take_favorite_toggles(ctx) {
             crate::dialog_memory::toggle_favorite_prompt(self, &p);
         }
+        // A new number of recent prompts to keep, set in Generative Fill's dialog last frame.
+        crate::dialog_memory::apply_recent_limit_request(self, ctx);
         // The Color panel and others set the tool colours directly: a targeted mask keeps greys.
         if self.session.tools.grey_for_mask() {
             ctx.request_repaint();

@@ -109,8 +109,11 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
         t if crate::vector_ui::is_shape_tool(t) => crate::vector_ui::finish_shape(app, t, d.start, [end[0], end[1]], d.live),
         Tool::PathSelection => crate::vector_ui::path_selection_finish(app, d.start, [end[0], end[1]]),
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => crate::type_tool::pointer_up(app, d.start, [end[0], end[1]]),
-        Tool::Brush | Tool::Pencil | Tool::Eraser => commit_brush_stroke(app, &d),
-        Tool::Fill => crate::fill_tool_ui::finish(app, &d.points),
+        Tool::Brush | Tool::Pencil | Tool::Eraser => {
+            commit_brush_stroke(app, &d);
+            crate::fill_tool_ui::after_chord_stroke(app, &d.points);
+        }
+        Tool::Fill => crate::fill_tool_ui::finish(app, &d.points, &d.sizes, d.erase),
         Tool::MagicWand => app.fill_drag = None,
         Tool::RectMarquee | Tool::EllipseMarquee => {
             // Exactly what the drag showed (`marquee_preview_px`); a click deselects.

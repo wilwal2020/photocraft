@@ -248,6 +248,13 @@ pub fn right_erases(app: &PhotocraftApp, tool: Tool) -> bool {
     matches!(tool, Tool::Brush | Tool::Eraser) && app.session.prefs().tools.right_click_with_painting_tools == RightClickPaint::Erase
 }
 
+/// Does the right button drive `tool` (`secondary_erase` armed for its `Down`) rather than open a
+/// menu or the picker: an erasing right stroke ([`right_erases`]), or the Smart Fill brush's
+/// right button set to Brush or Fill (`fill_tool_ui::right_drives`).
+pub fn right_drags(app: &PhotocraftApp, tool: Tool) -> bool {
+    right_erases(app, tool) || crate::fill_tool_ui::right_drives(app, tool)
+}
+
 /// A right-click on the canvas, as the system reads one: the right button pressed on the canvas
 /// and released over it, the pointer having moved no more than a few pixels while it was down
 /// (`right_click_reach`). egui reports `secondary_clicked` only within its click distance of the
@@ -488,7 +495,7 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
             right_click: None,
         };
     }
-    let erase = right_erases(app, tool) && !resize_start && !resizing && !layer_menu;
+    let erase = right_drags(app, tool) && !resize_start && !resizing && !layer_menu;
     // Shift+Alt+right-press opens Photoshop's HUD Color Picker (#6098) instead of the picker.
     // Tools whose right-click is the canvas tool menu (Quick Selection, #7268) keep that menu.
     let sticky = crate::workspace_ui::sticky_mods(app, mods);
@@ -501,7 +508,10 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
         crate::color_hud::open(app, [p.x, p.y], true);
     }
     let right_stroke = erase && app.drag.is_some();
-    let right_start = erase && right_started;
+    // The Fill tool's right stroke already under way (started by a both-buttons fill on a still
+    // press, `fill_tool_ui::chord`) isn't started again, nor clicked at its release.
+    let fill_stroke = tool == Tool::Fill && app.drag.is_some();
+    let right_start = erase && right_started && !fill_stroke;
     let menu_click = right_click(app, response, tool, mods);
     // The press that opened the HUD is not a right-click, also once Escape has closed the HUD.
     if hud_gesture && right_press {
@@ -515,9 +525,37 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
     {
         crate::brush_picker::open(&mut app.ui, &response.ctx, [p.x, p.y]);
     }
-    let erase_click = erase && response.secondary_clicked();
+    let erase_click = erase && response.secondary_clicked() && !fill_stroke;
     app.secondary_erase = right_start || erase_click;
     let right_drag = right_stroke || resizing;
+    // The Fill tool's right stroke follows the button itself: once the left button has gone down
+    // with it (`fill_tool_ui::chord`), egui no longer reports the right button's drag.
+    let (right_dragged, right_stopped) = if right_stroke && tool == Tool::Fill {
+        let (held, up) = response.ctx.input(|i| (i.pointer.secondary_down(), i.pointer.button_released(PointerButton::Secondary)));
+        (right_dragged || held, right_stopped || up)
+    } else {
+        (right_dragged, right_stopped)
+    };
+    // A left press that filled while the Smart Fill brush's right button painted (`fill_tool_ui::
+    // chord`) is no press of the tool's: its drag and its click go nowhere, until it is let go.
+    if app.fill_chord {
+        if !response.ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            app.fill_chord = false;
+        }
+        // While the left button drags fills on (`fill_tool_ui::chord_drag`) the right one starts
+        // no stroke: that waits for the left button to be let go (`fill_tool_ui::chord_release`).
+        let right_start = right_start && !app.fill_chord_resume;
+        if !right_start && app.fill_chord_resume {
+            app.secondary_erase = false;
+        }
+        return Buttons {
+            started: right_start || resize_start,
+            dragged: right_drag && right_dragged,
+            stopped: right_drag && right_stopped,
+            clicked: erase_click,
+            right_click: menu_click,
+        };
+    }
     Buttons {
         started: response.drag_started_by(PointerButton::Primary) || right_start || resize_start,
         dragged: response.dragged_by(PointerButton::Primary) || (right_drag && right_dragged),
@@ -539,7 +577,7 @@ fn right_click(app: &PhotocraftApp, response: &Response, tool: Tool, mods: egui:
     let (pressed, released, at) =
         ctx.input(|i| (i.pointer.button_pressed(PointerButton::Secondary), i.pointer.button_released(PointerButton::Secondary), i.pointer.interact_pos()));
     let resize = crate::brush_resize::applies(tool) && crate::brush_resize::is_right_gesture(crate::workspace_ui::sticky_mods(app, mods));
-    let own = resize || right_erases(app, tool);
+    let own = resize || right_drags(app, tool);
     if pressed {
         let on = at.filter(|p| !own && response.hovered() && response.rect.contains(*p));
         ctx.data_mut(|d| {
@@ -594,7 +632,7 @@ pub fn pointer_secondary(app: &mut PhotocraftApp, ctx: &egui::Context, down: boo
         }
         return false;
     }
-    if right_erases(app, tool) {
+    if right_drags(app, tool) {
         app.secondary_erase = down;
         return true;
     }

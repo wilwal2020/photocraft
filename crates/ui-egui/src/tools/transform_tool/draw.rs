@@ -98,7 +98,7 @@ pub(super) fn front_vertices(h: &Homography, n: usize) -> Vec<bool> {
 /// Photoshop. The box, handles and reference point are [`draw_overlay`], drawn over the guides.
 pub fn draw_content(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) {
     let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview) else { return };
-    if crate::frame_tool::frame_transform(t) {
+    if crate::frame_tool::frame_transform(t) || super::exact::showing(app) {
         return;
     }
     let output = crate::monitor_status::view_display(app, painter.ctx());

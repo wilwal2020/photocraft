@@ -300,6 +300,17 @@ pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke
 pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) -> serde_json::Value {
     let tool = d.tool;
     let mut p = json!({ "points": points, "erase": d.erase, "zoom": app.point_zoom(), "target": paint_target(app) });
+    // `[` / `]` while painting: the stroke keeps the size it began with, each point its share.
+    if let Some(base) = d.base_size() {
+        p["size"] = json!(base);
+        p["points"] = json!(points.iter().enumerate().map(|(i, v)| scaled_point(v, d.scale_at(i))).collect::<Vec<_>>());
+    }
+    // The Smart Fill brush's right button: its round tip and size, not the session brush's.
+    if tool == Tool::Brush
+        && let Some(o) = p.as_object_mut()
+    {
+        o.extend(crate::fill_tool_ui::brush_patch(app));
+    }
     unsmoothed_line(&mut p, d.line);
     if d.clear {
         p["mode"] = json!("clear");
@@ -314,6 +325,15 @@ pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) 
         p["block"] = json!(true);
     }
     p
+}
+
+/// A `points` entry (`[x, y, pressure, tiltX, tiltY, rotation, time, wheel]`, any tail left
+/// out) with the brush size share `scale` as its ninth value, the tail filled with the defaults.
+fn scaled_point(v: &[f64], scale: f32) -> Vec<f64> {
+    const DEFAULTS: [f64; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let mut out: Vec<f64> = DEFAULTS.iter().enumerate().map(|(i, d)| v.get(i).copied().unwrap_or(*d)).collect();
+    out.push(f64::from(scale));
+    out
 }
 
 /// A ⇧-click line isn't smoothed, so it ends at the click whatever Catch-up on Stroke End is set
@@ -536,6 +556,7 @@ fn feed_live_stroke_within(app: &mut PhotocraftApp, budget: Option<f64>) {
             let mut sp = photocraft_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
+            sp.scale = d.scale_at(i);
             Some(sp)
         })
         .collect();
@@ -777,6 +798,7 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             let mut sp = photocraft_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
+            sp.scale = d.scale_at(i);
             Some(sp)
         })
         .collect();

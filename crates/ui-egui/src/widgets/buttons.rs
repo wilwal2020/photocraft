@@ -1,4 +1,4 @@
-use super::panel::surface;
+use super::panel::{surface, surface_rounded};
 use super::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Tokens, Ui, Vec2, pos2, theme, vec2};
 
 /// iOS-style toggle switch.
@@ -40,6 +40,14 @@ pub fn primary_button(ui: &mut Ui, label: &str, min_width: f32) -> Response {
 pub fn button_width(ui: &Ui, labels: &[&str]) -> f32 {
     let fg = Tokens::get(ui.ctx()).text;
     labels.iter().map(|l| button_layout(ui, l, 0.0, None, fg).1.x).fold(0.0, f32::max)
+}
+
+/// The cancel button beside a primary ✓ commit button (Puppet Warp, Perspective Warp, Vanishing
+/// Point, the Remove tool): a ⊘ on the theme's danger colour, so it reads as the way out (user
+/// request, 2026-12-04: the outlined pill around the ⊘ looked like a circle in a circle).
+pub fn cancel_button(ui: &mut Ui, min_width: f32) -> Response {
+    let t = Tokens::get(ui.ctx());
+    button_impl(ui, "⊘", min_width, t.danger, Color32::WHITE, true)
 }
 
 pub fn secondary_button(ui: &mut Ui, label: &str, min_width: f32) -> Response {
@@ -165,48 +173,34 @@ fn button_impl(ui: &mut Ui, label: &str, min_width: f32, bg: Color32, fg: Color3
 fn button_impl_h(ui: &mut Ui, label: &str, min_width: f32, height: Option<f32>, bg: Color32, fg: Color32, primary: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let (galley, size) = button_layout(ui, label, min_width, height, fg);
-    let h = size.y;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     // Painted text: name the button for accessibility (and so tests and agents can find it).
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    // Every layout draws the same shape: a rounded box (Pro themes dropped Photoshop's pills for
+    // it, see `Tokens::control_radius`), filled for a primary button, outlined for the others.
+    let r = t.control_radius();
     if resp.has_focus() {
         // Keyboard focus (Tab); clicks don't focus egui buttons.
-        let r = if t.pro { h / 2.0 } else { t.radius_sm } + 2.0;
-        ui.painter().rect_stroke(rect.expand(2.0), r, Stroke::new(2.0, t.accent), StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), r + 2.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     }
-    if t.pro {
-        // Spectrum buttons: fully rounded; primary = filled accent, secondary = outline.
-        let down = resp.is_pointer_button_down_on();
-        let r = h / 2.0;
-        if primary {
-            let fill = if down {
-                bg.gamma_multiply(0.8)
-            } else if resp.hovered() {
-                bg.gamma_multiply(0.9)
-            } else {
-                bg
-            };
-            ui.painter().rect_filled(rect, r, fill);
-        } else {
-            if resp.hovered() || down {
-                ui.painter().rect_filled(rect, r, t.hover);
-            }
-            ui.painter().rect_stroke(rect, r, Stroke::new(1.5, if resp.hovered() { t.text } else { t.text_dim }), StrokeKind::Inside);
-        }
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
-        return resp;
+    let down = resp.is_pointer_button_down_on();
+    // Interaction effects (Preferences › Interface; all instant when off): the hover colour
+    // fades, the button sinks while held, a ripple spreads from the press, primary buttons glow.
+    let ctx = ui.ctx().clone();
+    let hover = crate::flair::hover(&ctx, resp.id, resp.hovered());
+    let sunk = crate::flair::press(&ctx, resp.id, down);
+    let shape = crate::flair::pressed_rect(rect, sunk, 0.04);
+    if primary {
+        crate::flair::glow(ui, shape, r, bg, hover);
     }
-    let fill = if resp.is_pointer_button_down_on() {
-        bg.gamma_multiply(0.85)
-    } else if resp.hovered() {
-        if primary { bg.gamma_multiply(0.93) } else { t.hover }
-    } else {
-        bg
-    };
-    surface(ui, rect, fill, !resp.is_pointer_button_down_on());
+    let hovered_fill = if primary { bg.gamma_multiply(0.93) } else { t.hover };
+    let fill = if down { bg.gamma_multiply(0.85) } else { crate::flair::mix(bg, hovered_fill, hover) };
+    surface_rounded(ui, shape, fill, !down, r);
     if !t.bevel && !primary {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+        let border = crate::flair::mix(t.field_border, t.text_faint, if crate::flair::Flair::get(&ctx).glow { hover * 0.6 } else { 0.0 });
+        ui.painter().rect_stroke(shape, r, Stroke::new(1.0, border), StrokeKind::Inside);
     }
+    crate::flair::ripple(ui, &resp, shape, fg);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
     resp
 }
@@ -224,7 +218,11 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             // Pressing the label presses the box (#4476).
             let pressed = resp.is_pointer_button_down_on() || l.is_pointer_button_down_on();
-            check_box(ui.painter(), rect, *on, resp.hovered() || l.hovered(), pressed, &t);
+            // Check Box Pop (Preferences › Interface › Interaction Effects): the box pops and the
+            // tick draws itself as it is checked.
+            let (tick, scale) = crate::flair::check(ui.ctx(), resp.id, *on);
+            let hover = crate::flair::hover(ui.ctx(), resp.id, resp.hovered() || l.hovered());
+            check_box_fx(ui.painter(), Rect::from_center_size(rect.center(), rect.size() * scale), *on, hover, pressed, &t, tick);
             (resp.union(l.clone()), l)
         })
         .inner;
@@ -253,15 +251,28 @@ pub fn check_box_fill(on: bool, pressed: bool, t: &Tokens) -> Color32 {
 /// Paint a check box in `rect`: [`check_box_fill`] with a white tick when `on`, else an
 /// outline that brightens while `hovered` or `pressed`.
 pub fn check_box(p: &egui::Painter, rect: Rect, on: bool, hovered: bool, pressed: bool, t: &Tokens) {
+    check_box_fx(p, rect, on, f32::from(u8::from(hovered)), pressed, t, 1.0);
+}
+
+/// [`check_box`] with a hover amount (0 to 1, for a fading outline) and only the first `tick`
+/// (0 to 1) of the tick drawn, for the interaction effects.
+pub fn check_box_fx(p: &egui::Painter, rect: Rect, on: bool, hover: f32, pressed: bool, t: &Tokens, tick: f32) {
     p.rect_filled(rect, 2.0, check_box_fill(on, pressed, t));
     if on {
         let a = rect.left_center() + vec2(3.0, 0.5);
         let b = rect.center_bottom() + vec2(-1.0, -3.5);
         let c = rect.right_top() + vec2(-3.0, 3.5);
-        let tick = Stroke::new(rect.width() * 0.125, Color32::WHITE);
-        p.line_segment([a, b], tick);
-        p.line_segment([b, c], tick);
+        let stroke = Stroke::new(rect.width() * 0.125, Color32::WHITE);
+        // The tick's two strokes, drawn in order: the short one is about a third of its length.
+        let tick = tick.clamp(0.0, 1.0);
+        let first = (tick / 0.35).min(1.0);
+        p.line_segment([a, a + (b - a) * first], stroke);
+        if tick > 0.35 {
+            let second = ((tick - 0.35) / 0.65).min(1.0);
+            p.line_segment([b, b + (c - b) * second], stroke);
+        }
     } else {
-        p.rect_stroke(rect, 2.0, Stroke::new(1.5, if hovered || pressed { t.text_dim } else { t.text_faint }), StrokeKind::Inside);
+        let outline = if pressed { t.text_dim } else { crate::flair::mix(t.text_faint, t.text_dim, hover) };
+        p.rect_stroke(rect, 2.0, Stroke::new(1.5, outline), StrokeKind::Inside);
     }
 }

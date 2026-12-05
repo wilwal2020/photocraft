@@ -19,9 +19,55 @@ fn alt_right_drag_resizes_the_liquify_brush_and_does_not_paint() {
     assert_eq!((size, density), (90.0, 100.0), "native brush movement grows the radius by screen pixels");
     let (size, density) = resized_brush(40.0, 50.0, -100.0, 0.0, 1.0);
     assert_eq!((size, density), (1.0, 50.0));
-    // Screen travel changes density identically at different preview zoom levels.
-    assert_eq!(resized_brush(40.0, 50.0, 25.0, 100.0, 2.0).1, 100.0);
-    assert_eq!(resized_brush(40.0, 50.0, 0.0, -100.0, 1.0).1, 0.0);
+    // Screen travel changes density identically at different preview zoom levels, at the brushes'
+    // hardness rate: HARDNESS_TRAVEL points take it across the whole range, down denser.
+    let half = crate::brush_resize::HARDNESS_TRAVEL / 2.0;
+    assert_eq!(resized_brush(40.0, 50.0, 25.0, half, 2.0).1, 100.0);
+    assert_eq!(resized_brush(40.0, 50.0, 25.0, half, 0.5).1, 100.0);
+    assert_eq!(resized_brush(40.0, 50.0, 0.0, -half, 1.0).1, 0.0);
+    assert_eq!(resized_brush(40.0, 50.0, 0.0, -100.0, 1.0).1, 24.0, "100 points up: 26 % softer, as a brush's hardness");
+    let brush = crate::brush_resize::resized((40.0, 0.5), 0.0, -100.0, 1.0).1;
+    assert_eq!(resized_brush(40.0, 50.0, 0.0, -100.0, 1.0).1, (brush * 100.0).round(), "the same rate as the brushes");
+    assert_eq!(resized_brush(14000.0, 50.0, 2000.0, 0.0, 1.0).0, MAX_SIZE, "up to Liquify's own largest brush");
+}
+
+impl LiquifyDialog {
+    /// Renders every tile in view, however long it takes (a frame stops at its budget).
+    fn settle_view(&mut self, ctx: &egui::Context, area: ERect) {
+        for _ in 0..10_000 {
+            self.update_view_preview(ctx, area);
+            if !self.view_pending() {
+                break;
+            }
+        }
+    }
+
+    /// A tile in view is missing or has pixels to render again.
+    fn view_pending(&self) -> bool {
+        let Some(view) = self.view_bounds else { return false };
+        let [i0, j0, i1, j1] = self.tile_range(view);
+        (j0..j1).any(|j| (i0..i1).any(|i| self.tiles.get(&(i, j)).is_none_or(|t| t.dirty.is_some())))
+    }
+
+    /// The zoomed-in preview's pixels in view, row-major over `view_bounds`, from its tiles
+    /// (transparent where none is rendered).
+    fn view_out(&self) -> Vec<[u8; 4]> {
+        let Some(view) = self.view_bounds else { return Vec::new() };
+        let mut out = Vec::with_capacity((view.width() * view.height()) as usize);
+        for y in view.y0..view.y1 {
+            for x in view.x0..view.x1 {
+                let tile = self.tiles.values().find(|t| x >= t.bounds.x0 && x < t.bounds.x1 && y >= t.bounds.y0 && y < t.bounds.y1);
+                let at = |t: &DetailTile| (y - t.bounds.y0) as usize * t.bounds.width() as usize + (x - t.bounds.x0) as usize;
+                out.push(tile.and_then(|t| t.out.get(at(t)).copied()).unwrap_or([0; 4]));
+            }
+        }
+        out
+    }
+
+    /// Every tile of the zoomed-in preview has pixels to render again.
+    fn all_tiles_dirty(&self) -> bool {
+        !self.tiles.is_empty() && self.tiles.values().all(|t| t.dirty == Some(t.bounds))
+    }
 }
 
 fn app_with_layer() -> PhotocraftApp {
@@ -96,19 +142,21 @@ fn zoomed_liquify_preview_uses_only_the_visible_full_resolution_crop() {
     let d = app.distort.liquify.as_mut().unwrap();
     d.zoom = 2.0;
     d.center = [60.0, 40.0];
-    d.update_view_preview(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0)));
+    d.settle_view(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0)));
     assert_eq!(d.view_bounds, Some(Rect::new(45, 30, 75, 50)));
-    assert_eq!(d.view_out.len(), 30 * 20, "one preview texel per document pixel");
-    assert!(d.view_tex.is_some());
+    assert_eq!(d.view_out().len(), 30 * 20, "one preview texel per document pixel");
+    let texel = |d: &LiquifyDialog| d.tiles.values().map(|t| t.out.len()).sum::<usize>();
+    assert!(d.tiles.values().all(|t| t.tex.is_some()));
+    assert!(texel(d) <= 120 * 80, "no more than the tiles around the view: {}", texel(d));
 
-    let before = d.view_out.clone();
+    let before = d.view_out();
     let mut stroke = LiquifyStroke::new(LiquifyTool::ForwardWarp, 24.0);
     stroke.points = vec![vec![50.0, 40.0, 1.0], vec![58.0, 40.0, 1.0]];
     let dirty = d.field.stroke_segment(&stroke, [50.0, 40.0, 1.0], [58.0, 40.0, 1.0]);
     d.mark(dirty, false);
-    d.render_dirty();
     d.update_view_preview(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0)));
-    assert_ne!(d.view_out, before, "a brush update refreshes the visible source-resolution crop");
+    assert!(!d.view_pending(), "a brush update renders on its frame, whatever the budget");
+    assert_ne!(d.view_out(), before, "a brush update refreshes the visible source-resolution crop");
     assert!(d.preview_ms.is_finite());
 }
 
@@ -211,7 +259,7 @@ fn the_tool_strip_has_no_twirl_counterclockwise() {
         let svg = crate::icon_data::ICONS.iter().any(|(n, _)| *n == tool_icon(t));
         assert!(svg, "{t:?}: {}", tool_icon(t));
     }
-    assert_eq!(shortcut(LiquifyTool::TwirlCw), "C");
+    assert_eq!(shortcut(LiquifyTool::TwirlCw, &[]), Some(egui::Key::C));
     let ctx = egui::Context::default();
     let mut app = app_with_layer();
     open(&mut app, &ctx).unwrap();
@@ -383,12 +431,13 @@ fn undo_dirties_the_zoomed_preview() {
     {
         let d = app.distort.liquify.as_mut().unwrap();
         d.zoom = 2.0;
-        d.view_bounds = Some(Rect::new(0, 0, 20, 20));
-        d.view_dirty = None;
+        d.center = [40.0, 40.0];
+        d.settle_view(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0)));
+        assert!(!d.tiles.is_empty() && d.tiles.values().all(|t| t.dirty.is_none()));
     }
     control(&mut app, &json!({"undo": true})).unwrap();
     let d = app.distort.liquify.as_ref().unwrap();
-    assert_eq!(d.view_dirty, d.view_bounds);
+    assert!(d.all_tiles_dirty());
 }
 
 #[test]
@@ -621,6 +670,7 @@ fn liquify_tool_keys_leave_a_focused_field_alone_and_brackets_reach_one_pixel() 
         out.textures_delta.clear();
     };
     // 2 px * 0.9 used to round back to 2, so `[` never reached 1 px; `]` steps up from 1.
+    // Holding is paced by the brush keys' own clock, so each press here is a fresh one.
     press(&mut app, egui::Key::OpenBracket);
     assert_eq!(size(&app), 1.0, "`[` steps a 2 px brush down to 1 px");
     press(&mut app, egui::Key::CloseBracket);
@@ -1118,8 +1168,8 @@ fn preview_off_shows_the_original_and_p_toggles_it() {
     {
         let d = app.distort.liquify.as_mut().unwrap();
         d.zoom = 2.0;
-        d.view_bounds = Some(Rect::new(0, 0, 20, 20));
-        d.view_dirty = None;
+        d.center = [40.0, 40.0];
+        d.settle_view(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0)));
     }
 
     // P turns it back on, with both strokes.
@@ -1131,7 +1181,7 @@ fn preview_off_shows_the_original_and_p_toggles_it() {
     let d = app.distort.liquify.as_ref().unwrap();
     assert!(d.preview);
     assert_eq!(d.out, render(d, &d.field), "Preview on: the warp of both strokes");
-    assert_eq!(d.view_dirty, d.view_bounds, "the zoomed preview is redrawn too");
+    assert!(d.all_tiles_dirty(), "the zoomed preview is redrawn too");
 }
 
 /// A forward-warp stroke across the test layer, at row `y`.
@@ -1224,9 +1274,9 @@ fn a_targeted_channels_preview_shows_liquify_only_inside_the_selection() {
         let d = app.distort.liquify.as_mut().unwrap();
         d.zoom = 2.0;
         d.center = [60.0, 40.0];
-        d.update_view_preview(&ctx, area);
+        d.settle_view(&ctx, area);
     }
-    let view_before = app.distort.liquify.as_ref().unwrap().view_out.clone();
+    let view_before = app.distort.liquify.as_ref().unwrap().view_out();
     control(&mut app, &json!({"tool": "forwardWarp", "size": 50})).unwrap();
     for ev in [
         ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 },
@@ -1237,8 +1287,6 @@ fn a_targeted_channels_preview_shows_liquify_only_inside_the_selection() {
         pointer(&mut app, ev, egui::Modifiers::NONE);
     }
     let d = app.distort.liquify.as_mut().unwrap();
-    d.dirty = Some([0, 0, d.proxy.w, d.proxy.h]);
-    d.render_dirty();
     let mut original = vec![[0u8; 4]; d.proxy.w * d.proxy.h];
     d.proxy.render(&LiquifyField::new(d.canvas, d.cell), [0, 0, d.proxy.w, d.proxy.h], &mut original);
     let doc_x = |i: usize| d.proxy.bounds.x0 as f64 + ((i % d.proxy.w) as f64 + 0.5) * d.proxy.scale;
@@ -1253,12 +1301,12 @@ fn a_targeted_channels_preview_shows_liquify_only_inside_the_selection() {
     }
     assert!(outside > 0 && inside_changed > 0, "outside {outside}, changed inside {inside_changed}");
     // The zoomed crop renders through the same path at source resolution.
-    d.view_dirty = d.view_bounds;
-    d.update_view_preview(&ctx, area);
+    d.dirty_tiles(d.canvas);
+    d.settle_view(&ctx, area);
     let w = d.view_bounds.unwrap().width() as usize;
     let x0 = d.view_bounds.unwrap().x0;
     let (mut outside, mut inside_changed) = (0, 0);
-    for (i, (a, before)) in d.view_out.iter().zip(&view_before).enumerate() {
+    for (i, (a, before)) in d.view_out().iter().zip(&view_before).enumerate() {
         let x = x0 + (i % w) as i32;
         if x >= 60 {
             outside += 1;
@@ -1283,9 +1331,9 @@ fn the_preview_shows_liquify_only_inside_the_selection() {
         let d = app.distort.liquify.as_mut().unwrap();
         d.zoom = 2.0;
         d.center = [60.0, 40.0];
-        d.update_view_preview(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 80.0)));
+        d.settle_view(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 80.0)));
     }
-    let view_before = app.distort.liquify.as_ref().unwrap().view_out.clone();
+    let view_before = app.distort.liquify.as_ref().unwrap().view_out();
     control(&mut app, &json!({"tool": "forwardWarp", "size": 50})).unwrap();
     for ev in [
         ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 },
@@ -1312,12 +1360,12 @@ fn the_preview_shows_liquify_only_inside_the_selection() {
     }
     assert!(outside > 0 && inside_changed > 0, "outside {outside}, changed inside {inside_changed}");
     // The zoomed crop (document x 30..90): the same.
-    d.view_dirty = d.view_bounds;
-    d.update_view_preview(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 80.0)));
+    d.dirty_tiles(d.canvas);
+    d.settle_view(&ctx, ERect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 80.0)));
     let b = d.view_bounds.unwrap();
     let w = b.width() as usize;
     let (mut outside, mut inside_changed) = (0, 0);
-    for (i, (a, before)) in d.view_out.iter().zip(&view_before).enumerate() {
+    for (i, (a, before)) in d.view_out().iter().zip(&view_before).enumerate() {
         let x = b.x0 + (i % w) as i32;
         if x >= 60 {
             outside += 1;
@@ -1384,4 +1432,278 @@ fn the_preview_on_a_smart_object_follows_its_filter_mask() {
         }
     }
     assert!(masked > 0 && shown_changed > 0, "masked {masked}, changed inside the mask {shown_changed}");
+}
+
+/// Frame cost of the open dialog on a 24 MP layer (CPU: building the frame and tessellating it):
+/// the pointer hovering at fit, and Space-drag pans at several zooms. Run in release:
+/// `cargo test --release -p photocraft-ui-egui --lib -- --ignored liquify_frame_probe --nocapture`.
+#[test]
+#[ignore]
+fn liquify_frame_probe() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": 6000, "height": 4000, "depth": 8})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    app.session
+        .edit("paint", |doc, active| {
+            let s = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+            let r = photocraft_geom::Rect::new(0, 0, 6000, 4000);
+            let px: Vec<f32> = (0..4000usize)
+                .flat_map(|y| (0..6000usize).flat_map(move |x| [(x % 97) as f32 / 97.0, (y % 89) as f32 / 89.0, ((x ^ y) % 13) as f32 / 13.0, 1.0]))
+                .collect();
+            s.write_region(r, &px);
+            Ok(())
+        })
+        .unwrap();
+    app.sync_views();
+    open(&mut app, &ctx).unwrap();
+    let screen = ERect::from_min_size(Pos2::ZERO, vec2(2000.0, 1300.0));
+    let run = |app: &mut PhotocraftApp, events: Vec<egui::Event>| -> f64 {
+        let t = std::time::Instant::now();
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let out = ctx.run_ui(raw, |ui| show(app, ui.ctx()));
+        let n = ctx.tessellate(out.shapes, out.pixels_per_point).len();
+        std::hint::black_box(n);
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    let center = pos2((LEFT_W + screen.width() - RIGHT_W) / 2.0, (30.0 + screen.height()) / 2.0);
+    run(&mut app, vec![]);
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let hover: Vec<f64> = (0..60).map(|k| run(&mut app, vec![egui::Event::PointerMoved(center + vec2(k as f32, 0.0))])).collect();
+    println!("LIQUIFY_PROBE hover@fit median {:.2} ms max {:.2}", median(hover.clone()), hover.iter().copied().fold(0.0, f64::max));
+    for zoom in [0.5f32, 1.0, 1.5, 2.0, 4.0] {
+        app.distort.liquify.as_mut().unwrap().zoom = zoom;
+        let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        run(&mut app, vec![space, egui::Event::PointerMoved(center)]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+        let pan: Vec<f64> = (1..=60).map(|k| run(&mut app, vec![egui::Event::PointerMoved(center + vec2(3.0 * k as f32, k as f32))])).collect();
+        let p = center + vec2(180.0, 60.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        run(&mut app, vec![egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        let still: Vec<f64> = (0..30).map(|k| run(&mut app, vec![egui::Event::PointerMoved(p + vec2(k as f32, 0.0))])).collect();
+        println!(
+            "LIQUIFY_PROBE zoom {zoom}: pan median {:.2} ms max {:.2}; hover median {:.2} ms; strokes {}",
+            median(pan.clone()),
+            pan.iter().copied().fold(0.0, f64::max),
+            median(still),
+            app.distort.liquify.as_ref().unwrap().strokes.len()
+        );
+    }
+}
+
+/// User report: Liquify's brush ignored the brush size keys the user had rebound (S and W): it
+/// knew only `[` and `]`. It takes the brush tools' keys from Edit › Keyboard Shortcuts, ahead of
+/// its tool letters, and steps through the brush tools' sizes.
+#[test]
+fn the_brush_size_keys_are_the_brush_tools_keys() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    let press = |app: &mut PhotocraftApp, key: egui::Key, pressed: bool| {
+        let ev = egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        ctx.run_ui(egui::RawInput { events: vec![ev], ..Default::default() }, |ui| crate::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
+    };
+    let tap = |app: &mut PhotocraftApp, key| {
+        press(app, key, true);
+        press(app, key, false);
+    };
+    let state = |app: &PhotocraftApp| {
+        let d = app.distort.liquify.as_ref().unwrap();
+        (d.opts.size, d.opts.tool)
+    };
+    app.distort.liquify.as_mut().unwrap().opts.size = 100.0;
+    tap(&mut app, egui::Key::CloseBracket);
+    assert_eq!(state(&app).0, 125.0, "`]` takes the brush tools' next size");
+    tap(&mut app, egui::Key::OpenBracket);
+    assert_eq!(state(&app).0, 100.0);
+
+    app.session.prefs.edit(|p| {
+        p.shortcuts.insert("tools.decreaseBrushSize".into(), "S".into());
+        p.shortcuts.insert("tools.increaseBrushSize".into(), "W".into());
+    });
+    let tool = state(&app).1;
+    tap(&mut app, egui::Key::W);
+    assert_eq!(state(&app), (125.0, tool), "W sizes the brush rather than picking Forward Warp");
+    tap(&mut app, egui::Key::S);
+    tap(&mut app, egui::Key::S);
+    assert_eq!(state(&app), (90.0, tool), "S too, rather than picking Pucker");
+    tap(&mut app, egui::Key::CloseBracket);
+    assert_eq!(state(&app).0, 90.0, "`]` is no longer a size key");
+    tap(&mut app, egui::Key::B);
+    assert_eq!(state(&app).1, LiquifyTool::Bloat, "the other tool letters still pick their tools");
+    let taken: Vec<egui::Key> = size_keys(&app).iter().map(|(_, sc)| sc.logical_key).collect();
+    assert_eq!(shortcut(LiquifyTool::Pucker, &taken), None, "the tip no longer names a letter that sizes the brush");
+    assert_eq!(shortcut(LiquifyTool::Bloat, &taken), Some(egui::Key::B));
+
+    // Past the brush tools' largest size Liquify goes on in 100 px steps to its own.
+    assert_eq!(size_step(5000.0, true), 5100.0);
+    assert_eq!(size_step(5100.0, false), 5000.0);
+    assert_eq!(size_step(MAX_SIZE, true), MAX_SIZE);
+    assert_eq!(size_step(1.0, false), 1.0);
+}
+
+/// Holding a size key repeats on the brush keys' clock (Size Key Repeat), as with the brush tools:
+/// the system's repeats are dropped, and after the pause the size steps every interval.
+#[test]
+fn a_held_size_key_repeats_on_the_brush_keys_clock() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    app.distort.liquify.as_mut().unwrap().opts.size = 100.0;
+    app.ui.tool_options.brush_key_repeat = crate::brush_key_repeat::KeyRepeat { pause: true, interval_ms: 100.0 };
+    let frame = |app: &mut PhotocraftApp, time: f64, events: Vec<egui::Event>| {
+        ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| crate::shortcuts::handle(app, ui.ctx())).textures_delta.clear();
+        app.distort.liquify.as_ref().unwrap().opts.size
+    };
+    let key = |pressed, repeat| egui::Event::Key { key: egui::Key::CloseBracket, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+    assert_eq!(frame(&mut app, 1.0, vec![key(true, false)]), 125.0, "the press steps at once");
+    assert_eq!(frame(&mut app, 1.3, vec![key(true, true)]), 125.0, "the system's repeat is dropped, and the pause holds");
+    assert_eq!(frame(&mut app, 1.55, vec![]), 150.0, "after the pause it steps");
+    assert_eq!(frame(&mut app, 1.6, vec![]), 150.0, "not before the interval");
+    assert_eq!(frame(&mut app, 1.66, vec![]), 175.0);
+    assert_eq!(frame(&mut app, 1.7, vec![key(false, false)]), 175.0, "let go, it stops");
+    assert_eq!(frame(&mut app, 2.5, vec![]), 175.0);
+}
+
+/// User report: panning a zoomed-in Liquify lagged, as every pan frame rendered and uploaded the
+/// whole view again. The view is tiles now: a small pan renders nothing (the ring around the view
+/// is ready), tiles already there keep their textures, and a frame renders new tiles only within
+/// its budget, the proxy showing in the others' place meanwhile.
+#[test]
+fn panning_the_zoomed_preview_reuses_its_tiles() {
+    let ctx = egui::Context::default();
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": 2400, "height": 1600, "depth": 8})).unwrap();
+    open(&mut app, &ctx).unwrap();
+    let area = ERect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let d = app.distort.liquify.as_mut().unwrap();
+    d.zoom = 2.0;
+    d.center = [1200.0, 800.0];
+    d.settle_view(&ctx, area);
+    // Settled: the ring around the view is rendered too.
+    for _ in 0..100 {
+        d.update_view_preview(&ctx, area);
+    }
+    let textures = |d: &LiquifyDialog| d.tiles.iter().map(|(k, t)| (*k, t.tex.as_ref().map(TextureHandle::id))).collect::<std::collections::HashMap<_, _>>();
+    let before = textures(d);
+    assert!(d.tile_side >= 64 && before.len() > 4, "{} tiles of {}", before.len(), d.tile_side);
+    d.center[0] += 40.0;
+    d.update_view_preview(&ctx, area);
+    assert!(!d.view_pending(), "a small pan shows tiles already rendered");
+    for (k, id) in textures(d) {
+        if let Some(old) = before.get(&k) {
+            assert_eq!(*old, id, "tile {k:?} kept its texture");
+        }
+    }
+    // A long jump needs a whole new view: one frame renders what its budget allows, the rest
+    // follow on the next frames, asked for with a repaint.
+    d.center = [300.0, 300.0];
+    let mut frames = 0;
+    loop {
+        d.update_view_preview(&ctx, area);
+        frames += 1;
+        if !d.view_pending() || frames > 1000 {
+            break;
+        }
+    }
+    assert!(!d.view_pending());
+    assert!(d.tiles.len() <= 6 * 6, "only the view and its ring are kept: {}", d.tiles.len());
+}
+
+/// User report: Liquify's brush outline lagged behind the pointer, as it was painted each frame
+/// while the brush tools' outline is the OS cursor. Over the preview it is the OS cursor too.
+#[test]
+fn the_brush_outline_is_the_os_cursor() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    let center = frame(&mut app, &ctx, Vec::new());
+    // egui counts the preview hovered from the pointer's second frame over it.
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(center)]);
+    let screen = ERect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+    let raw = egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(center + vec2(1.0, 0.0))], ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    let d = app.distort.liquify.as_ref().unwrap();
+    assert!(
+        out.platform_output.cursor_image.is_some(),
+        "the outline is an OS cursor bitmap: {:?}, hover {:?}, size {} zoom {}",
+        out.platform_output.cursor_icon,
+        d.hover,
+        d.opts.size,
+        d.zoom
+    );
+}
+
+/// Found measuring panning: the frame of a Space-drag's press, before egui calls it a drag,
+/// started a stroke, so every pan left a dab where it began. A pan paints nothing.
+#[test]
+fn a_space_drag_pans_without_painting() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    let center = frame(&mut app, &ctx, Vec::new());
+    let space = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![space(true), egui::Event::PointerMoved(center)]);
+    let before = app.distort.liquify.as_ref().unwrap().center;
+    frame(&mut app, &ctx, vec![button(center, true)]);
+    for k in 1..=10 {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(center + vec2(4.0 * k as f32, 0.0))]);
+    }
+    let end = center + vec2(40.0, 0.0);
+    frame(&mut app, &ctx, vec![button(end, false)]);
+    frame(&mut app, &ctx, vec![space(false)]);
+    let d = app.distort.liquify.as_ref().unwrap();
+    assert!(d.center[0] < before[0], "the view panned: {before:?} -> {:?}", d.center);
+    assert!(d.strokes.is_empty() && d.cur.is_none(), "and nothing was painted: {} strokes", d.strokes.len());
+}
+
+/// User report: holding Space should switch to the Hand, as over the canvas, not leave the brush
+/// active. Its pointer is the Hand's, not the brush outline.
+#[test]
+fn space_shows_the_hand_not_the_brush() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    let center = frame(&mut app, &ctx, Vec::new());
+    let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![space, egui::Event::PointerMoved(center)]);
+    let screen = ERect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+    let raw = egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(center + vec2(1.0, 0.0))], ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    if cfg!(target_os = "windows") {
+        let hand = crate::tool_cursor::hand_bitmap(&ctx, false).map(|i| i.rgba.to_vec());
+        assert!(hand.is_some() && out.platform_output.cursor_image.map(|i| i.rgba.to_vec()) == hand, "the open hand's bitmap");
+    } else {
+        assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Grab);
+    }
+}
+
+/// The brush's pen input: a stroke's points carry the pen's pressure as the brush tools read it
+/// (`stylus`), not a fixed 1. A mouse is 1.
+#[test]
+fn a_mouse_stroke_has_full_pressure() {
+    let ctx = egui::Context::default();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut app = app_with_layer();
+    open(&mut app, &ctx).unwrap();
+    let center = frame(&mut app, &ctx, Vec::new());
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(center)]);
+    frame(&mut app, &ctx, vec![button(center, true)]);
+    for k in 1..=5 {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(center + vec2(6.0 * k as f32, 0.0))]);
+    }
+    let d = app.distort.liquify.as_ref().unwrap();
+    let (stroke, _) = d.cur.as_ref().expect("a stroke in progress");
+    assert!(stroke.points.len() > 1 && stroke.points.iter().all(|p| p.get(2).is_none_or(|&pr| pr == 1.0)), "{:?}", stroke.points);
 }

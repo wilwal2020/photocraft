@@ -688,6 +688,8 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let fixed = (d.kind == DialogKind::LayerStyle)
             .then(|| egui::vec2(800.0, 550.0).min((ctx.content_rect().size() - egui::vec2(40.0, 40.0)).max(egui::vec2(640.0, 360.0))));
         let modal = show_modal(modal, ctx, id, resize, fixed, interactive, |ui| {
+            // Menu & Dialog Motion (Preferences › Interface › Interaction Effects).
+            crate::flair::popup_motion(ui, true);
             sizing = ui.is_sizing_pass();
             let available = ui.available_size();
             given = Some(available);
@@ -773,6 +775,16 @@ pub fn show(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     let (done, apply) = button_row(app, ui, &d, &mut fields, id, interactive, web && (web_popup_open || egui::Popup::is_any_open(ui.ctx())));
                     outcome = done.or(outcome);
                     apply_requested |= apply;
+                    // Generative Fill's Prompts to remember, at the row's left end.
+                    if d.kind == DialogKind::Command {
+                        // Centred in the buttons' own height (drawn just now), not in what is
+                        // left of last frame's, as the Align::Min above explains.
+                        let row = egui::vec2(ui.available_width(), ui.min_rect().height().max(ui.spacing().interact_size.y));
+                        ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            crate::view_cmds::keep_prompts(ui, &mut fields);
+                        });
+                    }
                 });
             }
             // The frame around the content (Frame::popup's margin and stroke).

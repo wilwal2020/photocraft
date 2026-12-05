@@ -62,11 +62,14 @@ pub struct StrokePoint {
     pub wheel: f32,
     /// Timestamp in milliseconds (airbrush build-up and smoothing catch-up).
     pub time: f64,
+    /// The brush size here as a share of the stroke's own: `[` / `]` pressed while painting
+    /// change the size from that point of the stroke on, the part before keeps its size.
+    pub scale: f32,
 }
 
 impl Default for StrokePoint {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, time: 0.0 }
+        Self { x: 0.0, y: 0.0, pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, time: 0.0, scale: 1.0 }
     }
 }
 
@@ -392,3 +395,24 @@ mod mixer_click_empty_layer_tests;
 
 #[cfg(test)]
 mod smoothing_catch_up_default_tests;
+
+#[cfg(test)]
+mod brush_size_fade_end_tests;
+
+#[cfg(test)]
+mod brush_roundness_jitter_tests;
+
+#[cfg(test)]
+mod brush_texture_depth_fade_tests;
+
+#[cfg(test)]
+mod brush_flip_jitter_tests;
+
+#[cfg(test)]
+mod brush_spacing_fade_size_tests;
+
+#[cfg(test)]
+mod brush_spacing_elliptic_tip_tests;
+
+#[cfg(test)]
+mod pressure_toggle_override_tests;

@@ -4,9 +4,12 @@
 //! system's repeat presses for these keys are dropped ([`swallows`]); [`tick`] steps while the key
 //! is down.
 //!
-//! While a stroke is being painted the brush stays as the stroke began (user report: holding `]`
-//! and starting to paint drew the cursor at a size the stroke wasn't using, and the release
-//! re-rendered the stroke at it): a press or a step waits for the stroke to end ([`painting`]).
+//! While a Brush, Pencil or Eraser stroke is being painted, `[` / `]` change its size from that
+//! point on (user request): the part already painted keeps its size, and the release keeps both
+//! ([`resizes`], `Drag::resize`). With the other painting tools, and for the hardness keys, the
+//! brush stays as the stroke began (user report: holding `]` and starting to paint drew the cursor
+//! at a size the stroke wasn't using, and the release re-rendered the stroke at it): a press or a
+//! step waits for the stroke to end ([`painting`]).
 
 use egui::{Key, Ui};
 use serde::{Deserialize, Serialize};
@@ -62,9 +65,60 @@ pub struct Held {
     pub deferred: bool,
 }
 
-/// A brush stroke is being painted: the brush keys wait for it to end.
+/// A brush stroke is being painted: the brush keys wait for it to end, except the size keys
+/// where the stroke can change size ([`waits`]).
 pub fn painting(app: &PhotocraftApp) -> bool {
     app.drag.as_ref().is_some_and(|d| crate::brush_resize::applies(d.tool))
+}
+
+/// The size keys of a stroke that paints its points at their own sizes: the Brush, Pencil and
+/// Eraser (not Block mode, whose square follows the zoom), committed through `stroke_params`.
+pub fn resizes(app: &PhotocraftApp, id: &str) -> bool {
+    matches!(id, "tools.decreaseBrushSize" | "tools.increaseBrushSize")
+        && app.drag.as_ref().is_some_and(|d| {
+            matches!(d.tool, crate::Tool::Brush | crate::Tool::Pencil | crate::Tool::Eraser) && !crate::eraser_ui::block_mode(app, d.tool)
+        })
+}
+
+/// Brush key `id` waits for the stroke being painted to end.
+pub fn waits(app: &PhotocraftApp, id: &str) -> bool {
+    IDS.contains(&id) && painting(app) && !resizes(app, id)
+}
+
+/// The Fill tool's brush in use (Paint Unfilled Area, the Smart Fill brush): `[` / `]` size it
+/// rather than the painting brush.
+fn fill_brush(app: &PhotocraftApp) -> bool {
+    app.active_tool() == crate::Tool::Fill && app.ui.tool_options.fill_tool.brush()
+}
+
+/// Runs brush key `id` (`run`: the dispatch); a size key during a stroke marks where the stroke
+/// takes the new size ([`resizes`]). With the Fill tool's brush the size keys step its size
+/// (the Smart Fill brush's stroke marks it too, `fill_tool_ui::finish`).
+pub fn run(app: &mut PhotocraftApp, id: &str, run: impl FnOnce(&mut PhotocraftApp)) {
+    let size_key = matches!(id, "tools.decreaseBrushSize" | "tools.increaseBrushSize");
+    if size_key && fill_brush(app) {
+        let o = app.ui.tool_options.fill_tool.current_mut();
+        let before = o.size;
+        o.size = photocraft_engine::brush_key_cmds::size_step(before, id == "tools.increaseBrushSize").min(2000.0);
+        let after = o.size;
+        if app.ui.tool_options.fill_tool.sub_tool == crate::fill_tool_ui::SubTool::Smart
+            && after != before
+            && let Some(d) = app.drag.as_mut().filter(|d| d.tool == crate::Tool::Fill)
+        {
+            d.resize(before, after);
+        }
+        return;
+    }
+    let marks = resizes(app, id);
+    let before = app.session.tools.brush.size;
+    run(app);
+    let after = app.session.tools.brush.size;
+    if marks
+        && after != before
+        && let Some(d) = app.drag.as_mut()
+    {
+        d.resize(before, after);
+    }
 }
 
 /// Whether the shortcut `id` fired by a key event is the system repeating the brush key being
@@ -89,7 +143,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let Some(held) = app.brush_key_held.clone() else { return };
     let (down, now) = ctx.input(|i| (i.key_down(held.key), i.time));
     let interval = std::time::Duration::from_secs_f64(app.ui.tool_options.brush_key_repeat.interval_s());
-    if painting(app) {
+    if waits(app, &held.id) {
         // The stroke keeps its brush; the key carries on once it ends (a press made during the
         // stroke still takes its step then, even if let go).
         if down || held.deferred {
@@ -100,7 +154,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if held.deferred {
-        crate::shortcut_dispatch::dispatch(app, ctx, &held.id);
+        run(app, &held.id, |app| crate::shortcut_dispatch::dispatch(app, ctx, &held.id));
         app.brush_key_held = down.then_some(Held { last: now, deferred: false, ..held });
         ctx.request_repaint_after(interval);
         return;
@@ -111,7 +165,7 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     let due = app.ui.tool_options.brush_key_repeat.due(held.pressed, held.last);
     if now + 1e-6 >= due {
-        crate::shortcut_dispatch::dispatch(app, ctx, &held.id);
+        run(app, &held.id, |app| crate::shortcut_dispatch::dispatch(app, ctx, &held.id));
         if let Some(h) = app.brush_key_held.as_mut() {
             h.last = now;
         }

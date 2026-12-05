@@ -147,6 +147,9 @@ impl PhotocraftApp {
             automation_input: false,
             action_run: None,
             fill_drag: None,
+            fill_chord: false,
+            fill_chord_resume: false,
+            fill_chord_step: None,
             fill_gap_retry: None,
             programmatic_playback: false,
             run_depth: 0,
@@ -341,6 +344,7 @@ impl eframe::App for PhotocraftApp {
         }
         // After a window device loss egui-wgpu must get no meshes: it panics when it can't stage
         // them on the lost device (see `gpu_status`).
+        crate::brushes_tab::set_drag_needs_selection(ui.ctx(), self.session.prefs().tools.brush_drag_needs_selection);
         if !gpu_status::window_lost(self) {
             self.ui_frame(ui, frame);
             self.finish_type_reset_pass(ui.ctx());

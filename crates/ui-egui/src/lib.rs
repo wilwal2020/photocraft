@@ -40,6 +40,7 @@ pub(crate) mod edit_session;
 pub mod file_dialog;
 pub mod file_open;
 pub mod fill_tool_ui;
+pub mod flair;
 pub mod frame_stages;
 pub mod gigapixel_ui;
 pub mod gpu_memo;
@@ -607,6 +608,15 @@ pub struct PhotocraftApp {
     pub(crate) action_run: Option<actions::Run>,
     /// A Fill tool click (or Magic Wand click) being dragged on, filling each area it reaches.
     pub(crate) fill_drag: Option<fill_tool_ui::DragFill>,
+    /// The left button went down while the Smart Fill brush's right button painted, and filled
+    /// (`fill_tool_ui::chord`): that press is the fill's, not the tool's, until it is let go.
+    pub(crate) fill_chord: bool,
+    /// A both-buttons fill (`fill_chord`) whose left button is still held: letting go of it with
+    /// the right one still down paints on from there (`fill_tool_ui::chord_release`).
+    pub(crate) fill_chord_resume: bool,
+    /// The history length and label of the step a both-buttons fill made (`fill_tool_ui::
+    /// chord`): a brush that goes on from it without moving joins that step.
+    pub(crate) fill_chord_step: Option<(usize, String)>,
     /// Close Gap widened by Undo after a fill that leaked (`fill_tool_ui::after_undo`).
     pub(crate) fill_gap_retry: Option<fill_tool_ui::GapRetry>,
     /// The direct control-command route keeps Actions playback synchronous and dialog-free.

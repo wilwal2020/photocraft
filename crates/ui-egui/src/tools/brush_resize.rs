@@ -61,10 +61,17 @@ pub fn is_right_gesture(mods: egui::Modifiers) -> bool {
 
 /// The diameter and hardness a drag from `start` by (`dx`, `dy`) document pixels gives at `zoom`.
 pub fn resized(start: (f32, f32), dx: f64, dy: f64, zoom: f32) -> (f32, f32) {
+    resized_up_to(start, dx, dy, zoom, *SIZE.end())
+}
+
+/// [`resized`] for a brush whose diameter goes up to `max` (Liquify's goes past the paint
+/// brushes' largest).
+pub fn resized_up_to(start: (f32, f32), dx: f64, dy: f64, zoom: f32, max: f32) -> (f32, f32) {
     let dx = if dx.is_finite() { dx as f32 } else { 0.0 };
     let dy = if dy.is_finite() { dy as f32 } else { 0.0 };
     let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
-    let size = (start.0 + 2.0 * dx).round().clamp(*SIZE.start(), *SIZE.end());
+    let max = if max.is_finite() { max.max(*SIZE.start()) } else { *SIZE.end() };
+    let size = (start.0 + 2.0 * dx).round().clamp(*SIZE.start(), max);
     let hardness = (start.1 + dy * zoom / HARDNESS_TRAVEL).clamp(0.0, 1.0);
     // Whole percent, like the readout and the options bar.
     (size, (hardness * 100.0).round() / 100.0)
@@ -151,16 +158,28 @@ pub fn draw(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) -> boo
     let c = xf.to_screen(r.anchor[0] as f32, r.anchor[1] as f32);
     let radius = (b.size / 2.0 * xf.zoom).max(1.0);
     tip_preview(painter, c, b.size / 2.0, xf.zoom, b.hardness, preview_tint(app));
+    let percent = |v: f32| format!("{}%", (v * 100.0).round() as i64);
+    feedback(
+        painter,
+        c,
+        radius,
+        "brush-resize-readout",
+        [tl!("Diameter:"), tl!("Hardness:"), tl!("Opacity:")],
+        [format!("{} px", b.size.round() as i64), percent(b.hardness), percent(b.opacity)],
+    );
+    true
+}
+
+/// What every brush resize drag draws around its tip preview (the canvas brushes' and Liquify's):
+/// the outline of `radius` screen points at `c`, the pointer hidden as Photoshop hides it while the
+/// circle stays put, and the readout (`labels`, `values`) beside the pointer.
+pub(crate) fn feedback<const N: usize>(painter: &egui::Painter, c: Pos2, radius: f32, id: &str, labels: [&str; N], values: [String; N]) {
     painter.circle_stroke(c, radius + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
     painter.circle_stroke(c, radius, Stroke::new(1.0, Color32::from_white_alpha(220)));
-    // Photoshop hides the pointer while the circle stays put.
     painter.ctx().set_cursor_icon(egui::CursorIcon::None);
     let at = painter.ctx().pointer_latest_pos().unwrap_or(c);
-    let percent = |v: f32| format!("{}%", (v * 100.0).round() as i64);
-    let labels = [readout_label(tl!("Diameter:")), readout_label(tl!("Hardness:")), readout_label(tl!("Opacity:"))];
-    let values = [format!("{} px", b.size.round() as i64), percent(b.hardness), percent(b.opacity)];
-    crate::canvas::draw_readout(painter.ctx(), "brush-resize-readout", at, labels.each_ref().map(String::as_str), values);
-    true
+    let labels = labels.map(readout_label);
+    crate::canvas::draw_readout(painter.ctx(), id, at, labels.each_ref().map(String::as_str), values);
 }
 
 /// A readout label as Photoshop's HUD shows it, with a space before the colon ("Diameter :",
@@ -174,7 +193,7 @@ pub(crate) fn readout_label(label: &str) -> String {
 
 /// The tip preview's tint: Preferences ▸ Cursors ▸ Brush Preview colour (red by default, as in
 /// Photoshop), at the overlay's alpha. Unreadable values keep the red.
-fn preview_tint(app: &PhotocraftApp) -> Color32 {
+pub(crate) fn preview_tint(app: &PhotocraftApp) -> Color32 {
     let alpha = 110;
     crate::color_picker_ui::parse_hex(&app.session.prefs().cursors.brush_preview_color).map_or(Color32::from_rgba_unmultiplied(255, 0, 0, alpha), |c| {
         Color32::from_rgba_unmultiplied((c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8, alpha)
