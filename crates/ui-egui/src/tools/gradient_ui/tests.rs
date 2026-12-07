@@ -460,3 +460,33 @@ fn the_preview_of_a_new_gradient_goes_inside_the_selected_artboard() {
     let committed = app.session.active().unwrap().active_layer;
     assert_eq!(top(&app.session.active().unwrap().doc), committed, "and so does the committed layer");
 }
+
+/// User report (2026-12-06): the Gradient picker kept growing on its own once open. Its presets
+/// list asked for the window's width less 30 pt, but the buttons beside it take more than that,
+/// so the resizable window grew to fit, and grew again the next frame.
+#[test]
+fn the_picker_keeps_its_size_while_open() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let app = app_with_gradient("linear");
+    let mut h = Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if preset_swatch(app, ui) {
+                app.ui.panels.gradient_editor = true;
+            }
+            let ctx = ui.ctx().clone();
+            editor_window(app, &ctx);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Pro);
+    h.run_steps(2);
+    h.get_by_label("Gradient picker").click();
+    h.run_steps(4);
+    let size = |h: &Harness<'_, PhotocraftApp>| {
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor"))).map(|r| r.size()).expect("the picker is open")
+    };
+    let opened = size(&h);
+    h.run_steps(120);
+    let later = size(&h);
+    assert!((later - opened).length() < 0.5, "the picker grew from {opened:?} to {later:?}");
+}

@@ -558,11 +558,67 @@ fn cli_path() -> Result<PathBuf> {
     gp.cli.ok_or_else(|| bad("this Gigapixel has no command-line tool (Gigapixel 7.3 or later has gigapixel.exe beside the app)"))
 }
 
-/// Run the command-line tool on `input`, writing into `out`; the image it made. Cancelling the
-/// job stops Gigapixel.
+/// How far one run is (0..=1), from the stages its verbose log has reached; within processing
+/// (it prints no percentage) by time, `t` s of an expected `expect` s, nearing the stage's end.
+pub(crate) fn run_fraction(log: &str, t: f32, expect: f32) -> f32 {
+    let (lo, hi) = (0.12, 0.85);
+    if log.contains(FINISHED) {
+        1.0
+    } else if log.contains("Saved file") || log.contains("Image saved") {
+        0.97
+    } else if log.contains(ENGINE_DONE) {
+        0.88
+    } else if log.contains(PROCESSING) {
+        let k = if expect > 0.0 && t.is_finite() { (t.max(0.0) / expect).min(20.0) } else { 0.0 };
+        lo + (hi - lo) * (1.0 - (-2.3 * k).exp())
+    } else if log.contains("Calculating auto settings") {
+        0.06
+    } else if log.contains("Reading file") {
+        0.03
+    } else {
+        0.0
+    }
+}
+
+/// What the tool prints as it starts and ends the upscale itself.
+const PROCESSING: &str = "Processing file";
+const ENGINE_DONE: &str = "Engine finished processing";
+
+/// The upscale's own time last measured for each model, seconds per output megapixel: how long
+/// the next run is expected to take.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_cli(cli: &Path, params: &Value, input: &Path, out: &Path, ctx: &crate::jobs::JobCtx) -> Result<PathBuf> {
-    let args = cli_args(params, input, out)?;
+static RATES: std::sync::Mutex<Vec<(String, f32)>> = std::sync::Mutex::new(Vec::new());
+/// Before any run of a model: a guess (Standard V2 on a fast GPU takes about 0.7).
+const GUESS_RATE: f32 = 1.5;
+
+/// Output megapixels for `params` on an image `size` (w, h) px.
+pub(crate) fn out_size(params: &Value, size: (f64, f64)) -> (f64, f64) {
+    let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+    let get = |k: &str| params.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    if let Some(x) = get("width") {
+        (x, h * x / w)
+    } else if let Some(y) = get("height") {
+        (w * y / h, y)
+    } else {
+        let s = get("scale").unwrap_or(1.0);
+        (w * s, h * s)
+    }
+}
+
+/// Run the command-line tool on `input` (`size` px), writing into `out`; the image it made.
+/// `report` hears how far it is (0..=1). Cancelling the job stops Gigapixel.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_cli(cli: &Path, params: &Value, input: &Path, size: (f64, f64), out: &Path, ctx: &crate::jobs::JobCtx, report: &(dyn Fn(f32) + Sync)) -> Result<PathBuf> {
+    let mut args = cli_args(params, input, out)?;
+    // Verbose: it then also says when the upscale itself is done, before the long save.
+    args.push("--verbose".into());
+    let model = params.get("model").and_then(Value::as_str).unwrap_or("auto").to_string();
+    let (ow, oh) = out_size(params, size);
+    let megapixels = (ow * oh / 1e6).clamp(0.01, 1e5) as f32;
+    let rate = RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(m, _)| *m == model).map_or(GUESS_RATE, |(_, r)| *r);
+    let expect = (rate * megapixels).max(2.0);
+    let mut processing_since: Option<std::time::Instant> = None;
+    let mut measured = false;
     let log_path = out.with_extension("log");
     let log = std::fs::File::create(&log_path).map_err(|e| EngineError::Other(format!("{}: {e}", log_path.display())))?;
     let log2 = log.try_clone().map_err(|e| EngineError::Other(format!("{}: {e}", log_path.display())))?;
@@ -580,7 +636,22 @@ fn run_cli(cli: &Path, params: &Value, input: &Path, out: &Path, ctx: &crate::jo
     // or two over that: once it says it's done, give it a moment, then stop it.
     let mut finished_at: Option<std::time::Instant> = None;
     let status = loop {
-        if finished_at.is_none() && std::fs::read_to_string(&log_path).is_ok_and(|l| l.contains(FINISHED)) {
+        let said = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if processing_since.is_none() && said.contains(PROCESSING) {
+            processing_since = Some(std::time::Instant::now());
+        }
+        let t = processing_since.map_or(0.0, |p| p.elapsed().as_secs_f32());
+        if !measured && said.contains(ENGINE_DONE) && processing_since.is_some() {
+            measured = true;
+            // The next run of this model expects as long a megapixel.
+            if t > 0.5 {
+                let mut rates = RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                rates.retain(|(m, _)| *m != model);
+                rates.push((model.clone(), t / megapixels));
+            }
+        }
+        report(run_fraction(&said, t, expect));
+        if finished_at.is_none() && said.contains(FINISHED) {
             finished_at = Some(std::time::Instant::now());
         }
         if finished_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(300)) {
@@ -610,7 +681,14 @@ fn run_cli(cli: &Path, params: &Value, input: &Path, out: &Path, ctx: &crate::jo
         .find(|p| p.is_file() && p.extension().is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str())));
     made.ok_or_else(|| {
         let said = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let said = said.lines().rev().map(|l| l.trim().trim_matches('"')).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        // The last thing it said, not how it quit (verbose).
+        let said = said
+            .lines()
+            .rev()
+            .map(|l| l.trim().trim_matches('"'))
+            .find(|l| !l.is_empty() && !l.starts_with("Quit") && !l.starts_with("Time to run"))
+            .unwrap_or("")
+            .to_string();
         EngineError::Other(format!("Topaz Gigapixel AI's command-line tool made no image (exit {status}): {said}"))
     })
 }
@@ -630,6 +708,7 @@ fn upscale(s: &mut Session, p: &Value) -> Result<Value> {
     let (steps, combine) = plan(s, p)?;
     let cli = cli_path()?;
     let document = s.active().ok_or(EngineError::NoDocument)?.doc.id.0;
+    let size = s.active().map(|st| (f64::from(st.doc.size.width), f64::from(st.doc.size.height))).ok_or(EngineError::NoDocument)?;
     let (folder, input) = export(s)?;
     let scratch = Scratch(folder.clone());
     let names: Vec<String> = steps.iter().filter_map(|st| st.preset.clone()).collect();
@@ -642,6 +721,7 @@ fn upscale(s: &mut Session, p: &Value) -> Result<Value> {
         move |ctx| {
             let n = steps.len();
             let mut source = input.clone();
+            let mut source_size = size;
             let mut made: Vec<(Vec<&str>, PathBuf)> = Vec::new();
             // Each on its own layer: every run reads the image, so they run at once (Gigapixel's
             // start-up, about 8 s a run, then overlaps). One that fails, say out of GPU memory
@@ -651,11 +731,21 @@ fn upscale(s: &mut Session, p: &Value) -> Result<Value> {
                 let names: Vec<&str> = steps.iter().map(|st| st.preset.as_deref().unwrap_or(LABEL)).collect();
                 ctx.progress(0.05, &format!("Upscaling with {}", names.join(" and ")));
                 let (cli, input, folder) = (&cli, &input, &folder);
+                // The bar shows the runs' mean.
+                let parts: Vec<std::sync::atomic::AtomicU32> = (0..n).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+                let overall = |i: usize, f: f32| {
+                    if let Some(p) = parts.get(i) {
+                        p.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let mean = parts.iter().map(|p| f32::from_bits(p.load(std::sync::atomic::Ordering::Relaxed))).sum::<f32>() / n.max(1) as f32;
+                    ctx.progress(0.05 + 0.85 * mean, "");
+                };
+                let overall = &overall;
                 let results: Vec<Result<PathBuf>> = std::thread::scope(|scope| {
                     let runs: Vec<_> = steps
                         .iter()
                         .enumerate()
-                        .map(|(i, step)| scope.spawn(move || run_cli(cli, &step.params, input, &folder.join(format!("step{}", i + 1)), ctx)))
+                        .map(|(i, step)| scope.spawn(move || run_cli(cli, &step.params, input, size, &folder.join(format!("step{}", i + 1)), ctx, &|f| overall(i, f))))
                         .collect();
                     runs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(EngineError::Other("the Gigapixel run stopped".into())))).collect()
                 });
@@ -666,7 +756,7 @@ fn upscale(s: &mut Session, p: &Value) -> Result<Value> {
                         Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                         Err(_) => {
                             let again = folder.join(format!("step{}-again", i + 1));
-                            run_cli(cli, &step.params, input, &again, ctx)?
+                            run_cli(cli, &step.params, input, size, &again, ctx, &|f| overall(i, f))?
                         }
                     };
                     made.push((step.preset.as_deref().into_iter().collect(), result));
@@ -677,8 +767,9 @@ fn upscale(s: &mut Session, p: &Value) -> Result<Value> {
                 let what = step.preset.as_deref().unwrap_or(LABEL);
                 let message = if n > 1 { format!("Upscaling with {what} ({} of {n})", i + 1) } else { format!("Upscaling with {what}") };
                 ctx.progress(i as f32 / n as f32 * 0.9, &message);
-                let from = if combine == Combine::Chain { source.clone() } else { input.clone() };
-                let result = run_cli(&cli, &step.params, &from, &folder.join(format!("step{}", i + 1)), ctx)?;
+                let (from, from_size) = if combine == Combine::Chain { (source.clone(), source_size) } else { (input.clone(), size) };
+                let result = run_cli(&cli, &step.params, &from, from_size, &folder.join(format!("step{}", i + 1)), ctx, &|f| ctx.progress((i as f32 + f) / n as f32 * 0.9, ""))?;
+                source_size = out_size(&step.params, from_size);
                 let by: Vec<&str> = match combine {
                     Combine::Chain => steps.iter().take(i + 1).filter_map(|st| st.preset.as_deref()).collect(),
                     Combine::Layers => step.preset.as_deref().into_iter().collect(),

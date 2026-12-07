@@ -152,6 +152,9 @@ pub struct FillSettings {
     /// Fill Loops (the Smart Fill brush): a stroke drawn round something fills what it encloses,
     /// as Photoshop's Remove tool does.
     pub fill_loops: bool,
+    /// Auto Close Gap (the Smart Fill brush): when the fill runs out past where the stroke went,
+    /// through a gap wider than Close Gap, it tries wider gaps and keeps the one that holds.
+    pub auto_gap: bool,
 }
 
 /// The Close Gap buttons' gaps, px: Clip Studio's five levels instead of a number.
@@ -196,6 +199,8 @@ pub struct DragFill {
     gesture: String,
     last: [f64; 2],
     wand: bool,
+    /// The selection mode a wand drag goes on in: add (after New or Add) or subtract.
+    mode: &'static str,
     /// The pointer has gone [`DRAG_START`] screen points from the press: the drag fills on.
     armed: bool,
 }
@@ -234,6 +239,7 @@ impl Default for FillSettings {
             opacity: 100.0,
             layer_blocks: false,
             fill_loops: false,
+            auto_gap: true,
         }
     }
 }
@@ -254,6 +260,7 @@ pub fn params(app: &PhotocraftApp) -> Value {
         "closeGap": o.close_gap,
         "thinLines": o.thin_lines,
         "areaScaling": o.area_scaling,
+        "autoGap": o.auto_gap,
         "scalingMode": o.scaling_mode,
         "antiAlias": o.anti_alias,
         "imageBorder": o.image_border,
@@ -404,38 +411,30 @@ pub fn line_size(app: &PhotocraftApp) -> Option<f32> {
 /// own, unless it never moves ([`after_chord_stroke`]). Nothing otherwise.
 ///
 /// `stroke(app, false)` ends the stroke at `at`, as the canvas's pointer events do.
-pub fn chord(app: &mut PhotocraftApp, at: [f64; 2], mut stroke: impl FnMut(&mut PhotocraftApp, bool)) {
+pub fn chord(app: &mut PhotocraftApp, at: [f64; 2]) {
     // A right press held still has no stroke yet (egui starts the drag once it moves): it fills
-    // too, and the stroke starts there (user report: nothing happened until the pointer moved).
+    // too (user report: nothing happened until the pointer moved).
     let painting = app.drag.as_ref().is_some_and(|d| d.tool == Tool::Brush);
     if !right_brush(app) || !(painting || app.drag.is_none()) {
         return;
     }
+    // The left click says the press was meant as a fill: what the right button brushed in this
+    // stroke goes, uncommitted (user request), and the fill sees the page without it.
+    if painting {
+        crate::canvas::drop_stroke(app);
+    }
     let past = |app: &PhotocraftApp| app.session.active().map_or(0, |st| st.history.past_len());
     let before = past(app);
-    // The fill goes in before the stroke is committed: the pointer is on the stroke, and a fill
-    // that saw it filled only the stroke (user report: it "stops right at the end of the brush").
-    // The stroke is then drawn again over the fill (its live pixels were for the page before it).
     let gesture = gesture_id("fill");
     let mut p = params(app);
     p["x"] = json!(at[0].floor());
     p["y"] = json!(at[1].floor());
     p["gesture"] = json!(gesture);
     p["coalesce"] = json!(gesture);
-    app.fill_drag = Some(DragFill { gesture, last: [at[0].floor(), at[1].floor()], wand: false, armed: false });
+    app.fill_drag = Some(DragFill { gesture, last: [at[0].floor(), at[1].floor()], wand: false, mode: "add", armed: false });
     run(app, p, tl!("Nothing to fill there"));
     let filled = past(app) > before;
     let label = app.session.active().and_then(|st| st.history.undo_label()).map(str::to_string).unwrap_or_default();
-    if painting {
-        stroke(app, false);
-        if filled
-            && past(app) == before + 2
-            && let Some(st) = app.session.active_mut()
-        {
-            st.history.purge_last();
-            st.history.set_current_label(label.clone());
-        }
-    }
     app.fill_chord_step = filled.then(|| (past(app), label));
     app.fill_chord = true;
     app.fill_chord_resume = true;
@@ -471,18 +470,15 @@ pub fn chord_drag(app: &mut PhotocraftApp, x: f64, y: f64) {
     }
 }
 
-/// The left button let go after a both-buttons fill ([`chord`]): its drag ends, and with the
-/// right button still down (`right_down`) the brush paints on from document point `at` as a new
-/// stroke. `stroke(app, true)` starts it there, as the canvas's pointer events do.
-pub fn chord_release(app: &mut PhotocraftApp, right_down: bool, mut stroke: impl FnMut(&mut PhotocraftApp, bool)) {
+/// The left button let go after a both-buttons fill ([`chord`]): its drag ends. The right button
+/// held on brushes nothing (user request: the press was a fill); it paints again from its next
+/// press (`paint_mouse::canvas_buttons` holds it off while it is down).
+pub fn chord_release(app: &mut PhotocraftApp) {
     if !std::mem::take(&mut app.fill_chord_resume) {
         return;
     }
     app.fill_drag = None;
-    if right_down && right_brush(app) && app.drag.is_none() {
-        app.secondary_erase = true;
-        stroke(app, true);
-    }
+    app.fill_chord_step = None;
 }
 
 /// A brush stroke with `points` has just been committed: the stroke that went on from a
@@ -527,23 +523,30 @@ pub fn press(app: &mut PhotocraftApp, x: f64, y: f64) -> bool {
     p["y"] = json!(y.floor());
     p["gesture"] = json!(gesture);
     p["coalesce"] = json!(gesture);
-    app.fill_drag = Some(DragFill { gesture, last: [x.floor(), y.floor()], wand: false, armed: false });
+    app.fill_drag = Some(DragFill { gesture, last: [x.floor(), y.floor()], wand: false, mode: "add", armed: false });
     run(app, p, tl!("Nothing to fill there"));
     true
 }
 
 /// The Magic Wand's press, in selection `mode`: Photoshop's wand, or with the Fill tool's options
-/// on, what the fill would fill (a drag from it adds each further like area, [`drag_to`]).
+/// on, what the fill would fill. A drag from it goes on selecting each further area like the one
+/// clicked ([`drag_to`]), with the Fill tool's options or without (user report: with Close Gap
+/// off the drag did nothing); after Subtract it goes on subtracting, after Intersect it doesn't.
 pub fn wand_press(app: &mut PhotocraftApp, x: f64, y: f64, mode: &str) {
     let mut p = wand_params(app);
     p["x"] = json!(x.floor());
     p["y"] = json!(y.floor());
     p["mode"] = json!(mode);
-    if app.ui.tool_options.wand_fill.on() {
+    let drag_mode = match mode {
+        "subtract" => Some("subtract"),
+        "intersect" => None,
+        _ => Some("add"),
+    };
+    if let Some(drag_mode) = drag_mode {
         let gesture = gesture_id("wand");
         p["gesture"] = json!(gesture);
         p["coalesce"] = json!(gesture);
-        app.fill_drag = Some(DragFill { gesture, last: [x.floor(), y.floor()], wand: true, armed: false });
+        app.fill_drag = Some(DragFill { gesture, last: [x.floor(), y.floor()], wand: true, mode: drag_mode, armed: false });
     } else {
         app.fill_drag = None;
     }
@@ -567,7 +570,7 @@ fn wand_params(app: &PhotocraftApp) -> Value {
     p
 }
 
-/// The pointer, held down after a click fill (or a wand click with the fill's options), moved
+/// The pointer, held down after a click fill (or a wand click), moved
 /// to `(x, y)`: every pixel along the way that is in an area like the first and not filled yet
 /// is filled too (selected, for the wand), into the same undo step.
 pub fn drag_to(app: &mut PhotocraftApp, x: f64, y: f64) {
@@ -598,7 +601,7 @@ pub fn drag_to(app: &mut PhotocraftApp, x: f64, y: f64) {
         p["gesture"] = json!(d.gesture);
         p["coalesce"] = json!(d.gesture);
         let id = if d.wand {
-            p["mode"] = json!("add");
+            p["mode"] = json!(d.mode);
             "select.magicWand"
         } else {
             photocraft_engine::fill_tool_cmds::FILL_ID
@@ -676,8 +679,8 @@ fn stroke_colour(ctx: &egui::Context) -> Color32 {
     crate::theme::Tokens::get(ctx).success.gamma_multiply(0.5)
 }
 
-/// The pointer: the bucket for a click, a crosshair for the lasso, the brush's circle for the
-/// strokes.
+/// The pointer: the bucket for a click, a crosshair for the lasso, the brush's circle with a
+/// centre cross for the strokes.
 pub fn cursor(app: &PhotocraftApp, ctx: &egui::Context, painter: &egui::Painter, p: Pos2, zoom: f32, precise: bool) -> egui::CursorIcon {
     match app.ui.tool_options.fill_tool.sub_tool {
         SubTool::Click if precise => egui::CursorIcon::Crosshair,
@@ -685,10 +688,12 @@ pub fn cursor(app: &PhotocraftApp, ctx: &egui::Context, painter: &egui::Painter,
         SubTool::Enclose => egui::CursorIcon::Crosshair,
         // The brush's circle as an OS cursor bitmap, as the Brush tool's: it moves with the
         // hardware pointer. Painted on the canvas it trailed the pointer by a frame or two (user
-        // report: the Smart Fill brush "moves at a lower hertz then the normal brush").
+        // report: the Smart Fill brush "moves at a lower hertz then the normal brush"). With the
+        // centre cross, so a fill brush tells itself from the Brush tool at a glance (user
+        // request, 2026-12-05).
         SubTool::Unfilled | SubTool::Smart => {
             let r = (app.ui.tool_options.fill_tool.current().size * zoom / 2.0).max(1.0);
-            crate::tool_cursor::circle(painter, p, r, false)
+            crate::tool_cursor::circle(painter, p, r, true)
         }
     }
 }
@@ -747,6 +752,9 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
             if sub_tool == SubTool::Smart {
                 widgets::checkbox(ui, &mut o.fill_loops, tl!("Fill Loops"))
                     .on_hover_text(tl!("Draw round something to fill it: a stroke that comes back to where it began fills what it encloses, as the Remove tool does"));
+                widgets::checkbox(ui, &mut o.auto_gap, tl!("Auto Close Gap")).on_hover_text(tl!(
+                    "When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more"
+                ));
             }
         }
     }

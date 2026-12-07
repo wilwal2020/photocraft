@@ -33,7 +33,7 @@ fn pdn_save_requests_a_native_copy_without_overwriting_the_source() {
     let ctx = egui::Context::default();
     menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/layers.pcraft"));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/layers.pcraft"));
     answer(&open, Some(FileDialogAnswer::SaveTo("/pics/layers.pcraft".into())));
     app.poll_file_dialog(&ctx, None);
     assert_eq!(*written.borrow(), ["/pics/layers.pcraft"]);
@@ -61,7 +61,7 @@ fn layered_flat_source_save_defaults_to_psd_without_overwriting_source() {
         menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
         app.poll_file_dialog(&ctx, None);
         assert!(
-            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/My image.psd"),
+            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/My image.psd"),
             "{command}: {:?}",
             open.borrow().first().map(|(r, _)| r.clone())
         );
@@ -81,7 +81,7 @@ fn layered_filename_only_save_defaults_to_psd() {
     let ctx = egui::Context::default();
     menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "My image.psd"));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "My image.psd"));
     answer(&open, Some(FileDialogAnswer::SaveTo("My image.psd".into())));
     app.poll_file_dialog(&ctx, None);
     assert_eq!(*written.borrow(), ["My image.psd"]);
@@ -101,7 +101,7 @@ fn save_dialog_preserves_flat_and_existing_layered_format_defaults() {
         let (mut app, open, written) = jpeg_app(Some(path), layered);
         menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
         app.poll_file_dialog(&ctx, None);
-        assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == path), "{path}");
+        assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == path), "{path}");
         answer(&open, None);
         app.poll_file_dialog(&ctx, None);
         assert!(written.borrow().is_empty());
@@ -118,7 +118,7 @@ fn a_jpeg_with_transparency_is_offered_as_png() {
     app.run("layer.new.layerFromBackground", json!({})).unwrap();
     menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/photo.jpg"), "opaque: still a JPEG");
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/photo.jpg"), "opaque: still a JPEG");
     answer(&open, None);
     app.poll_file_dialog(&ctx, None);
     // Not the Background any more but still opaque: the JPEG keeps it, so Save writes back
@@ -137,7 +137,7 @@ fn a_jpeg_with_transparency_is_offered_as_png() {
         menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
         app.poll_file_dialog(&ctx, None);
         assert!(
-            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/photo.png"),
+            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/photo.png"),
             "{command}: {:?}",
             open.borrow().first().map(|(r, _)| r.clone())
         );
@@ -175,7 +175,7 @@ fn transparent_png_keeps_its_format_until_its_lone_layer_becomes_smart() {
     let ctx = egui::Context::default();
     menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/transparent.PNG"));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/transparent.PNG"));
     answer(&open, None);
     app.poll_file_dialog(&ctx, None);
     app.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
@@ -183,7 +183,7 @@ fn transparent_png_keeps_its_format_until_its_lone_layer_becomes_smart() {
     assert!(matches!(app.session.active().unwrap().doc.layers[0].content, photocraft_doc::LayerContent::Smart(_)));
     menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/transparent.psd"));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/transparent.psd"));
     assert!(written.borrow().is_empty());
     answer(&open, None);
     app.poll_file_dialog(&ctx, None);
@@ -558,7 +558,7 @@ fn the_app_keeps_running_while_a_dialog_is_open() {
     assert_eq!(menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap(), json!({"fileDialog": "save"}));
     assert!(open.borrow().is_empty(), "shown at the end of the frame, which has the window to parent it to");
     app.poll_file_dialog(&ctx, None);
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested.ends_with(".psd")));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested.ends_with(".psd")));
     // Frames go on while the user is in the dialog: nothing is written, commands still run, and
     // a second dialog is refused.
     for _ in 0..3 {
@@ -746,7 +746,7 @@ fn save_and_export_dialogs_start_beside_the_document() {
         app.poll_file_dialog(&ctx, None);
         {
             let held = open.borrow();
-            let (FileDialogRequest::Save { suggested }, _) = &held[0] else { panic!("save dialog expected") };
+            let (FileDialogRequest::Save { suggested, .. }, _) = &held[0] else { panic!("save dialog expected") };
             assert_eq!(std::path::Path::new(suggested).parent(), Some(dir.as_path()), "{command}");
             if command == "file.saveAs" {
                 assert_eq!(std::path::Path::new(suggested), source);
@@ -773,7 +773,7 @@ fn save_dialogs_remember_where_each_document_was_last_saved() {
     let first = app.session.active().unwrap().doc.id;
     app.session.active_mut().unwrap().path = Some("/proj/original.psd".into());
     let suggested = |open: &Open| match &open.borrow()[0].0 {
-        FileDialogRequest::Save { suggested } => suggested.clone(),
+        FileDialogRequest::Save { suggested, .. } => suggested.clone(),
         other => panic!("save dialog expected, got {other:?}"),
     };
     // An export starts beside the document; the user saves it under /renders instead.
@@ -845,7 +845,7 @@ fn save_suggestions_preserve_explicit_directories_and_untitled_names() {
         app.session.active_mut().unwrap().path = document_path.map(str::to_string);
         app.pick_save(suggested, |_, _| Ok(Value::Null)).unwrap();
         app.poll_file_dialog(&ctx, None);
-        assert!(matches!(&open.borrow()[0].0, FileDialogRequest::Save { suggested: actual } if actual == suggested));
+        assert!(matches!(&open.borrow()[0].0, FileDialogRequest::Save { suggested: actual, .. } if actual == suggested));
         answer(&open, None);
         app.poll_file_dialog(&ctx, None);
     }
@@ -1109,7 +1109,7 @@ fn export_contents_suggests_the_contents_file_name() {
     menus::invoke(&mut app, &ctx, "layer.smartObjects.exportContents", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
     assert!(
-        matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "Layer 1.pcraft"),
+        matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "Layer 1.pcraft"),
         "{:?}",
         open.borrow().first().map(|(r, _)| r.clone())
     );
@@ -1348,7 +1348,7 @@ fn openraster_save_never_overwrites_what_it_cannot_hold() {
     menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
     assert_eq!(written.borrow().len(), 1, "the .ora is not overwritten");
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/art.psd"), "Save As offers PSD");
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/art.psd"), "Save As offers PSD");
     assert_eq!(app.ui.notices.len(), notices + 1);
     assert!(app.ui.notices.last().unwrap().lines.iter().any(|l| l.contains("adjustment layers")), "{:?}", app.ui.notices.last().unwrap().lines);
     assert!(app.session.active().unwrap().is_dirty(), "the edits are still unsaved");
@@ -1607,7 +1607,7 @@ fn save_asks_jpeg_options_then_writes_a_flat_jpeg_over_itself() {
     menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
     app.poll_file_dialog(&ctx, None);
     assert!(app.jpeg_options.is_none());
-    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if suggested == "/pics/photo.psd"));
+    assert!(matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if suggested == "/pics/photo.psd"));
     answer(&open, None);
     app.poll_file_dialog(&ctx, None);
 }
@@ -1734,7 +1734,7 @@ fn save_a_copy_appends_copy_unless_the_preference_says_not_to() {
         menus::invoke(&mut app, &ctx, "file.saveACopy", json!({})).unwrap();
         app.poll_file_dialog(&ctx, None);
         assert!(
-            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested }, _)] if *suggested == want),
+            matches!(open.borrow().as_slice(), [(FileDialogRequest::Save { suggested, .. }, _)] if *suggested == want),
             "{off}: {:?}",
             open.borrow().first().map(|(r, _)| r.clone())
         );
@@ -1783,7 +1783,7 @@ fn exports_start_in_the_last_exported_folder() {
     let renders_text = renders.to_string_lossy().into_owned();
     app.session.active_mut().unwrap().path = Some("/proj/original.psd".into());
     let suggested = |open: &Open| match &open.borrow()[0].0 {
-        FileDialogRequest::Save { suggested } => suggested.clone(),
+        FileDialogRequest::Save { suggested, .. } => suggested.clone(),
         other => panic!("save dialog expected, got {other:?}"),
     };
     let remembered = |app: &PhotocraftApp| app.session.prefs().export.last_folder.clone();
@@ -1849,4 +1849,46 @@ fn the_last_export_folder_is_a_preference_that_old_files_lack() {
     json["export"].as_object_mut().unwrap().remove("lastFolder");
     let old: photocraft_engine::prefs::Preferences = serde_json::from_value(json).unwrap();
     assert_eq!(old.export.last_folder, "");
+}
+
+/// User request: Preferences ▸ File Handling › Save As File Types picks the types Save As offers
+/// (and their order), and › Save As on a Saved File the type it suggests once the document has
+/// a file: the first save is still a PSD, Save As after it a PNG, and File › Save keeps writing
+/// the PSD.
+#[test]
+fn save_as_offers_the_picked_types_and_suggests_the_resave_type() {
+    let (mut app, open, written) = app();
+    let ctx = egui::Context::default();
+    app.run("prefs.set", json!({"path": "fileHandling.saveTypes", "value": ["PSD Document", "PNG", "JPEG"]})).unwrap();
+    app.run("prefs.set", json!({"path": "fileHandling.resaveFormat", "value": "png"})).unwrap();
+    assert!(app.run("prefs.set", json!({"path": "fileHandling.saveTypes", "value": ["PNG", "PNG"]})).is_err());
+    assert!(app.run("prefs.set", json!({"path": "fileHandling.resaveFormat", "value": "doc"})).is_err());
+    let types = ["PSD Document", "PNG", "JPEG"].map(String::from).to_vec();
+    let asked = |open: &Open| match open.borrow().as_slice() {
+        [(FileDialogRequest::Save { suggested, types }, _)] => (suggested.clone(), types.clone()),
+        other => panic!("one save dialog expected: {:?}", other.iter().map(|(r, _)| r).collect::<Vec<_>>()),
+    };
+    menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+    app.poll_file_dialog(&ctx, None);
+    let (first, offered) = asked(&open);
+    assert!(first.ends_with(".psd"), "a new document is a PSD: {first}");
+    assert_eq!(offered, types);
+    answer(&open, Some(FileDialogAnswer::SaveTo("/pics/art.psd".into())));
+    app.poll_file_dialog(&ctx, None);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some("/pics/art.psd"));
+    menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+    app.poll_file_dialog(&ctx, None);
+    assert_eq!(asked(&open), ("/pics/art.png".to_string(), types.clone()), "Save As on the saved file: a PNG");
+    answer(&open, None);
+    app.poll_file_dialog(&ctx, None);
+    app.run("layer.new.layer", json!({})).unwrap();
+    menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+    app.poll_file_dialog(&ctx, None);
+    assert!(open.borrow().is_empty(), "File › Save asks nothing");
+    assert_eq!(written.borrow().last().map(String::as_str), Some("/pics/art.psd"), "and keeps writing the PSD");
+    // The default: Save As suggests the file's own type, every type is offered.
+    app.run("prefs.reset", json!({"path": "fileHandling"})).unwrap();
+    menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+    app.poll_file_dialog(&ctx, None);
+    assert_eq!(asked(&open), ("/pics/art.psd".to_string(), Vec::new()));
 }

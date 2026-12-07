@@ -742,8 +742,12 @@ impl DabBuilder {
                     let f = (1.0 - sd.size.jitter.clamp(0.0, 1.0) * r(stream::SIZE)).max(min);
                     diameter *= f;
                 }
-                angle +=
-                    control_angle(sd.angle.control, sd.angle.fade_steps, s) + rand_signed(seed, i, stream::ANGLE) * sd.angle.jitter.clamp(0.0, 1.0) * 180.0;
+                // The tip's own angle (with its jitter) is what a flip mirrors; the Angle Control's
+                // turn (Direction, tilt, pressure…) is added after, so a flipped dab still follows
+                // the stroke (user report, 2026-12-06: direction brushes with flip jitter laid
+                // half their dabs across the stroke).
+                angle += rand_signed(seed, i, stream::ANGLE) * sd.angle.jitter.clamp(0.0, 1.0) * 180.0;
+                let turn = control_angle(sd.angle.control, sd.angle.fade_steps, s);
                 // Jitter alone keeps a quarter of the base tip; unmeasured controllers keep their existing range.
                 roundness = (roundness
                     * scalar(&sd.roundness, s, r(stream::ROUNDNESS) * if sd.roundness.control == Control::Off { 0.75 } else { 1.0 }))
@@ -761,6 +765,7 @@ impl DabBuilder {
                         angle = -angle;
                     }
                 }
+                angle += turn;
             }
             // Tilt Scale and Brush Projection (Shape Dynamics).
             let (mut proj_angle, mut proj_scale) = (0.0, 1.0);

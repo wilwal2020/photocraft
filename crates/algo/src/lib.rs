@@ -51,6 +51,7 @@ pub mod inpaint;
 pub mod lens;
 mod lens_flare;
 mod lens_flare_data;
+pub mod line_weight;
 pub mod liquify;
 pub mod magnetic;
 pub mod matting;

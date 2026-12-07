@@ -268,3 +268,49 @@ fn plain_functions_follow_the_rules() {
     assert_eq!(key_of('\0'), None);
     assert!(is_tool_key(Key::Z) && !is_tool_key(Key::F1));
 }
+
+fn pixel(h: &Harness<'static, PhotocraftApp>, x: i32, y: i32) -> [f32; 4] {
+    h.state().session.active().unwrap().doc.layers.last().unwrap().surface().unwrap().rgba(x, y)
+}
+
+/// The pen touches, then Z arrives a frame or so later (a pen button set to Z, pressed with the
+/// tip): `frames` of brush stroke before the key.
+fn stroke_then_z(h: &mut Harness<'static, PhotocraftApp>, frames: usize) {
+    move_to(h, 200.0, 150.0);
+    let p = screen(h, 200.0, 150.0);
+    button(h, p, true, Modifiers::NONE);
+    for i in 1..=frames {
+        move_to(h, 200.0 + i as f32 * 0.5, 150.0);
+    }
+    down(h, Key::Z);
+    for i in 1..20 {
+        move_to(h, 204.0 + i as f32 * 4.0, 150.0);
+    }
+    let p = screen(h, 280.0, 150.0);
+    button(h, p, false, Modifiers::NONE);
+    up(h, Key::Z);
+}
+
+#[test]
+fn z_just_after_the_pen_touches_zooms_without_painting() {
+    let mut h = harness(Tool::Brush);
+    let before = pixel(&h, 200, 150);
+    let z0 = h.state().ui.views[0].zoom;
+    stroke_then_z(&mut h, 2);
+    let app = h.state();
+    assert!(app.ui.views[0].zoom > z0 * 1.5, "the drag right scrubs the zoom in: {z0} -> {}", app.ui.views[0].zoom);
+    assert!(!app.session.active().unwrap().history.can_undo(), "the stroke the pen began was dropped");
+    assert_eq!(pixel(&h, 200, 150), before, "nothing was painted");
+    assert_eq!(h.state().ui.tool, Tool::Brush);
+    assert_eq!(h.state().ui.spring, None);
+}
+
+#[test]
+fn z_well_into_a_stroke_keeps_the_stroke() {
+    let mut h = harness(Tool::Brush);
+    let before = pixel(&h, 201, 150);
+    stroke_then_z(&mut h, (TAKEOVER_SECS / f64::from(DT)) as usize + 6);
+    assert!(h.state().session.active().unwrap().history.can_undo(), "a stroke under way that long was meant");
+    assert_ne!(pixel(&h, 201, 150), before);
+    assert_eq!(h.state().ui.tool, Tool::Brush);
+}

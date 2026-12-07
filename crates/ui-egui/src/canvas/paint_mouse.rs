@@ -536,25 +536,18 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
     } else {
         (right_dragged, right_stopped)
     };
-    // A left press that filled while the Smart Fill brush's right button painted (`fill_tool_ui::
-    // chord`) is no press of the tool's: its drag and its click go nowhere, until it is let go.
+    // A left press that filled while the Smart Fill brush's right button was down (`fill_tool_ui::
+    // chord`) is no press of the tool's: its drag and its click go nowhere, and the right button
+    // brushes nothing more (user request: the press was a fill), until both are let go.
     if app.fill_chord {
-        if !response.ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+        let held = response.ctx.input(|i| {
+            i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.secondary_down() || i.pointer.button_released(PointerButton::Secondary)
+        });
+        if !held {
             app.fill_chord = false;
         }
-        // While the left button drags fills on (`fill_tool_ui::chord_drag`) the right one starts
-        // no stroke: that waits for the left button to be let go (`fill_tool_ui::chord_release`).
-        let right_start = right_start && !app.fill_chord_resume;
-        if !right_start && app.fill_chord_resume {
-            app.secondary_erase = false;
-        }
-        return Buttons {
-            started: right_start || resize_start,
-            dragged: right_drag && right_dragged,
-            stopped: right_drag && right_stopped,
-            clicked: erase_click,
-            right_click: menu_click,
-        };
+        app.secondary_erase = false;
+        return Buttons { started: resize_start, dragged: right_drag && right_dragged, stopped: right_drag && right_stopped, clicked: false, right_click: menu_click };
     }
     Buttons {
         started: response.drag_started_by(PointerButton::Primary) || right_start || resize_start,

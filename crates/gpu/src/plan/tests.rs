@@ -20,9 +20,38 @@ fn nested_pass_through_groups_with_clipped_layers_are_not_planned_exponentially(
 }
 
 #[test]
-fn stops_closer_than_one_lut_step_stay_on_the_cpu() {
-    assert!(check_gradient_stops(&[(0.4999_f32, ()), (0.5, ())]).is_err());
-    assert!(check_gradient_stops(&[(0.0_f32, ()), (1.0, ())]).is_ok());
+fn hard_edges_plan_on_the_gpu_and_only_crowded_stops_stay_on_the_cpu() {
+    assert!(check_gradient_stops([0.0, 1.0]).is_ok());
+    assert!(check_gradient_stops([0.0, 0.5, 0.5, 1.0]).is_ok(), "a hard edge");
+    assert!(check_gradient_stops([0.5, 0.4999, 1.0, 0.0]).is_ok(), "within one step, in any order");
+    assert!(check_gradient_stops([0.5, 0.5002, 0.5004]).is_err(), "a run longer than one step");
+    assert!(check_gradient_stops([0.5, 0.5, 0.5001, 0.5001]).is_ok(), "one edge");
+    assert!(check_gradient_stops([0.5, 0.5, 0.50035, 0.50035]).is_err(), "two edges a step apart");
+}
+
+/// The edge rows: where in its step each edge falls, and the colours either side.
+#[test]
+fn the_lut_keeps_a_hard_edge() {
+    use super::lower::{EDGE_ROW, EDGE_ROWS, add_edges, gradient_edges};
+    let sample = |t: f32| if t < 0.3 { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+    let mut rows = vec![[0.0f32; 4096]; 3];
+    add_edges(&mut rows, &gradient_edges([0.0, 0.3, 0.3, 1.0]).unwrap(), sample);
+    assert_eq!(rows.len(), EDGE_ROWS);
+    let x: f32 = 0.3 * 4095.0;
+    let i = x.floor() as usize;
+    assert!((rows[EDGE_ROW][i] - (x - i as f32)).abs() < 1e-3);
+    assert_eq!(rows[EDGE_ROW + 1][i], 0.0, "black before");
+    assert_eq!(rows[EDGE_ROW + 5][i], 1.0, "white after");
+    assert_eq!(rows[EDGE_ROW].iter().filter(|e| **e >= 0.0).count(), 1);
+    // On an entry: the steps either side.
+    let mut rows = vec![[0.0f32; 4096]; 4];
+    add_edges(&mut rows, &[(2047.0 / 4095.0, 2047.0 / 4095.0)], sample);
+    assert_eq!(rows[EDGE_ROW][2047], 0.0);
+    assert_eq!(rows[EDGE_ROW][2046], 1.0);
+    // No edges, no extra rows.
+    let mut rows = vec![[0.0f32; 4096]; 4];
+    add_edges(&mut rows, &[], sample);
+    assert_eq!(rows.len(), 4);
 }
 
 #[test]

@@ -127,3 +127,18 @@ fn remove_tool_cursor_is_the_hard_round_circle_whatever_the_brush() {
     shaped(&mut brush);
     assert_ne!(cursor(&brush), before, "the Brush's cursor follows its tip");
 }
+
+/// The Fill tool's brushes (Smart Fill, Paint Unfilled Area) draw the centre + in their circle,
+/// so they tell themselves from the Brush tool at a glance (user request, 2026-12-05); the Brush
+/// tool's circle has none by default.
+#[test]
+fn fill_brushes_draw_the_centre_cross_and_the_brush_tool_does_not() {
+    for sub in [crate::fill_tool_ui::SubTool::Smart, crate::fill_tool_ui::SubTool::Unfilled] {
+        let mut h = harness(Tool::Fill);
+        h.state_mut().ui.tool_options.fill_tool.sub_tool = sub;
+        h.run_steps(3);
+        assert!(centre_marked(&h), "{sub:?}: a + at the centre");
+    }
+    let h = harness(Tool::Brush);
+    assert!(!centre_marked(&h), "the Brush tool's bare circle");
+}

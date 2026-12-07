@@ -364,8 +364,8 @@ pub(super) struct DialogOut {
     /// New: save the gradient as a preset (`gradient.presets.new` params).
     pub new_preset: Option<Value>,
     /// Delete or export the list's selection (its right-click menu).
-    pub delete_presets: bool,
-    pub export_presets: bool,
+    /// What the presets list asked for (delete, export, groups: `preset_list::apply`).
+    pub presets: crate::gradient_ui::preset_list::ListOut,
 }
 
 /// The Gradient Map dialog's preset list (`gradient_ui::preset_list` key).
@@ -393,9 +393,8 @@ pub(super) fn gradient_map_editor(ui: &mut egui::Ui, v: &mut Value, cx: &EditorC
             ui.label(RichText::new(tl!("Presets")).color(t.text_dim).size(12.0));
             egui::Frame::new().stroke(Stroke::new(1.0, t.card_border)).inner_margin(2).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(cx.mem.with("gm-presets")).auto_shrink([false, false]).show(ui, |ui| {
-                    let list = crate::gradient_ui::preset_list::show(ui, MAP_LIST, &cx.gradients, (fg, bg), Some(&name), true);
-                    (out.delete_presets, out.export_presets) = (list.delete, list.export);
-                    if let Some((gi, ii)) = list.picked {
+                    out.presets = crate::gradient_ui::preset_list::show(ui, MAP_LIST, &cx.gradients, (fg, bg), Some(&name), true);
+                    if let Some((gi, ii)) = out.presets.picked {
                         let p = &cx.gradients[gi].items[ii];
                         stops = p.resolve(fg, bg).into_iter().map(|(at, c)| (at, [c[0], c[1], c[2]])).collect();
                         name.clone_from(&p.name);

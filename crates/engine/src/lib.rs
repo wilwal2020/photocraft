@@ -38,6 +38,8 @@ pub mod layer_place;
 pub mod layer_refs;
 pub mod layer_style;
 pub mod library_cmds;
+pub mod line_thin_cmds;
+pub mod line_weight_cmds;
 pub mod link_watch;
 pub mod malloc_tuning;
 pub mod mask_transfer_cmds;
@@ -50,6 +52,7 @@ pub mod prefs;
 pub mod preset_store;
 pub mod presets;
 pub mod proof_sim;
+pub mod save_types;
 mod scratch;
 pub mod second_mask_cmds;
 pub mod select_mask_edits;
@@ -260,6 +263,9 @@ pub struct Session {
     pub style_clipboard: Option<CopiedStyle>,
     /// The Fill tool's referenced composite, kept between clicks while its layers are unchanged.
     pub(crate) fill_reference: std::sync::Mutex<Option<fill_tool_cmds::ReferenceCache>>,
+    /// The same over black, for the references that leave out the paper
+    /// (`fill_tool_cmds::reference_image`).
+    pub(crate) fill_reference_dark: std::sync::Mutex<Option<fill_tool_cmds::ReferenceCache>>,
     /// The Fill tool's (and the Magic Wand's) drag going on from its click.
     pub(crate) fill_gesture: std::sync::Mutex<Option<fill_tool_cmds::Gesture>>,
     /// Shape path context menu: copied vector fill and stroke styles.

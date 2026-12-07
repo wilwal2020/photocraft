@@ -493,3 +493,24 @@ fn an_applied_export_reports_its_settings() {
     assert_eq!(embedded_description(&dir.join("missing.tif")), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The bar follows the stages the tool prints, and through the upscale itself (it prints no
+/// percentage) the time against what the image's size leads it to expect, never sitting still.
+#[test]
+fn a_runs_progress_follows_its_stages_and_time() {
+    let processing = "\"[1 / 1] Reading file\"\n\"[1 / 1] Processing file\"\n";
+    assert_eq!(run_fraction("", 0.0, 10.0), 0.0);
+    let reading = run_fraction("\"[1 / 1] Reading file\"", 0.0, 10.0);
+    let start = run_fraction(processing, 0.0, 10.0);
+    let half = run_fraction(processing, 5.0, 10.0);
+    let late = run_fraction(processing, 10.0, 10.0);
+    let over = run_fraction(processing, 100.0, 10.0);
+    let done = run_fraction(&format!("{processing}\"Engine finished processing\" 0\n"), 3.0, 10.0);
+    assert!(reading > 0.0 && start > reading && half > start + 0.3 && late > half && over > late && done > over && done < 1.0, "{reading} {start} {half} {late} {over} {done}");
+    assert!(late > 0.75, "{late}");
+    assert_eq!(run_fraction(FINISHED, 0.0, 1.0), 1.0);
+    assert!(run_fraction(processing, f32::NAN, 0.0).is_finite());
+    assert_eq!(out_size(&json!({"scale": 4}), (600.0, 300.0)), (2400.0, 1200.0));
+    assert_eq!(out_size(&json!({"width": 1200}), (600.0, 300.0)), (1200.0, 600.0));
+    assert_eq!(out_size(&json!({"height": 900}), (600.0, 300.0)), (1800.0, 900.0));
+}

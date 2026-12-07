@@ -140,9 +140,14 @@ pub(crate) fn sample_rgba8(s: &Session, all_layers: bool) -> Result<(Rect, std::
 fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     let (x, y) = (f(p, "x", 0.0).floor() as i32, f(p, "y", 0.0).floor() as i32);
     let gray = shown_gray(s);
-    // With the Fill tool's options (Close Gap, Area Scaling, Refer, a drag's gesture) the wand
-    // selects what that fill would fill, as Clip Studio's Auto Select does.
-    let fill_like = ["closeGap", "areaScaling", "reference", "gesture"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    // With the Fill tool's options (Close Gap, Area Scaling, Refer) the wand selects what that
+    // fill would fill, as Clip Studio's Auto Select does.
+    let fill_like = ["closeGap", "areaScaling", "reference"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let gesture = match p.get("gesture") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(g)) if !g.is_empty() && g.len() <= 64 => Some(g.clone()),
+        Some(_) => return Err(EngineError::BadParams { cmd: "select.magicWand".into(), msg: "`gesture` must be a short string".into() }),
+    };
     let m = mode(p);
     let region = if fill_like && gray.is_none() {
         let mut fp = p.clone();
@@ -160,13 +165,34 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
             Some((area, plane)) => (area, std::sync::Arc::new(plane)),
             None => sample_rgba8(s, b(p, "sampleAllLayers", false))?,
         };
+        let tolerance = f(p, "tolerance", 32.0);
+        let at = area.contains(x, y).then(|| (y - area.y0) as usize * area.width() as usize + (x - area.x0) as usize).and_then(|i| img.get(i)).copied();
+        // A drag on from the click (user report: it only went on with Close Gap set): each
+        // further area the pointer reaches is added when it is like the one clicked and not
+        // selected by the drag yet.
+        let doc_id = s.active().map(|d| d.doc.id);
+        if let (Some(g), Some(doc)) = (&gesture, doc_id) {
+            use crate::fill_tool_cmds::Seen;
+            let like = |a: [u8; 4], c: [u8; 4]| a.iter().zip(&c).all(|(a, c)| f32::from(a.abs_diff(*c)) <= tolerance);
+            match crate::fill_tool_cmds::gesture_seen(s, g, doc, x, y) {
+                Seen::Done => return Ok(json!({ "selected": s.active().is_some_and(|d| d.doc.selection.is_some()), "added": false })),
+                Seen::Like(c) if !at.is_some_and(|a| like(a, c)) => {
+                    return Ok(json!({ "selected": s.active().is_some_and(|d| d.doc.selection.is_some()), "added": false }));
+                }
+                _ => {}
+            }
+        }
         // Subtract and Intersect grow the region from the seed through the selection only (#11779).
         // A global match (Contiguous off) ignores the limit, so it skips the full-area mask.
         let contiguous = b(p, "contiguous", true);
         let within = (contiguous && matches!(m, SelectionMode::Subtract | SelectionMode::Intersect))
             .then(|| s.active().and_then(|st| st.doc.selection.as_ref()).map(|sel| sel::mask_from_surface(Some(sel), area)))
             .flatten();
-        sel::wand_region_within(&img, area, (x, y), f(p, "tolerance", 32.0), contiguous, b(p, "antiAlias", true), within.as_deref())
+        let region = sel::wand_region_within(&img, area, (x, y), tolerance, contiguous, b(p, "antiAlias", true), within.as_deref());
+        if let (Some(g), Some(doc)) = (&gesture, doc_id) {
+            crate::fill_tool_cmds::gesture_record(s, g, doc, at, region.as_ref());
+        }
+        region
     };
     if region.is_none() && p.get("gesture").is_some_and(|g| !g.is_null()) {
         // A drag reaching an area it already selected (or one unlike the first): no step.
@@ -814,7 +840,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.magicWand",
             "Magic Wand",
             [],
-            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","closeGap":0..100?,"areaScaling":-100..100?,"scalingMode":"darkest|round|square"?,"reference":"layer|all|selected|folder|reference"?,"exclude":[…]?,"imageBorder":bool?,"gesture":str?} (samples the visible alpha, Quick Mask, or layer mask when that is the picture). With any of closeGap, areaScaling, reference or gesture it selects what paint.fill with those options would fill (Clip Studio's Auto Select); a gesture's later clicks add only areas like its first one's that it hasn't selected (→ {selected, added:false} when none)"##,
+            r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","closeGap":0..100?,"areaScaling":-100..100?,"scalingMode":"darkest|round|square"?,"reference":"layer|all|selected|folder|reference"?,"exclude":[…]?,"imageBorder":bool?,"gesture":str?} (samples the visible alpha, Quick Mask, or layer mask when that is the picture). With any of closeGap, areaScaling or reference it selects what paint.fill with those options would fill (Clip Studio's Auto Select). A gesture (a drag going on from its click, with or without those) makes later clicks with the same gesture select only areas like its first one's that it hasn't selected (→ {selected, added:false} when none)"##,
             has_doc,
             magic_wand
         ),

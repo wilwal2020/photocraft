@@ -14,7 +14,7 @@ use photocraft_algo::fill::{self, FillOptions, Scaling, Target};
 use photocraft_algo::paint::FillMode;
 use photocraft_algo::selection::{Region, rgba8_image};
 use photocraft_color::BlendMode;
-use photocraft_doc::{Document, LayerContent, LayerId};
+use photocraft_doc::{Color, Document, Fill, Layer, LayerContent, LayerId};
 use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::{Surface, Tile};
 use serde_json::{Value, json};
@@ -413,7 +413,11 @@ fn composite_rgba8(doc: &Document, area: Rect) -> Vec<[u8; 4]> {
 /// composite of the referenced layers (hidden layers are never read), kept for the next click.
 /// With `paper`, the document's Background is left out of a multi-layer reference, as Clip Studio
 /// leaves out its paper layer: Enclose and Fill and Paint Unfilled Area fill transparent areas,
-/// and over an opaque white Background there were none, so they filled nothing.
+/// and over an opaque white Background there were none, so they filled nothing. What the layers
+/// add to the paper is then worked out from their composites over white and over black
+/// ([`over_nothing`]), so paint that doesn't show over paper, such as the white of line art in a
+/// Multiply group, is see-through there too (user report: the Smart Fill brush stopped at a
+/// masked-off white patch in a Multiply group that a click filled over).
 fn reference_image(s: &Session, r: Reference, ex: Exclude, p: &Value, paper: bool) -> Result<(Rect, Arc<Vec<[u8; 4]>>)> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let area = d.doc.bounds();
@@ -463,7 +467,57 @@ fn reference_image(s: &Session, r: Reference, ex: Exclude, p: &Value, paper: boo
             .into(),
         ));
     }
-    Ok((area, kept_composite(s, &doc, area)))
+    if !paper {
+        return Ok((area, kept_composite(s, &doc, area)));
+    }
+    let backdrop = |c: Color| {
+        let mut doc = doc.clone();
+        let mut b = Layer::new("Paper", LayerContent::Fill(Fill::Solid(c)));
+        // One id for it, so the kept composites are found again.
+        b.id = LayerId(u64::MAX - 1);
+        doc.layers.insert(0, b);
+        doc
+    };
+    let white = kept_composite_in(&s.fill_reference, &backdrop(Color::WHITE), area);
+    let black = kept_composite_in(&s.fill_reference_dark, &backdrop(Color::BLACK), area);
+    // How near white what shows over the paper may be and still be paper: the fill's own
+    // Tolerance (a click fills over it), up to [`PAPER_NEAR`].
+    let tolerance = p.get("tolerance").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(10.0).clamp(0.0, 100.0);
+    let near = ((tolerance * 2.55).round() as u8).min(PAPER_NEAR);
+    Ok((area, Arc::new(over_nothing(&white, &black, near))))
+}
+
+/// The most a layer's paint may differ from white (0–255, by its darkest channel) and still count
+/// as the paper it is painted on, to the fills that leave the paper out: an upscaled line-art
+/// layer's own near-white paper (user report: testfill.psd, a masked line-art layer's paper
+/// 229–254 stopped the Smart Fill brush where a click filled over it). Not pale flats.
+const PAPER_NEAR: u8 = 32;
+
+/// The layers alone, straight RGBA8, from their opaque composites over white and over black: how
+/// much they cover is how little the backdrop shows through (one less the largest difference),
+/// their colour what they leave over black, undone by that. Paint that vanishes over white
+/// (white in a Multiply group) comes out see-through, as black in a Screen one, and so does what
+/// shows over white no more than `near` from it (paper painted on a layer).
+fn over_nothing(white: &[[u8; 4]], black: &[[u8; 4]], near: u8) -> Vec<[u8; 4]> {
+    let one = |w: &[u8; 4], k: &[u8; 4]| {
+        if w[..3].iter().all(|c| 255 - c <= near) {
+            return [0; 4];
+        }
+        let shows = (0..3).map(|c| i32::from(w[c]) - i32::from(k[c])).max().unwrap_or(0).clamp(0, 255);
+        let a = 255 - shows;
+        if a == 0 {
+            return [0; 4];
+        }
+        let un = |v: u8| ((i32::from(v) * 255 + a / 2) / a).clamp(0, 255) as u8;
+        [un(k[0]), un(k[1]), un(k[2]), a as u8]
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        white.par_iter().zip(black.par_iter()).map(|(w, k)| one(w, k)).collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    white.iter().zip(black).map(|(w, k)| one(w, k)).collect()
 }
 
 /// The composite of `doc` (the active document, or a copy of it with layers hidden) over `area`
@@ -472,8 +526,13 @@ fn reference_image(s: &Session, r: Reference, ex: Exclude, p: &Value, paper: boo
 /// references and Sample All Layers (Magic Wand, Paint Bucket, Magic Eraser) share it: a click
 /// on a document of a hundred layers composited them all each time (1.5 s on 2296 × 3000).
 pub(crate) fn kept_composite(s: &Session, doc: &Document, area: Rect) -> Arc<Vec<[u8; 4]>> {
+    kept_composite_in(&s.fill_reference, doc, area)
+}
+
+/// [`kept_composite`] kept in `cache`.
+fn kept_composite_in(cache: &std::sync::Mutex<Option<ReferenceCache>>, doc: &Document, area: Rect) -> Arc<Vec<[u8; 4]>> {
     let key = reference_key(doc, area);
-    let mut cache = s.fill_reference.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let (Some(key), Some(c)) = (key, cache.as_mut()) {
         match changed_area(&c.key, &key) {
             // Unchanged: the kept composite.
@@ -504,6 +563,39 @@ pub(crate) struct Gesture {
     doc: photocraft_doc::DocId,
     color: [u8; 4],
     filled: Vec<Region>,
+}
+
+/// What a drag `gesture` already knows at a click (x, y) in document `doc`, for the Magic Wand
+/// without the Fill tool's options ([`gesture_seen`]).
+pub(crate) enum Seen {
+    /// A new drag: this is its first click.
+    New,
+    /// The drag has already covered (x, y).
+    Done,
+    /// The drag goes on from a first click on this colour.
+    Like([u8; 4]),
+}
+
+pub(crate) fn gesture_seen(s: &Session, g: &str, doc: photocraft_doc::DocId, x: i32, y: i32) -> Seen {
+    let state = s.fill_gesture.lock().unwrap_or_else(PoisonError::into_inner);
+    match state.as_ref().filter(|st| st.id == g && st.doc == doc) {
+        None => Seen::New,
+        Some(st) if st.filled.iter().any(|r| r.at(x, y) > 0.5) => Seen::Done,
+        Some(st) => Seen::Like(st.color),
+    }
+}
+
+/// Keeps `region` as covered by drag `g` (begun on `first`, the colour clicked, when new).
+pub(crate) fn gesture_record(s: &Session, g: &str, doc: photocraft_doc::DocId, first: Option<[u8; 4]>, region: Option<&Region>) {
+    let mut state = s.fill_gesture.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.as_ref().is_some_and(|st| st.id == g && st.doc == doc) {
+        *state = first.map(|color| Gesture { id: g.to_string(), doc, color, filled: Vec::new() });
+    }
+    if let (Some(st), Some(r)) = (state.as_mut(), region)
+        && st.filled.len() < 4096
+    {
+        st.filled.push(r.clone());
+    }
 }
 
 /// The area a fill (or the Magic Wand with the Fill tool's options) covers: around the click,
@@ -635,7 +727,7 @@ fn region_blocked(s: &Session, p: &Value, color: Option<[f32; 4]>) -> Result<(Op
         fill::enclosed_region_blocked(&img, area, &fill::lasso_mask(&pts, area), target, &o, block.as_deref())
     } else if let Some(pts) = smart {
         let same = color.and_then(|c| same_paint(s, p, c)).filter(|v| v.iter().any(|b| *b));
-        fill::smart_region_beside(&img, area, &pts, target, &o, block.as_deref(), flag(p, "loops", false)?, same.as_deref())
+        fill::smart_region_beside(&img, area, &pts, target, &o, block.as_deref(), flag(p, "loops", false)?, same.as_deref(), flag(p, "autoGap", false)?)
     } else if let Some(pts) = stroke {
         fill::enclosed_region_painted(&img, area, &fill::stroke_mask_sized(&pts, area), &pts, target, &o, block.as_deref())
     } else {
@@ -736,7 +828,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Fill Tool",
             menu: &[],
             shortcut: None,
-            params: r##"{"x":px,"y":px (a click) | "lasso":[[x,y],…] (Enclose and Fill) | "stroke":[[x,y,size?],…] with "size":px=20 (Paint Unfilled Area) | "smart":[[x,y,size?],…] with "size":px=20 (Smart Fill brush: fills the areas a rough stroke mostly covers or was painted into, not what it spilled over; a point's own size where it was resized mid-stroke; "loops":bool=false, Fill Loops: a stroke round something fills what it encloses, as the Remove tool does),"reference":"layer|all|selected|folder|reference"="layer","exclude":["layer"|"text"|"locked"]? (multi-layer references),"tolerance":0..100=10 (% colour margin),"contiguous":bool=true (Follow adjacent pixels),"closeGap":0..100=0 (px),"thinLines":0..50=0 (px: ink up to this wide, hatching or speed lines, doesn't stop the fill),"areaScaling":-100..100=0 (px),"scalingMode":"darkest|round|square"="darkest","antiAlias":bool=true,"imageBorder":bool=false,"layerBlocks":bool=false (multi-layer references: the editing layer's paint stops the fill at any tolerance, and the fill goes in behind it),"targetColor":"transparent|whiteAndTransparent"="transparent" (lasso/stroke/smart),"contents":"foreground|background|color|transparent"="foreground","color":"#rrggbb"?,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target,"gesture":str? (a drag going on from its click: later clicks with the same gesture fill only areas like the first one's they haven't filled; pass the same \"coalesce\" to make the drag one undo step)} → {"filled":bool,"bounds":[x0,y0,x1,y1]?}"##,
+            params: r##"{"x":px,"y":px (a click) | "lasso":[[x,y],…] (Enclose and Fill) | "stroke":[[x,y,size?],…] with "size":px=20 (Paint Unfilled Area) | "smart":[[x,y,size?],…] with "size":px=20 (Smart Fill brush: fills the areas a rough stroke mostly covers or was painted into, not what it spilled over; a point's own size where it was resized mid-stroke; "loops":bool=false, Fill Loops: a stroke round something fills what it encloses, as the Remove tool does; "autoGap":bool=false, Auto Close Gap: a fill that runs out past the stroke through a gap wider than closeGap tries gaps up to 6 px wider and keeps the one that holds),"reference":"layer|all|selected|folder|reference"="layer","exclude":["layer"|"text"|"locked"]? (multi-layer references),"tolerance":0..100=10 (% colour margin),"contiguous":bool=true (Follow adjacent pixels),"closeGap":0..100=0 (px),"thinLines":0..50=0 (px: ink up to this wide, hatching or speed lines, doesn't stop the fill),"areaScaling":-100..100=0 (px),"scalingMode":"darkest|round|square"="darkest","antiAlias":bool=true,"imageBorder":bool=false,"layerBlocks":bool=false (multi-layer references: the editing layer's paint stops the fill at any tolerance, and the fill goes in behind it),"targetColor":"transparent|whiteAndTransparent"="transparent" (lasso/stroke/smart),"contents":"foreground|background|color|transparent"="foreground","color":"#rrggbb"?,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target,"gesture":str? (a drag going on from its click: later clicks with the same gesture fill only areas like the first one's they haven't filled; pass the same \"coalesce\" to make the drag one undo step)} → {"filled":bool,"bounds":[x0,y0,x1,y1]?}"##,
             enabled: crate::commands::has_paintable,
             run: run_fill,
             journal: true,

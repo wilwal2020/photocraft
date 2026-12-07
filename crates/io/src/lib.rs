@@ -54,6 +54,7 @@ pub use photocraft_color::gradient_bake;
 pub mod guides_map;
 mod png_steps;
 mod psd_roundtrip;
+mod line_weight_psd;
 mod second_mask_psd;
 pub use gradient_bake::{Method as GradientMethod, bake as bake_gradient};
 mod duotone_map;

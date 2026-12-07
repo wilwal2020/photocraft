@@ -31,8 +31,9 @@
 //! Vector masks (rasterised once per mask state into a combined mask texture), layers clipped to
 //! pass-through groups, stroked shapes with clipped layers (fill and stroke split once per shape
 //! state), pattern fills and artboards are planned like everything else. What remains
-//! (Multichannel documents, patterns larger than the texture limit, uncached gradients with
-//! coincident colour or opacity stops) returns [`Unsupported`];
+//! (Multichannel documents, patterns larger than the texture limit, uncached gradients with stops
+//! crowded closer than one LUT step over more than one; hard edges are kept) returns
+//! [`Unsupported`];
 //! callers fall back to the CPU compositor.
 //!
 //! [`camera_raw`] is a separate pass, not part of the compositor: Camera Raw's develop for the

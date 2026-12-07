@@ -236,6 +236,12 @@ pub struct LayerM {
     /// A reference layer for the Fill tool (missing in older files = not one).
     #[serde(default, skip_serializing_if = "is_false")]
     pub reference: bool,
+    /// Line Weight settings (missing in older files = not a Line Weight layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_weight: Option<photocraft_doc::LineWeight>,
+    /// Line Thinning settings (missing in older files = not a Line Thinning layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_thin: Option<photocraft_doc::LineThin>,
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,

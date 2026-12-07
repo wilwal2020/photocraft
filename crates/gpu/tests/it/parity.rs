@@ -1162,56 +1162,106 @@ fn groups_masks_and_clipping() {
     }
 }
 
+/// Line Thinning stays on the GPU (user report: the canvas went to the CPU with one): a clipped
+/// Line Thinning layer erases from its line art where its mask is, at its opacity, as the CPU's
+/// `erase_atop`; without a mask it erases nothing.
 #[test]
-fn hard_stop_gradients_match_cpu_or_fall_back() {
+fn line_thinning_erases_its_line_art_on_the_gpu() {
     let Some(mut g) = gpu() else { return };
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
-        let mut d = Document::new("hard stops", Size::new(8, 2), ColorMode::Rgb, depth);
-        let mut fill =
-            Fill::gradient(vec![(0.0, Color::BLACK), (0.5, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false);
-        for opacity in [false, true] {
-            if opacity && let Fill::Gradient { stops, opacity_stops, .. } = &mut fill {
-                *stops = vec![(0.0, Color::WHITE), (1.0, Color::WHITE)];
-                *opacity_stops = vec![(0.0, 0.0), (0.5, 1.0), (0.5, 0.0), (1.0, 1.0)];
-            }
-            d.layers.clear();
-            d.layers.push(Layer::new("gradient", LayerContent::Fill(fill.clone())));
-            let cpu = photocraft_compose::render(&d, d.bounds());
-            assert_eq!(cpu.px[4], [1.0; 4]);
-            let out = match render_to_vec(&mut g.comp, &g.device, &g.queue, &d, d.bounds()) {
-                Ok(out) => out,
-                Err(e) => {
-                    assert!(e.0.contains("coincident gradient stops"), "{e}");
-                    photocraft_compose::render(&d, d.bounds()).into_px()
-                }
-            };
-            let worst = worst_diff(&cpu.px, &out);
-            assert!(worst.0 <= TOL, "{depth:?}: diff {}/255, cpu {:?}, gpu {:?}", worst.0 * 255.0, cpu.px[worst.1], out[worst.1]);
-            assert!(g.comp.supports(&d).is_err(), "hard stops must request the canvas's CPU fallback");
-        }
-
-        // The ordinary two-stop control must still render on the GPU.
-        d.layers[0].content = LayerContent::Fill(Fill::gradient(vec![(0.0, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false));
-        check(&mut g, &d, &format!("linear gradient control {depth:?}"));
+    for (opacity, masked) in [(1.0, true), (0.7, true), (1.0, false)] {
+        let mut d = base_doc(64, 48);
+        let art = noise_layer("lines", PixelFormat::RGBA8, Rect::from_xywh(4, 4, 50, 36), 21, 0.0);
+        let mut thin = Layer::new("Line Thinning", LayerContent::Fill(Fill::Solid(Color::BLACK)));
+        thin.clipped = true;
+        thin.opacity = opacity;
+        thin.line_thin = Some(Box::new(photocraft_doc::LineThin { source: art.id, ..Default::default() }));
+        thin.mask = masked.then(|| mask(Rect::new(0, 0, 40, 48), 22, 0.0));
+        d.layers.extend([art, thin]);
+        assert!(g.comp.supports(&d).is_ok(), "on the GPU");
+        check(&mut g, &d, &format!("line thinning opacity {opacity} masked {masked}"));
+        // Under an adjustment clipped above it too.
+        let mut inv = Layer::new("inv", LayerContent::Adjustment(Adjustment::Invert));
+        inv.clipped = true;
+        d.layers.push(inv);
+        check(&mut g, &d, &format!("line thinning then a clipped adjustment, opacity {opacity}"));
     }
 }
 
+/// Hard edges (two stops at one spot, common in Photoshop's gradients) stay on the GPU and match
+/// the CPU: the LUT keeps where each edge falls and the colours either side of it.
 #[test]
-fn hard_stop_fill_fallback_respects_caches_and_visibility() {
+fn hard_stop_gradients_match_the_cpu_on_the_gpu() {
+    let Some(mut g) = gpu() else { return };
+    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        // 8 px puts the edge on a pixel boundary; 37 inside a pixel, off the LUT's entries.
+        for width in [8, 37] {
+            let mut d = Document::new("hard stops", Size::new(width, 2), ColorMode::Rgb, depth);
+            let mut fill =
+                Fill::gradient(vec![(0.0, Color::BLACK), (0.5, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false);
+            for opacity in [false, true] {
+                if opacity && let Fill::Gradient { stops, opacity_stops, .. } = &mut fill {
+                    *stops = vec![(0.0, Color::WHITE), (1.0, Color::WHITE)];
+                    *opacity_stops = vec![(0.0, 0.0), (0.5, 1.0), (0.5, 0.0), (1.0, 1.0)];
+                }
+                d.layers.clear();
+                d.layers.push(Layer::new("gradient", LayerContent::Fill(fill.clone())));
+                assert!(g.comp.supports(&d).is_ok(), "hard stops stay on the GPU");
+                check(&mut g, &d, &format!("hard stops {depth:?} {width} px, opacity {opacity}"));
+            }
+        }
+    }
+    // Effects and Gradient Maps too, with edges at the ends and in the middle.
+    for position in [0.0, 0.3, 1.0] {
+        let mut d = base_doc(64, 48);
+        let gradient = Gradient {
+            stops: vec![(0.0, Color::rgb(1.0, 0.0, 0.0)), (position, Color::WHITE), (position, Color::BLACK), (1.0, Color::rgb(0.0, 0.0, 1.0))],
+            opacity_stops: vec![(0.0, 1.0), (0.7, 1.0), (0.7, 0.4), (1.0, 0.4)],
+            ..Default::default()
+        };
+        d.layers[0].effects.items =
+            vec![Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient: gradient.clone(), dither: false, interpolation: None }];
+        assert!(g.comp.supports(&d).is_ok());
+        check(&mut g, &d, &format!("hard-stop gradient overlay at {position}"));
+        d.layers[0].effects.items.clear();
+        d.layers.push(Layer::new(
+            "map",
+            LayerContent::Adjustment(Adjustment::GradientMap {
+                stops: vec![(0.0, [0.0; 3]), (position, [1.0, 0.5, 0.0]), (position, [0.0, 0.2, 1.0]), (1.0, [1.0; 3])],
+                reverse: false,
+                dither: false,
+                blend: Default::default(),
+                midpoints: Vec::new(),
+            }),
+        ));
+        assert!(g.comp.supports(&d).is_ok());
+        check(&mut g, &d, &format!("hard-stop gradient map at {position}"));
+    }
+}
+
+/// Stops crowded closer than one LUT step over more than one step (or two edges in one step)
+/// can't be kept apart: those still composite on the CPU, where they're sampled.
+fn crowded(at: f32) -> [f32; 3] {
+    let s = if at >= 1.0 { -1.0 } else { 1.0 };
+    [at, at + s * 0.0002, at + s * 0.0004]
+}
+
+#[test]
+fn crowded_stop_fill_fallback_respects_caches_and_visibility() {
     use photocraft_doc::FillCache;
     use photocraft_raster::Surface;
 
     for opacity in [false, true] {
-        // Non-adjacent duplicates must be caught too: the CPU sorts fill stops.
+        // Out of order too: the CPU sorts fill stops.
+        let [a, b, c] = crowded(0.5);
         let mut fill = Fill::gradient(vec![(0.0, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false);
         if let Fill::Gradient { stops, opacity_stops, .. } = &mut fill {
             if opacity {
-                *opacity_stops = vec![(0.5, 1.0), (0.0, 0.0), (0.5, 0.0), (1.0, 1.0)];
+                *opacity_stops = vec![(c, 1.0), (0.0, 0.0), (a, 0.0), (b, 0.5), (1.0, 1.0)];
             } else {
-                *stops = vec![(0.5, Color::WHITE), (0.0, Color::BLACK), (0.5, Color::BLACK), (1.0, Color::WHITE)];
+                *stops = vec![(c, Color::WHITE), (0.0, Color::BLACK), (a, Color::BLACK), (b, Color::WHITE), (1.0, Color::WHITE)];
             }
         }
-        let mut d = Document::new("hard stops", Size::new(8, 2), ColorMode::Rgb, SampleType::U8);
+        let mut d = Document::new("crowded stops", Size::new(8, 2), ColorMode::Rgb, SampleType::U8);
         d.layers.push(Layer::new("gradient", LayerContent::Fill(fill.clone())));
         assert_gradient_fallback(&d);
 
@@ -1239,19 +1289,20 @@ fn hard_stop_fill_fallback_respects_caches_and_visibility() {
 
 fn assert_gradient_fallback(d: &Document) {
     let e = photocraft_gpu::plan(d).unwrap_err();
-    assert!(e.0.contains("coincident gradient stops"), "{e}");
+    assert!(e.0.contains("gradient stops crowded"), "{e}");
 }
 
 #[test]
-fn hard_stop_effects_and_gradient_maps_request_cpu() {
-    let mut d = Document::with_background("hard stops", Size::new(8, 2), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+fn crowded_stop_effects_and_gradient_maps_request_cpu() {
+    let mut d = Document::with_background("crowded stops", Size::new(8, 2), ColorMode::Rgb, SampleType::U8, Color::WHITE);
     for opacity in [false, true] {
         for position in [0.0, 0.5, 1.0] {
+            let [a, b, c] = crowded(position);
             let mut gradient = Gradient::default();
             if opacity {
-                gradient.opacity_stops = vec![(position, 1.0), (position, 0.0)];
+                gradient.opacity_stops = vec![(a, 1.0), (b, 0.0), (c, 1.0)];
             } else {
-                gradient.stops = vec![(position, Color::WHITE), (position, Color::BLACK)];
+                gradient.stops = vec![(a, Color::WHITE), (b, Color::BLACK), (c, Color::WHITE)];
             }
             let paint = FxPaint::Gradient(gradient.clone());
             let effects = [
@@ -1278,10 +1329,11 @@ fn hard_stop_effects_and_gradient_maps_request_cpu() {
         }
     }
     d.layers[0].effects.items.clear();
+    let [a, b, c] = crowded(0.5);
     d.layers.push(Layer::new(
         "map",
         LayerContent::Adjustment(Adjustment::GradientMap {
-            stops: vec![(0.0, [0.0; 3]), (0.5, [1.0; 3]), (0.5, [0.0; 3]), (1.0, [1.0; 3])],
+            stops: vec![(0.0, [0.0; 3]), (a, [1.0; 3]), (b, [0.0; 3]), (c, [1.0; 3]), (1.0, [1.0; 3])],
             reverse: false,
             dither: false,
             blend: Default::default(),

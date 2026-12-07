@@ -574,7 +574,8 @@ fn cmd_drag_with_the_brush_is_the_move_tool() {
     let mut h = harness(Tool::Brush);
     let id = with_layer(&mut h);
     h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
-    h.run_steps(1);
+    // Held a moment (Preferences › Tools › Ctrl-Click Picks a Layer After Holding Ctrl).
+    h.run_steps(2);
     assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move));
     let steps = h.state().session.active().unwrap().history.past_len();
     drag_with(&mut h, Modifiers::COMMAND, 130.0, 130.0, 170.0, 150.0);
@@ -1139,4 +1140,128 @@ fn space_hand_view_menu_closes_when_the_tool_underneath_changes() {
     h.state_mut().ui.tool = Tool::Lasso;
     h.run_steps(1);
     assert!(h.state().ui.canvas_tool_menu.is_none(), "another tool closes it");
+}
+
+/// User report (2026-12-06): Ctrl pressed and the pen down at almost the same time (painting
+/// between Ctrl+Z presses) picked the layer instead of painting. A ⌘ held for less than
+/// Preferences › Tools › Ctrl-Click Picks a Layer After Holding Ctrl paints with the Brush.
+#[test]
+fn a_quick_ctrl_and_press_paints_instead_of_picking_the_layer() {
+    let mut h = harness(Tool::Brush);
+    let id = with_layer(&mut h);
+    let steps = h.state().session.active().unwrap().history.past_len();
+    let p = screen(&h, 130.0, 130.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    // Ctrl and the press in the same frame: no time held.
+    let m = platform(Modifiers::COMMAND);
+    h.input_mut().events.extend([Event::ModifiersChanged(m), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: m }]);
+    h.run_steps(1);
+    move_to(&mut h, 170.0, 150.0);
+    release(&mut h, 170.0, 150.0, Modifiers::COMMAND);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    let st = h.state().session.active().unwrap();
+    let layer = |h: &Harness<'static, PhotocraftApp>, x: i32, y: i32| h.state().session.active().unwrap().doc.layer(id).unwrap().surface().unwrap().rgba(x, y);
+    assert_eq!(layer(&h, 101, 101), [1.0, 0.0, 0.0, 1.0], "the square did not move");
+    assert_ne!(st.history.undo_label(), Some("Move"), "painted, not moved");
+    assert_eq!(st.history.past_len(), steps + 1, "one stroke");
+    // Held long enough (two frames, half a second), the same press is the Move tool's.
+    drag_with(&mut h, Modifiers::COMMAND, 130.0, 130.0, 150.0, 140.0);
+    assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some("Move"));
+}
+
+/// User report (2026-12-06): Ctrl still held after Ctrl+Z, a press picked the layer. A ⌘ used for
+/// a shortcut stays out of the Move tool until it is let go; a fresh ⌘ is the Move tool again.
+#[test]
+fn ctrl_still_held_after_a_shortcut_paints() {
+    let mut h = harness(Tool::Brush);
+    with_layer(&mut h);
+    let m = platform(Modifiers::COMMAND);
+    h.event(Event::ModifiersChanged(m));
+    h.run_steps(2);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move), "held long enough");
+    h.input_mut().events.extend([
+        Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: m },
+        Event::Key { key: Key::Z, physical_key: None, pressed: false, repeat: false, modifiers: m },
+    ]);
+    h.run_steps(3);
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "a ⌘ used for ⌘Z paints");
+    let steps = h.state().session.active().unwrap().history.past_len();
+    let p = screen(&h, 130.0, 130.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(&mut h, p, true, Modifiers::COMMAND);
+    move_to(&mut h, 170.0, 150.0);
+    release(&mut h, 170.0, 150.0, Modifiers::COMMAND);
+    let st = h.state().session.active().unwrap();
+    assert_ne!(st.history.undo_label(), Some("Move"));
+    assert_eq!(st.history.past_len(), steps + 1, "a stroke");
+    // Let go and held again: the Move tool.
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(1);
+    h.event(Event::ModifiersChanged(m));
+    h.run_steps(2);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move));
+    // 0 is Photoshop's: at once, and after a shortcut too.
+    h.state_mut().run("prefs.set", json!({"path": "tools.ctrlPickDelayMs", "value": 0})).unwrap();
+    h.input_mut().events.extend([Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: m }]);
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move));
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(1);
+}
+
+/// User report (2026-12-07): holding Ctrl did nothing. Windows sends the Ctrl key itself as key
+/// presses, repeated while it is held; they are not a shortcut that uses up the hold, so Ctrl
+/// held long enough is still the Move tool and a drag moves the layer.
+#[test]
+fn ctrl_key_presses_and_repeats_do_not_use_up_the_hold() {
+    let mut h = harness(Tool::Brush);
+    let id = with_layer(&mut h);
+    let m = platform(Modifiers::COMMAND);
+    let ctrl = |repeat| Event::Key { key: Key::ControlLeft, physical_key: Some(Key::ControlLeft), pressed: true, repeat, modifiers: m };
+    h.input_mut().events.extend([Event::ModifiersChanged(m), ctrl(false)]);
+    h.run_steps(1);
+    for _ in 0..3 {
+        h.input_mut().events.push(ctrl(true));
+        h.run_steps(1);
+    }
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move), "Ctrl held, repeating");
+    drag_with(&mut h, Modifiers::COMMAND, 130.0, 130.0, 170.0, 150.0);
+    assert_eq!(bounds(&h, id), Rect::new(140, 120, 200, 180), "the layer moved by (40, 20)");
+    assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some("Move"));
+}
+
+/// User report (2026-12-06): zooming while painting painted a line, the view moving under a pen
+/// that stayed put on the screen. The wheel neither zooms nor scrolls during a brush stroke.
+#[test]
+fn the_wheel_does_not_zoom_or_scroll_during_a_brush_stroke() {
+    let mut h = harness(Tool::Brush);
+    with_layer(&mut h);
+    for zoom_wheel in [true, false] {
+        h.state_mut().run("prefs.set", json!({"path": "general.zoomWithScrollWheel", "value": zoom_wheel})).unwrap();
+        h.run_steps(1);
+        let before = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
+        let p = screen(&h, 200.0, 150.0);
+        h.event(Event::PointerMoved(p));
+        h.run_steps(1);
+        button(&mut h, p, true, Modifiers::NONE);
+        move_to(&mut h, 202.0, 151.0);
+        assert!(crate::brush_key_repeat::painting(h.state()), "a stroke is being painted");
+        for _ in 0..4 {
+            h.event(Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 3.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move });
+            h.run_steps(1);
+        }
+        let during = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
+        release(&mut h, 202.0, 151.0, Modifiers::NONE);
+        h.run_steps(2);
+        assert_eq!(during, before, "the view stayed put during the stroke (zoom wheel {zoom_wheel})");
+    }
+    // Between strokes the wheel zooms as before.
+    let before = h.state().ui.views[0].zoom;
+    h.state_mut().run("prefs.set", json!({"path": "general.zoomWithScrollWheel", "value": true})).unwrap();
+    h.event(Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 3.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move });
+    h.run_steps(3);
+    assert_ne!(h.state().ui.views[0].zoom, before, "the wheel zooms when not painting");
 }

@@ -280,6 +280,8 @@ impl Session {
         if let Some(id) = filter_mask_layer {
             smart_cmds::refresh_after_filter_mask_edit(&mut doc, id)?;
         }
+        // Line Weight layers follow their line art (before the fill caches: it changes masks).
+        let derived = crate::line_weight_cmds::refresh(&before, &mut doc);
         drop_unmasked_fill_caches(&before, &mut doc.layers, 0);
         if let Err(error) = photocraft_raster::spill::check_since(scratch_generation).and_then(|()| before.scratch_health()).and_then(|()| doc.scratch_health())
         {
@@ -344,6 +346,7 @@ impl Session {
         }
         st.bump_revision(keep_clean);
         st.last_damage = damage;
+        st.derived_damage = derived;
         self.samplers_removed += samplers_removed;
         #[cfg(any(test, debug_assertions))]
         {
@@ -378,7 +381,8 @@ impl Session {
             }
         }
         let Some(st) = self.active_mut() else { return };
-        let rect = layer_multi_cmds::grow_hint(&st.doc, rect);
+        // Line Weight layers that followed the edit changed past the command's own rect.
+        let rect = layer_multi_cmds::grow_hint(&st.doc, rect.union(&st.derived_damage));
         st.last_damage = Some(st.last_damage.map_or(rect, |d| d.intersect(&rect)));
     }
 }

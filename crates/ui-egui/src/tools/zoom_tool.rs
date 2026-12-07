@@ -54,9 +54,13 @@ pub fn anchor_view(view: &mut View, xf: &ViewXform, screen: Pos2, doc: [f64; 2],
 /// canvas then handles only the click).
 pub fn drag(app: &PhotocraftApp, ctx: &egui::Context, view: &mut View, xf: &ViewXform, b: &Buttons, pointer: Option<Pos2>) -> bool {
     let scrubby = app.ui.tool_options.zoom_scrubby;
-    if b.started {
-        let anchor = ctx.input(|i| i.pointer.press_origin()).filter(|p| xf.rect.contains(*p)).or(pointer);
-        if let Some(anchor) = anchor {
+    // A drag the Zoom got partway through (a held Z that took over a stroke the pen began a moment
+    // earlier, `spring_tools::take_over_stroke`) starts where the pointer is now, so the view
+    // doesn't jump by the way already travelled.
+    let taken_over = !b.started && b.dragged && ctx.data(|d| d.get_temp::<ZoomDrag>(id())).is_none();
+    if b.started || taken_over {
+        let origin = if taken_over { None } else { ctx.input(|i| i.pointer.press_origin()).filter(|p| xf.rect.contains(*p)) };
+        if let Some(anchor) = origin.or(pointer) {
             let z = ZoomDrag { anchor, doc: xf.to_doc(anchor), zoom0: view.zoom, rect_to: (!scrubby).then_some(anchor) };
             ctx.data_mut(|d| d.insert_temp(id(), z));
         }

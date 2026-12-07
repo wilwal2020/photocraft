@@ -30,7 +30,10 @@ pub enum FileDialogRequest {
     /// Which folder to read from. Starts in `initial_dir` when available.
     Folder { initial_dir: Option<String> },
     /// Where to write, starting from `suggested` (a file name, or the document's own path).
-    Save { suggested: String },
+    /// `types`: the file types to offer, in order, by name (Preferences ▸ File Handling › Save
+    /// As File Types; `photocraft_engine::save_types`), empty for all. The suggested name's type
+    /// is offered first either way.
+    Save { suggested: String, types: Vec<String> },
 }
 
 /// The user's choice (a cancelled dialog answers `None`).
@@ -194,7 +197,10 @@ impl PhotocraftApp {
         // Save As appends the extension of the chosen file type.
         let suggested_ext = suggested.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let ext = suggested_ext.clone();
-        let asked = self.ask_file(FileDialogRequest::Save { suggested: suggested.to_string_lossy().into_owned() }, move |app, answer| match answer {
+        // Exports offer every type; a document's Save As the ones the user picked.
+        let types = if export { Vec::new() } else { self.session.prefs().file_handling.save_types.clone() };
+        let request = FileDialogRequest::Save { suggested: suggested.to_string_lossy().into_owned(), types };
+        let asked = self.ask_file(request, move |app, answer| match answer {
             FileDialogAnswer::SaveTo(path) => {
                 let path = saved_path(app, &path, suggested_ext.as_deref());
                 // The web answers a download name, which has no folder to remember.

@@ -238,7 +238,12 @@ impl PhotocraftApp {
                 || (e == "ora" && holds_ora)
                 || (flat && photocraft_codecs::from_extension(&e).is_some_and(|f| f.caps().write))
         });
+        // Preferences ▸ File Handling › Save As on a Saved File (user request: the first save is a
+        // PSD, Save As after it a PNG): a document that has a file is suggested as that type.
+        let resave = &self.session.prefs().file_handling.resave_format;
+        let resave = (!plain_save && photocraft_engine::save_types::type_named_by(resave).is_some()).then(|| resave.clone());
         let suggested = match &st.path {
+            Some(p) if resave.is_some() => std::path::Path::new(p).with_extension(resave.as_deref().unwrap_or_default()).to_string_lossy().into_owned(),
             Some(p) if transparent_jpeg => std::path::Path::new(p).with_extension("png").to_string_lossy().into_owned(),
             Some(p) if writable => p.clone(),
             p => {

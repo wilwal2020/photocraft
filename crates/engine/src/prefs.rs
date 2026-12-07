@@ -575,6 +575,12 @@ pub struct Tools {
     /// touches down while hovering) moves nothing, and a plain click still selects it (user request: "add a setting so you cant move a brush
     /// unless you are already clicked on it"). Off: any brush drags, as in Photoshop.
     pub brush_drag_needs_selection: bool,
+    /// ⌘ (Ctrl off the Mac) makes the painting tools a temporary Move tool, so a ⌘-click picks
+    /// the layer under the pointer, only once it has been held this long, in milliseconds, and
+    /// not for the rest of a hold already used for a shortcut such as ⌘Z (user report: a quick
+    /// Ctrl and click while painting and undoing picked a layer instead of painting). 0: at once
+    /// and after a shortcut too, as in Photoshop.
+    pub ctrl_pick_delay_ms: u32,
 }
 
 /// Most [`Tools::pen_drag_distance`] may be, in screen points.
@@ -602,6 +608,7 @@ impl Default for Tools {
             pen_drag_distance: 10,
             glide_after_drag: false,
             brush_drag_needs_selection: false,
+            ctrl_pick_delay_ms: 250,
         }
     }
 }
@@ -653,6 +660,12 @@ pub struct FileHandling {
     pub lowercase_extension: bool,
     /// File › Save a Copy suggests the document's own name rather than "<name> copy" (#8080).
     pub do_not_append_copy: bool,
+    /// The file types File › Save As offers, in order, by name (`crate::save_types::SAVE_TYPES`);
+    /// empty offers them all. The type a document is suggested as is offered even when unlisted.
+    pub save_types: Vec<String>,
+    /// The type Save As suggests for a document that already has a file: `same` (its own, as
+    /// before), or a type by its first extension (`png`). A new document still starts as PSD.
+    pub resave_format: String,
     /// Saves run in the background while you keep working (on), or in the foreground under a
     /// modal progress dialog that blocks the app until the file is written (off).
     pub save_in_background: bool,
@@ -718,6 +731,8 @@ impl Default for FileHandling {
             recent_file_count: 20,
             recent_files: Vec::new(),
             lut_folder: String::new(),
+            save_types: Vec::new(),
+            resave_format: "same".into(),
         }
     }
 }
@@ -1509,6 +1524,11 @@ pub struct Preferences {
     /// Recently Used Colors (`"#rrggbb"`, newest first), shown by the shape Fill and Stroke
     /// popovers and kept between sessions as in Photoshop. Owned by the shell.
     pub recent_colors: Vec<String>,
+    /// Adjustment kinds (`"curves"`, `"levels"`, … as `commands::adjustment_kind` names them)
+    /// whose Properties are condensed (user request): the layer mask's Density and Feather share
+    /// one line in place of Clip to Layer Below, and Properties keeps showing the adjustment while
+    /// its mask is targeted. Owned by the shell.
+    pub condensed_adjustments: Vec<String>,
     /// File › Scripts › Script Events Manager: event → script bindings.
     pub script_events: crate::automate_cmds::ScriptEvents,
     /// Layer Mask Display Options: the layer mask rubylith's colour and opacity.

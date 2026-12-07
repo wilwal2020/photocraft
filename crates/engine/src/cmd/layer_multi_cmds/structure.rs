@@ -347,6 +347,7 @@ pub fn duplicate_selected(s: &mut Session, in_place: bool, label: &str) -> Resul
         // Each copy lands above the previous one, starting above the topmost original, so the
         // bottom-most original's copy ends up lowest in the block.
         let mut anchor = order.first().copied();
+        let mut pairs = Vec::new();
         for &id in order.iter().rev() {
             // Match the single-layer duplicate path: Background copies become
             // ordinary layers, while normal copies retain their original locks.
@@ -362,8 +363,21 @@ pub fn duplicate_selected(s: &mut Session, in_place: bool, label: &str) -> Resul
                 new_active = Some(nid);
             }
             copies.push(nid);
+            pairs.push((id, nid));
         }
         relink_copies(doc, &copies)?;
+        // Line Weight and Line Thinning copied with their line art follow its copy.
+        let mut map = std::collections::HashMap::new();
+        for (o, c) in &pairs {
+            if let (Some(o), Some(c)) = (doc.layer(*o), doc.layer(*c)) {
+                photocraft_doc::copied_ids(o, c, &mut map);
+            }
+        }
+        for c in &copies {
+            if let Some(l) = doc.layer_mut(*c) {
+                photocraft_doc::relink_line_art_in(std::slice::from_mut(l), &map);
+            }
+        }
         let a = new_active.or(copies.last().copied());
         *active = a;
         Ok((copies, a))

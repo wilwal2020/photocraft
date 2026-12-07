@@ -249,7 +249,7 @@ fn every_save_dialog_leads_with_its_own_extension() {
     // Record each save dialog's suggested name and cancel it, as the user would.
     let services = Services {
         file_dialog: Some(Box::new(move |request, _parent, reply| {
-            if let FileDialogRequest::Save { suggested } = request {
+            if let FileDialogRequest::Save { suggested, .. } = request {
                 log.borrow_mut().push(suggested);
             }
             reply.send(None);
@@ -314,9 +314,9 @@ fn every_save_dialog_leads_with_its_own_extension() {
     assert_eq!(exts, want.split(' ').collect::<Vec<_>>());
     for (name, ext) in asked.iter().zip(exts) {
         // The first type's first extension is the one Windows adds to the bare name.
-        assert_eq!(save_filters(name)[0].1.first().map(String::as_str), Some(ext), "{name}: {:?}", save_filters(name)[0]);
+        assert_eq!(save_filters(name, &[])[0].1.first().map(String::as_str), Some(ext), "{name}: {:?}", save_filters(name, &[])[0]);
     }
-    assert_eq!(save_filters("Untitled")[0].0, "PSD Document", "no extension keeps the default");
+    assert_eq!(save_filters("Untitled", &[])[0].0, "PSD Document", "no extension keeps the default");
 }
 
 /// Every flat format Save As offers is one PhotoCraft writes, and ICO is among them (#4357).
@@ -331,11 +331,11 @@ fn save_as_offers_only_writable_formats_including_ico() {
         }
     }
     for ext in ["ico", "gif", "bmp", "dds", "pnm", "hdr", "dib", "jpeg", "tiff"] {
-        assert!(save_filters("Untitled-1.psd").iter().any(|(_, exts)| exts.iter().any(|e| e == ext)), ".{ext} is offered");
+        assert!(save_filters("Untitled-1.psd", &[]).iter().any(|(_, exts)| exts.iter().any(|e| e == ext)), ".{ext} is offered");
     }
     // The codec writes P5/P6/P7/PF from the image, never from the name, so Netpbm offers only the
     // neutral .pnm (#3609; CodeRabbit on #9775): a .pbm, .pgm or .pfm name would hold other data.
-    let netpbm = save_filters("Untitled").into_iter().find(|(name, _)| name == "Netpbm").map(|(_, exts)| exts);
+    let netpbm = save_filters("Untitled", &[]).into_iter().find(|(name, _)| name == "Netpbm").map(|(_, exts)| exts);
     assert_eq!(netpbm, Some(vec!["pnm".to_string()]));
     // The suggested name itself becomes .pnm, as macOS and rfd keep it (CodeRabbit on #9775).
     assert_eq!(netpbm_as_pnm("scans/image.pgm"), Path::new("scans/image.pnm").to_string_lossy());
@@ -344,7 +344,7 @@ fn save_as_offers_only_writable_formats_including_ico() {
     assert_eq!(netpbm_as_pnm("Untitled-1"), "Untitled-1");
     // Also when Save As starts from a subtype's name: no filter offers that subtype again.
     for name in ["image.pbm", "image.pgm", "image.ppm", "image.pam", "image.pfm"] {
-        let filters = save_filters(name);
+        let filters = save_filters(name, &[]);
         assert_eq!(filters[0], ("Netpbm".to_string(), vec!["pnm".to_string()]), "{name}");
         let subtype = name.rsplit('.').next().unwrap_or_default();
         assert!(!filters.iter().any(|(_, exts)| exts.iter().any(|e| e == subtype)), "{name}: .{subtype} is offered");
@@ -362,7 +362,7 @@ fn save_as_offers_only_writable_formats_including_ico() {
             assert!(OPEN_FILTERS.iter().any(|(_, open)| open.contains(ext)), "{name}: no Open type lists .{ext}");
         }
     }
-    assert_eq!(save_filters("icon.ico")[0].0, "ICO", "an .ico name leads with its own type");
+    assert_eq!(save_filters("icon.ico", &[])[0].0, "ICO", "an .ico name leads with its own type");
     // What Save As writes there: an icon up to 256×256, and a clear error past that.
     let doc = |side: u32| {
         let mut s = Session::new();
@@ -395,7 +395,7 @@ fn the_windows_save_dialog_gets_a_bare_name_so_the_type_picks_the_extension() {
         ("swatches.aco", "swatches", "aco"),
     ] {
         assert_eq!(dialog_file_name(suggested, true).as_deref(), Some(name), "{suggested}");
-        assert_eq!(save_filters(suggested)[0].1[0], first, "{suggested}");
+        assert_eq!(save_filters(suggested, &[])[0].1[0], first, "{suggested}");
         // Elsewhere the dialogs keep the whole name (see `dialog_file_name`).
         let whole = Path::new(suggested).file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(dialog_file_name(suggested, false), Some(whole), "{suggested}");
@@ -970,17 +970,30 @@ fn tiff_options_reach_the_written_file() {
     assert!(!photocraft_codecs::decode(&bytes).unwrap().layout().has_alpha());
 }
 
+/// User request: Preferences ▸ File Handling › Save As File Types lists only the types picked,
+/// in their order; the suggested name's own type still comes first, also when it isn't picked.
+#[test]
+fn the_save_dialog_lists_the_users_types_in_their_order() {
+    let types = ["PNG", "PSD Document", "JPEG"].map(String::from);
+    let names = |f: Vec<(String, Vec<String>)>| f.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names(save_filters("art.psd", &types)), ["PSD Document", "PNG", "JPEG"]);
+    assert_eq!(names(save_filters("art.png", &types)), ["PNG", "PSD Document", "JPEG"]);
+    assert_eq!(names(save_filters("art.tga", &types)), ["Targa", "PNG", "PSD Document", "JPEG"], "its own type, though not picked");
+    assert_eq!(names(save_filters("big.psb", &types))[0], "PSB Large Document");
+    assert_eq!(save_filters("art.psd", &[]).len(), SAVE_FILTERS.len(), "none picked: all");
+}
+
 /// PSB is a save type of its own: it shows in the list, and the type gives a typed name its
 /// extension. As an extension of the PSD type it was hidden, and KDE's dialog, which adds the
 /// type's first extension, turned `art.psb` into `art.psb.psd`.
 #[test]
 fn psb_is_its_own_save_type() {
-    let filters = save_filters("Untitled-1.psd");
+    let filters = save_filters("Untitled-1.psd", &[]);
     let (psd, psb) = (&filters[0], &filters[1]);
     // The PSD type takes a typed .psb too, so Windows doesn't add .psd after it.
     assert_eq!(psd.1, vec!["psd".to_string(), "psb".to_string()], "{psd:?}");
     assert_eq!(psb.1, vec!["psb".to_string()], "{psb:?}");
-    let big = save_filters("big.psb");
+    let big = save_filters("big.psb", &[]);
     assert_eq!((big[0].0.as_str(), big[0].1.clone()), ("PSB Large Document", vec!["psb".to_string()]), "a .psb starts on its own type");
     let chosen = |f: &(String, Vec<String>)| with_chosen_type(Path::new("/pics/art"), Some("art.psd"), &f.1);
     assert_eq!(chosen(psd), PathBuf::from("/pics/art.psd"));

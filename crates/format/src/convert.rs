@@ -229,6 +229,8 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
         reference: l.reference,
+        line_weight: l.line_weight.as_deref().cloned(),
+        line_thin: l.line_thin.as_deref().cloned(),
         xmp: l.xmp.as_deref().map(str::to_string),
     }
 }
@@ -605,6 +607,8 @@ impl Loader<'_> {
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
             reference: m.reference,
+            line_weight: m.line_weight.clone().map(Box::new),
+            line_thin: m.line_thin.clone().map(Box::new),
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }
@@ -633,7 +637,12 @@ impl Loader<'_> {
             max_ids(&m.layers, 0, &mut max)?;
             self.preserve_ids = reserve_ids_through(max);
         }
-        let layers = m.layers.iter().map(|l| self.layer(l, 0)).collect::<Result<Vec<_>>>()?;
+        let mut layers = m.layers.iter().map(|l| self.layer(l, 0)).collect::<Result<Vec<_>>>()?;
+        // Line Weight layers follow their line art through id remapping; a dangling one keeps a
+        // non-colliding placeholder (it then makes nothing) rather than reading an unrelated layer.
+        if !self.preserve_ids {
+            remap_line_weight_sources(&mut layers, &self.id_map, 0);
+        }
         let mut channels = Vec::with_capacity(m.channels.len());
         for c in &m.channels {
             channels.push(self.channel(c)?);
@@ -749,6 +758,27 @@ pub(crate) fn reserve_ids_through(max: u64) -> bool {
     true
 }
 
+/// Points each Line Weight and Line Thinning layer at its line art's new id (see where it's
+/// called).
+fn remap_line_weight_sources(layers: &mut [Layer], map: &std::collections::HashMap<u64, LayerId>, depth: usize) {
+    // Documents can nest deeply; past this the settings keep their saved ids.
+    if depth > 256 {
+        return;
+    }
+    for l in layers {
+        let remap = |s: LayerId| map.get(&s.0).copied().unwrap_or(LayerId(u64::MAX - s.0.min(u64::MAX / 2)));
+        if let Some(lw) = l.line_weight.as_mut() {
+            lw.source = remap(lw.source);
+        }
+        if let Some(lt) = l.line_thin.as_mut() {
+            lt.source = remap(lt.source);
+        }
+        if let Some(ch) = l.children_mut() {
+            remap_line_weight_sources(ch, map, depth + 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,3 +812,4 @@ mod tests {
         assert!(unhex("abc").is_err());
     }
 }
+

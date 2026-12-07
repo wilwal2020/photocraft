@@ -284,6 +284,9 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
         }
         copies.layers.push(l);
     }
+    // Line Weight and Line Thinning copied with their line art follow its copy.
+    let originals: Vec<&Layer> = ids.iter().filter_map(|id| sdoc.layer(*id)).collect();
+    photocraft_doc::relink_line_art(&originals, &mut copies.layers);
     // A name other than the copy's own was typed (#9023).
     let mut typed = None;
     if let (Some(name), [l]) = (p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()), copies.layers.as_mut_slice()) {
@@ -389,6 +392,9 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
         }
         nd.layers.push(l);
     }
+    // Line Weight and Line Thinning copied with their line art follow its copy.
+    let originals: Vec<&Layer> = ids.iter().filter_map(|id| sdoc.layer(*id)).collect();
+    photocraft_doc::relink_line_art(&originals, &mut nd.layers);
     // Contents ids belong to a document: fresh ones keep the copies independent of the
     // source while preserving sharing within the batch (as `adapt_copies` does).
     let mut contents = HashMap::new();

@@ -95,8 +95,39 @@ skin and cool cloth at once.
   - Literal Curve, which gives every colour the same drawn shape.
 - **Saved presets**, and both layers run on the GPU.
 
+#### Line Weight and Line Thinning layers
+
+Give flat, even line art the weight of inked lines, or take weight away, without touching the
+line art itself. Both are in Layer › New Fill Layer, and both stay linked to their line art:
+draw on the line art and they follow, live while you paint.
+
+- **Line Weight** thickens lines where they meet and on the inside of curves, and keeps the tips
+  as they are:
+  - Joins thicken only into the corners between lines, without spikes at narrow joins.
+  - Hatching, cross-hatching, tone dots and solid black are left alone.
+  - An **outer outline** round whole shapes, with its own width, variation and sharp points.
+  - Settings for join and curve weight, smoothing and how much is added at most.
+- **Line Thinning** makes lines thinner, with the same analysis:
+  - Thinner by a set amount, up to a percentage of the line's width.
+  - **By line width:** thin lines can be left alone, with a curve for the lines in between.
+  - **Tapered line ends** and heavier joins.
+  - Line Weight works from the thinned lines.
+- **Colour from the line art:** the weight takes the colour of the line it grows from, and paint
+  clipped to the line art also colours the weight, so colouring part of the line art colours the
+  whole line.
+- **A second mask** sets how much each part of the page gets.
+- **Presets**, built in and saved.
+- **A link badge** in the Layers panel shows which line art, Line Weight and Line Thinning
+  layers belong together.
+- **Settings are kept in PSD files**, and come back when the PSD is opened here again.
+
 #### Fill tool, like Clip Studio Paint's
 
+- **Smart Fill brush:** scribble roughly over a part, and it fills what you meant when you let go:
+  - **Auto Close Gap** finds the gap size that closes the part you brushed over.
+  - Brushing over a line beside a fill touches it up, filling under the line up to its middle.
+  - The right button paints as a normal brush (or fills), and both buttons together fill.
+  - It respects selections and the editing layer's own lines.
 - **Fills on the press**, and keeps filling the areas you drag over.
 - **Close Gap** as five buttons. Raising it never fills more.
 - **Sub tools:** click, Enclose and Fill (lasso) and Paint Unfilled Area (brush).
@@ -107,8 +138,11 @@ skin and cool cloth at once.
 - **Ignore Thin Lines**, so a fill runs under hatching and speed lines.
 - **Built for scanned manga pages:** fills run through screentone dots, fill the pockets between
   hatching and the islands inside cross-hatching, and leave no specks past a line or seams where
-  two fills meet.
-- **The Magic Wand** uses the same Refer options.
+  two fills meet. They also fill under grey lines and run to the tips of hatching strips.
+- **Enclose and Fill and Paint Unfilled Area** finish their areas the way the Smart Fill brush
+  does.
+- **The Magic Wand** uses the same Refer options, and a drag keeps selecting, with or without
+  Close Gap.
 
 #### Second masks, effect masks and Lock Selection
 
@@ -153,10 +187,24 @@ The Actions panel itself is under [Photoshop parity](#actions-panel).
 - **A canvas click** picks the layer that shows most at that spot.
 - **Lock Selection layers** count as invisible.
 
-#### Custom theme editor
+#### Inherit Layer Properties
 
-Preferences › Interface › Custom Theme. Start from any theme, change its colours live, and keep
-colours that start out the same linked (unlink any one).
+Hold Ctrl+Alt while dragging layer rows and drop them on another layer. It takes their opacity,
+fill, blend mode, Blend If, layer style, smart filters and copies of the layers clipped to them.
+
+#### Condensed Properties for adjustment layers
+
+Choose which adjustment kinds get a condensed Properties panel. Mask Density and Feather move into
+it, on one line, so the adjustment's settings stay in view while its mask is selected.
+
+#### Custom theme editor and interaction effects
+
+- **Custom theme:** Preferences › Interface › Custom Theme. Start from any theme, change its
+  colours live, and keep colours that start out the same linked (unlink any one).
+- **Interaction effects** (Preferences › Interface, off by default): smooth hover, press, click
+  ripple, a sliding selection highlight, menu and dialog motion and more, each on or off. None
+  on the canvas.
+- **A new app icon** and a short opening animation on Home, which can be turned off.
 
 #### Chromatic Aberration adjustment layer
 
@@ -170,6 +218,18 @@ Red/blue shift, softness and presets, on the CPU and the GPU.
   - **Instant eyedropper:** Sample on Alt picks at once and flashes the colour.
   - **Shift-line preview** shows both edges of the stroke, so you see exactly what it covers.
   - **Turn Tip with View** (Brush options): the tip can stay upright on a rotated canvas.
+  - **`[` and `]` resize a stroke** while it is being painted.
+  - **Ctrl-Click Picks a Layer After Holding Ctrl** (Preferences › Tools): a quick Ctrl, as in
+    Ctrl+Z, while painting no longer picks a layer.
+  - **A pen button set to Z** zooms without painting, even when it comes just after the tip.
+  - **Move Brushes Only Once Selected** (Preferences › Tools), so a pen can't drag brushes around
+    by accident.
+- **Saving:**
+  - **Save As file types** (Preferences › File Handling): pick which types Save As offers, and
+    their order.
+  - **Save As on a saved file** can suggest another type, for example PNG after the first PSD
+    save.
+- **AI prompts:** up to 4,000 characters, and favourite prompts kept below the five recent ones.
 - **Masks and colours:**
   - **Show Other Colors:** on a mask, the Color panel can also show the other colour pair.
   - **Brushing a Solid Color layer** goes to its mask automatically, with no rasterize prompt.
@@ -268,13 +328,20 @@ Photoshop 2026's Grain, matched to Photoshop's look. It round-trips through PSD.
   - Window › Panel Icons toggles the icon rail.
 - **Panels:** a panel strip drags by its empty part too, and the divider line shows only while
   dragging.
-- **The same UI layout in every theme,** at Photoshop's heights.
+- **The same UI layout in every theme,** at Photoshop's heights. Pro themes use the Studio
+  themes' rounded buttons, with a red cancel button.
 - **Home screen** remembers Grid/List and can hide recent files.
 - **Menus:** Alt no longer opens the menu bar (F10 does), and the update prompt is off at launch.
 
 #### Gradients
 
 - **Photoshop gradients keep their stops** when imported.
+- **The gradient picker and the Gradient Map's editor** are laid out like Photoshop's, at its
+  size.
+- **Gradient presets:**
+  - Select one or several gradients or groups, then delete them or export them as a `.grd`.
+  - New groups, Rename Group and Move to Group.
+  - Drag to reorder, and the arrow keys move the selection.
 - **Gradient Editor:** a popup that closes on a click outside, with Import.
 - **Photoshop-style Properties** for Gradient Fill and Gradient Map, with presets one click away.
 - **Space while dragging** an end point moves the whole gradient.
@@ -337,6 +404,7 @@ Biggest gains first.
   - Merge Layers and the duplicate-and-merge action.
   - Gaussian Blur and the Camera Raw sliders.
 - **GPU:**
+  - Hard-edged gradients and Line Thinning are drawn on the GPU, so the canvas stays there.
   - A bigger layer budget.
   - A watch that warns when graphics memory runs short.
   - The compositor starts in about 5 s instead of 14 s with Microsoft's DXC compiler beside the
@@ -348,6 +416,8 @@ Biggest gains first.
   crashing.
 - **Autosave** runs while the window is idle or minimized.
 - **One alert,** not three, when a tool refuses a hidden layer.
+- **Upstream fixes taken ahead of PhotoCraft 0.24,** among them a lost GPU device that no longer
+  closes the app.
 
 #### Notable fixes
 
@@ -365,6 +435,9 @@ Biggest gains first.
 - **Camera Raw:**
   - Smart filters survive a visibility toggle.
   - Creative profiles no longer dim bright colours.
+  - A Camera Raw smart filter with a creative profile or Monochrome is kept in saved PSDs.
+- **Brushes with Flip Jitter** and Angle Control Direction no longer lay dabs across the stroke.
+- **LaMa Remove on a mask** fills the mask in place.
 - **Magic Wand** no longer leaks outside lines.
 - **The window:**
   - Reopens on the monitor it was on.

@@ -27,6 +27,10 @@ pub struct DocState {
     /// Area changed since revision [`DocState::damage_from`] (None = assume everything changed):
     /// the latest revision's, or a whole command's when it made several.
     pub last_damage: Option<photocraft_geom::Rect>,
+    /// Pixels the latest edit changed besides what it did itself: Line Weight layers following
+    /// their line art or second mask. A brush stroke's own damage is its dabs, and the canvas
+    /// shows a live stroke's pixels before it commits, so it redraws these too.
+    pub derived_damage: photocraft_geom::Rect,
     /// `(from, to)`: the command that moved `revision` from `from` to `to` in more than one step,
     /// whose whole span `last_damage` covers. Written only by `Session::dispatch`; any later
     /// revision makes it stale, so [`DocState::damage_from`] falls back to one revision.
@@ -113,6 +117,7 @@ impl DocState {
             pcraft_cache: Default::default(),
             view_revision: 0,
             last_damage: None,
+            derived_damage: photocraft_geom::Rect::EMPTY,
             damage_span: None,
             coalesce: None,
             channel_view,

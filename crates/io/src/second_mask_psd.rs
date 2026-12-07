@@ -35,7 +35,9 @@ pub fn for_export(doc: &Document) -> Option<Document> {
             l.psd_blocks.retain(|(k, _)| *k != KEY);
             let Some(first) = l.mask.clone() else { continue };
             l.psd_blocks.push((KEY, Arc::new(encode(&first, &second))));
-            if second.enabled {
+            // A Line Weight (Line Thinning) layer's second mask is already in its own mask (it
+            // eases the effect off there), so the file's mask is that mask alone.
+            if second.enabled && !l.is_line_work() {
                 l.mask = Some(multiplied(&first, &second, canvas));
             }
         }

@@ -110,7 +110,7 @@ pub(crate) use strokes::multiple_color_target;
 pub use strokes::paint_target;
 use strokes::strokes_on_press;
 pub(crate) use strokes::{
-    ClonePreviewCache, CommittedStroke, LiveStroke, cancel_mixer_on_context_change, freehand_tool, spread_ms, strokes_live, unsmoothed_line,
+    ClonePreviewCache, CommittedStroke, LiveStroke, cancel_mixer_on_context_change, drop_stroke, freehand_tool, spread_ms, strokes_live, unsmoothed_line,
 };
 use strokes::{HOLD_REPEAT_MS, draw_clone_preview, feed_live_stroke, pointer_button_modifiers, pointer_moves, stroke_wants_time, tap_at_peak_pressure};
 #[cfg(test)]
@@ -143,6 +143,10 @@ use view_xform::center_after_zoom_out;
 pub(crate) use view_xform::keep_view_as_set;
 pub use view_xform::{ViewXform, doc_point_at, fill_view, fit_view};
 use view_xform::{animated_view, wheel_anchor, zoom_about};
+
+/// While a stroke's Line Weight is worked out on its thread, the canvas looks for it this often
+/// (in ms), pen moving or not.
+const LIVE_WEIGHT_POLL_MS: u64 = 30;
 
 pub struct CanvasCache {
     pub revision: u64,
@@ -675,6 +679,20 @@ fn wheel_scroll_zone(app: &PhotocraftApp, ctx: &egui::Context, idx: usize, rect:
     (primary && app.tab_strip.as_ref().is_some_and(|t| t.rect.contains(p))).then_some(WheelScroll::Vertical)
 }
 
+/// The tool this frame's gestures go to instead of the current one (`PhotocraftApp::active_tool`):
+/// the Move tool while ⌘ makes it; the tool itself while ⌘ is held too briefly or was used for a
+/// shortcut (Preferences › Tools › Ctrl-Click Picks a Layer After Holding Ctrl), so the press
+/// isn't turned into a Move by its modifiers (`tool_input::event_tool`).
+fn tool_override(app: &PhotocraftApp, ctx: &egui::Context, temporary: Option<crate::hold_keys::Temporary>, middle: bool) -> Option<Tool> {
+    if temporary == Some(crate::hold_keys::Temporary::Move) {
+        Some(Tool::Move)
+    } else if temporary.is_none() && !middle && crate::hold_keys::cmd_waiting(app, ctx) {
+        Some(app.ui.tool)
+    } else {
+        None
+    }
+}
+
 fn update_canvas_navigation(app: &mut PhotocraftApp, view: &mut View, input: CanvasNavigationInput<'_>) {
     // Navigation (wheel_nav.rs): scroll pans (⇧ or ⌘/Ctrl sideways); pinch and ⌥-scroll zoom around the pointer.
     // The wheel also scrolls over the scrollbars drawn on top of the canvas (last frame's hover).
@@ -698,6 +716,14 @@ fn update_canvas_navigation(app: &mut PhotocraftApp, view: &mut View, input: Can
         false,
         touch_gestures,
     );
+    // No zoom, scroll or turn of the view while a brush stroke is being painted, as in Photoshop:
+    // the pen stays put on the screen, so the view moving under it painted a line across the
+    // image (user report: "when zooming it will paint while also zooming"). What the wheel did
+    // meanwhile is dropped, and an eased zoom stops where it is.
+    if crate::brush_key_repeat::painting(app) {
+        crate::wheel_nav::settle(input.ctx, input.wheel_owner);
+        return;
+    }
     if nav_hovered {
         let pointer = input.ctx.input(|i| i.pointer.hover_pos());
         match (wheel, pointer) {
@@ -1335,16 +1361,10 @@ fn handle_canvas_tool_stroke(
         && ui.input(|i| i.pointer.primary_pressed())
         && let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p))
     {
-        let d = xf.to_doc(p);
-        // Not a ⇧ line from the stroke's end: that is where the next stroke starts.
-        let mods = egui::Modifiers { shift: false, ..mods };
-        crate::fill_tool_ui::chord(app, d, |app, down| {
-            let ev = if down { ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() } } else { ToolEvent::Up { x: d[0], y: d[1] } };
-            tool_input::tool_event_with_view(app, ev, mods, Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))));
-        });
+        crate::fill_tool_ui::chord(app, xf.to_doc(p));
     }
     if app.fill_chord_resume {
-        chord_drag_and_release(app, ui, input, mods, right_down);
+        chord_drag_and_release(app, ui, input);
     }
     let press_stroke = app.press_stroke;
     // A live tool's press that went to the ⌥ eyedropper keeps sampling for the whole press: the
@@ -1455,6 +1475,10 @@ fn handle_canvas_tool_stroke(
         if strokes::live_backlog(app) {
             ctx.request_repaint();
         }
+        // Line Weight layers following the stroke show their weight as their thread finishes it.
+        if app.drag.is_some() && strokes::poll_live_weight(app) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(LIVE_WEIGHT_POLL_MS));
+        }
         crate::magnetic_lasso_ui::flush(app);
     }
     if buttons.stopped && !input.menu_dismiss_press {
@@ -1509,9 +1533,8 @@ fn handle_canvas_tool_stroke(
 }
 
 /// Both buttons still held after a both-buttons fill (`fill_tool_ui::chord`): a drag fills on as
-/// the Fill tool's does (user request); the left button let go with the right still down paints
-/// on from there.
-fn chord_drag_and_release(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>, mods: egui::Modifiers, right_down: bool) {
+/// the Fill tool's does (user request); the left button let go ends it.
+fn chord_drag_and_release(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>) {
     let xf = input.xf;
     let (left_down, left_up) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     let moves: Vec<Pos2> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
@@ -1522,18 +1545,7 @@ fn chord_drag_and_release(app: &mut PhotocraftApp, ui: &egui::Ui, input: &Canvas
         }
     }
     if left_up || !left_down {
-        let at = ui.input(|i| i.pointer.latest_pos()).map(|p| xf.to_doc(p));
-        let mods = egui::Modifiers { shift: false, ..mods };
-        crate::fill_tool_ui::chord_release(app, right_down, |app, down| {
-            if let Some(d) = at.filter(|_| down) {
-                tool_input::tool_event_with_view(
-                    app,
-                    ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() },
-                    mods,
-                    Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
-                );
-            }
-        });
+        crate::fill_tool_ui::chord_release(app);
     }
 }
 
@@ -2679,7 +2691,7 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     };
     // ⌘ held: this frame's gestures go to the Move tool (`PhotocraftApp::active_tool`). The Hand
     // and Zoom never reach `tool_event`, so only the Move needs the state machine to know.
-    app.tool_override = (temporary == Some(crate::hold_keys::Temporary::Move)).then_some(Tool::Move);
+    app.tool_override = tool_override(app, &ctx, temporary, middle);
     // `~` held: a Brush or Pencil stroke that starts now erases (`tool_event`'s `Down`).
     app.held_erase = crate::hold_keys::erase_held(app, &ctx);
     // Zoom direction: the temporary zoom key decides, else ⌥ (Zoom tool), held or latched in

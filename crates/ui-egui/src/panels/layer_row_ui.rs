@@ -1,8 +1,8 @@
 //! Layers panel row: the right-hand indicators and the name between them and the thumbnails
 //! (#144).
 //!
-//! The indicators (lock, fx badge with its effects triangle, link, the Fill tool's reference-layer
-//! mark, the blend-mode label) are
+//! The indicators (lock, fx badge with its effects triangle, link, the line-art link of Line
+//! Weight and Line Thinning, the Fill tool's reference-layer mark, the blend-mode label) are
 //! laid out first, from the row's right edge inward; the name gets the width that is left and
 //! is cut with an ellipsis, so a long name never runs under an indicator at any panel width or
 //! UI scale. The blend-mode label is optional: it is dropped before the name gets too narrow.
@@ -10,7 +10,7 @@
 
 use egui::{Align2, FontId, Galley, Painter, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use photocraft_color::BlendMode;
-use photocraft_doc::{Adjustment, Layer, LayerContent};
+use photocraft_doc::{Adjustment, Document, Layer, LayerContent, LayerId};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -38,6 +38,9 @@ pub enum Indicator {
     Fx,
     SmartFilters,
     Link,
+    /// A line art layer and the Line Weight and Line Thinning layers made from it: the same
+    /// chain in one colour a set (user request: see which layers are connected).
+    LineLink,
     /// A reference layer for the Fill tool (`layer.setReference`).
     Reference,
     /// Blend If or other advanced blending is set (Photoshop's overlapping squares); a click
@@ -116,6 +119,10 @@ pub fn reserved_width(l: &Layer) -> f32 {
     if l.link_group.is_some() {
         w += ICON_W + GAP;
     }
+    // The line art itself has one too, which only the document knows: its name gives way.
+    if l.is_line_work() {
+        w += ICON_W + GAP;
+    }
     if l.reference {
         w += ICON_W + GAP;
     }
@@ -158,12 +165,14 @@ pub fn truncated(painter: &Painter, text: &str, font: FontId, color: egui::Color
 /// Paint `l`'s right-hand indicators in `row` and handle the effects triangle. Returns the
 /// name's right limit, the indicator rects, and whether the triangle was clicked this frame (so
 /// the row doesn't also treat the click as a selection).
+#[allow(clippy::too_many_arguments)]
 pub fn indicators(
     ui: &egui::Ui,
     painter: &Painter,
     row: Rect,
     name_left: f32,
     l: &Layer,
+    line: Option<&LineLink>,
     fx_open: bool,
     actions: &mut Vec<(String, Value)>,
 ) -> (f32, Vec<(Indicator, Rect)>, bool) {
@@ -196,6 +205,9 @@ pub fn indicators(
     if l.link_group.is_some() {
         items.push((Indicator::Link, ICON_W));
     }
+    if line.is_some() {
+        items.push((Indicator::LineLink, ICON_W));
+    }
     if l.reference {
         items.push((Indicator::Reference, ICON_W));
     }
@@ -218,6 +230,13 @@ pub fn indicators(
             }
             Indicator::Lock => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "lock", 12.0, t.text_faint),
             Indicator::Link => icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link-2", 12.0, t.text_faint),
+            Indicator::LineLink => {
+                if let Some(link) = line {
+                    icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "link", 12.0, link.color);
+                    let resp = ui.interact(r, ui.scope_id().with(("line-link", l.id.0)), Sense::hover()).on_hover_text(&link.tip);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("Line art link {}", l.name)));
+                }
+            }
             Indicator::Reference => {
                 icons::paint(ui, Rect::from_center_size(r.center(), vec2(ICON_W, ICON_W)), "fill-tool", 12.0, t.accent);
                 ui.interact(r, ui.scope_id().with(("reference-mark", l.id.0)), Sense::hover()).on_hover_text(tl!("Reference layer: the Fill tool reads it"));
@@ -698,3 +717,66 @@ mod rename_tests;
 
 #[cfg(test)]
 mod edit_tests;
+
+/// A row's line-art link: the set's colour and what the badge's tooltip says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineLink {
+    pub color: egui::Color32,
+    pub tip: String,
+}
+
+/// Each layer in a line-art set (the line art and the Line Weight and Line Thinning layers made
+/// from it) and the line art it belongs to, worked out once a frame.
+fn line_sets(ctx: &egui::Context, doc: &Document) -> Arc<std::collections::HashMap<LayerId, LayerId>> {
+    let key = egui::Id::unique("pc-line-art-sets");
+    let pass = ctx.cumulative_pass_nr();
+    let doc_key = (std::ptr::from_ref(doc) as usize, doc.layers.len());
+    if let Some((p, k, sets)) = ctx.data(|d| d.get_temp::<(u64, (usize, usize), Arc<std::collections::HashMap<LayerId, LayerId>>)>(key))
+        && p == pass
+        && k == doc_key
+    {
+        return sets;
+    }
+    let mut sets = std::collections::HashMap::new();
+    for (_, _, l) in doc.walk() {
+        if let Some(src) = l.line_source().filter(|s| doc.layer(*s).is_some()) {
+            sets.insert(l.id, src);
+            sets.insert(src, src);
+        }
+    }
+    let sets = Arc::new(sets);
+    ctx.data_mut(|d| d.insert_temp(key, (pass, doc_key, sets.clone())));
+    sets
+}
+
+/// A set's colour: one of a few that read on both themes, picked by the line art's id, so two
+/// sets on one page are told apart.
+fn set_color(source: LayerId) -> egui::Color32 {
+    const COLORS: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(64, 160, 255),
+        egui::Color32::from_rgb(236, 128, 40),
+        egui::Color32::from_rgb(70, 186, 110),
+        egui::Color32::from_rgb(200, 96, 220),
+        egui::Color32::from_rgb(220, 70, 90),
+        egui::Color32::from_rgb(40, 180, 190),
+    ];
+    let h = source.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61;
+    COLORS[(h as usize) % COLORS.len()]
+}
+
+/// `l`'s line-art link, when it is a line art layer something is made from or one of those layers.
+pub fn line_link(ctx: &egui::Context, doc: &Document, l: &Layer) -> Option<LineLink> {
+    let sets = line_sets(ctx, doc);
+    let source = *sets.get(&l.id)?;
+    let name = |id: LayerId| doc.layer(id).map_or_else(String::new, |l| l.name.clone());
+    let tip = if source == l.id {
+        let made: Vec<String> = sets.iter().filter(|(id, s)| **s == source && **id != source).map(|(id, _)| format!("“{}”", name(*id))).collect();
+        let mut made = made;
+        made.sort();
+        format!("Line art for {}", made.join(", "))
+    } else {
+        let kind = if l.line_thin.is_some() { "Line Thinning" } else { "Line Weight" };
+        format!("{kind} made from “{}”", name(source))
+    };
+    Some(LineLink { color: set_color(source), tip })
+}

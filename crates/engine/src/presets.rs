@@ -420,6 +420,14 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
             groups[i].name = to.clone();
             Ok(json!({"group": to}))
         }
+        "moveGroup" => {
+            let g = req_str(p, "group", cmd)?;
+            let i = groups.iter().position(|x| x.name == g).ok_or_else(|| bad(cmd, format!("no group \"{g}\"")))?;
+            let removed = groups.remove(i);
+            let at = p.get("index").and_then(Value::as_u64).map_or(groups.len(), |n| (n as usize).min(groups.len()));
+            groups.insert(at, removed);
+            Ok(json!({"group": g, "index": at}))
+        }
         "deleteGroup" => {
             let g = req_str(p, "group", cmd)?;
             let i = groups.iter().position(|x| x.name == g).ok_or_else(|| bad(cmd, format!("no group \"{g}\"")))?;
@@ -431,7 +439,7 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
 }
 
 /// Params doc for the generic group commands.
-pub(crate) const GROUP_EDIT_PARAMS: &str = r##"{"action":"rename|delete|move|newGroup|renameGroup|deleteGroup","preset":name|[names] (rename/delete/move),"group":name? (narrows the lookup; the group for renameGroup/deleteGroup),"name":str (rename: new name; newGroup/renameGroup: group name),"to":group (move),"index":n? (move)}"##;
+pub(crate) const GROUP_EDIT_PARAMS: &str = r##"{"action":"rename|delete|move|newGroup|renameGroup|moveGroup|deleteGroup","preset":name|[names] (rename/delete/move),"group":name? (narrows the lookup; the group for renameGroup/moveGroup/deleteGroup),"name":str (rename: new name; newGroup/renameGroup: group name),"to":group (move),"index":n? (move: where in `to`; moveGroup: where among the groups, after taking it out)}"##;
 
 /// Every preset-panel command.
 pub fn specs() -> Vec<CommandSpec> {

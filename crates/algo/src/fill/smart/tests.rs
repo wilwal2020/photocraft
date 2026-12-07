@@ -125,7 +125,7 @@ fn the_pick_fills_closed_areas_mostly_painted_and_not_a_spill() {
     // Painted: area 1 but its first column, and one column of area 2 beside the line.
     let painted: Vec<bool> = (0..w * h).map(|i| (1..=11).contains(&(i % w))).collect();
     let centre: Vec<usize> = (0..h).map(|y| y * w + 5).collect();
-    let fill = smart_pick(&labels, &open, &painted, &centre, w, h, 5.0, [true; 4], false).unwrap();
+    let fill = smart_pick(&labels, &open, &painted, &centre, w, h, 5.0, [true; 4], false, 0).unwrap();
     assert!((0..h).all(|y| fill[y * w] && fill[y * w + 9]), "area 1 whole");
     assert!((0..h).all(|y| !fill[y * w + 11] && !fill[y * w + 20]), "none of area 2");
 }
@@ -197,9 +197,11 @@ fn black_painted_over_with_the_thing_fills_and_black_beyond_its_outline_does_not
     // A black mass past the strap's upper outline, beside it.
     p.ink(60, 6, 180, 28);
     let r = p.paint(&[(30.0, 50.0), (210.0, 50.0)], 20.0);
-    for (x, y) in [(60, 63), (150, 66), (120, 40), (120, 45), (40, 31)] {
+    // The shadow band and the outline below it are one black band, filled to its middle.
+    for (x, y) in [(60, 62), (150, 63), (120, 40), (120, 45), (40, 31)] {
         assert!(filled(&r, x, y), "the black inside the strap at ({x}, {y})");
     }
+    assert!(!filled(&r, 150, 70), "not the outline's far edge");
     for (x, y) in [(120, 12), (120, 18)] {
         assert!(!filled(&r, x, y), "the black mass beyond the outline at ({x}, {y})");
     }
@@ -241,7 +243,8 @@ fn paint_unfilled_area_fills_under_the_outline_and_the_black_painted_over() {
     let inside = stroke_mask_sized(&stroke, p.area());
     let o = user_fill();
     let r = crate::fill::enclosed_region_painted(&p.px, p.area(), &inside, &stroke, Target::Transparent, &o, None).expect("fills");
-    for (x, y) in [(60, 40), (60, 53), (60, 56), (60, 21), (21, 40)] {
+    // The band and the outline below it are one black band, filled to its middle.
+    for (x, y) in [(60, 40), (60, 52), (60, 54), (60, 21), (21, 40)] {
         assert!(filled(&r, x, y), "({x}, {y})");
     }
     for (x, y) in [(60, 10), (10, 40), (110, 40)] {
@@ -294,8 +297,8 @@ fn a_strand_between_the_fill_and_the_layers_paint_of_its_colour_fills_under() {
     }
     let points: Vec<(f32, f32, f32)> = (0..=10).map(|i| (66.0, 40.0 + 12.0 * i as f32, 30.0)).collect();
     let o = user_fill();
-    let with = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, Some(&same)).expect("fills");
-    let without = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None).expect("fills");
+    let with = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, Some(&same), false).expect("fills");
+    let without = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, false).expect("fills");
     for r in [&with, &without] {
         assert!(filled(r, 66, 100) && filled(r, 100, 60), "the left part");
         assert!(!filled(r, 160, 100), "not the paint already there");
@@ -306,4 +309,352 @@ fn a_strand_between_the_fill_and_the_layers_paint_of_its_colour_fills_under() {
         assert!(!filled(&without, 117, y), "the strand at y {y}, with no paint beside it");
     }
     assert!(!filled(&with, 219, 100), "the outline beside the paint only");
+}
+
+/// A small shape brushed over whole with a brush much bigger than it: its outline is all near the
+/// brush's centre, and the ink taken under it went to a pixel from the outline's far edge, so the
+/// colour showed through the soft edge (user report: stars on a hat). It stops at the middle.
+#[test]
+fn a_small_shape_brushed_over_whole_fills_to_the_middle_of_its_outline() {
+    let mut p = Page::new(200, 200);
+    p.ink(75, 75, 125, 79);
+    p.ink(75, 121, 125, 125);
+    p.ink(75, 75, 79, 125);
+    p.ink(121, 75, 125, 125); // a 5 px outline round 80..121
+    let around: Vec<(f32, f32)> = ring(100.0, 100.0, 12.0, 34.0).iter().map(|&(x, y, _)| (x, y)).collect();
+    let r = p.paint(&around, 34.0);
+    assert!(filled(&r, 100, 100) && filled(&r, 81, 100), "the inside");
+    assert!(filled(&r, 78, 100) && filled(&r, 100, 122), "under the outline's near half");
+    for (x, y) in [(76, 100), (75, 100), (100, 124), (124, 100), (100, 76), (70, 100)] {
+        assert!(!filled(&r, x, y), "the outline's far half or past it at ({x}, {y})");
+    }
+}
+
+/// A small shape whose outline is grainy ink 10 px wide, lighter specks in it (line art kept as a
+/// Color Fill's mask, user report): the fill followed the grey specks into the ink, Area Scaling
+/// grew it on, and the ink painted over was taken to the middle of what was left, so the colour
+/// showed a few pixels from the outline's far edge. It ends at the middle of the line.
+#[test]
+fn a_grainy_outline_is_filled_under_to_its_middle_only() {
+    let mut p = Page::new(220, 220);
+    p.ink(70, 70, 150, 79);
+    p.ink(70, 141, 150, 150);
+    p.ink(70, 70, 79, 150);
+    p.ink(141, 70, 150, 150); // a 10 px outline round 80..141
+    let grey = [0, 0, 0, 150];
+    for i in 70..=150 {
+        for k in [74usize, 77] {
+            if i % 2 == 0 {
+                p.px[i * p.w + k] = grey; // specks in the left side
+                p.px[k * p.w + i] = grey; // and the top
+            }
+        }
+    }
+    let around: Vec<(f32, f32)> = ring(110.0, 110.0, 14.0, 52.0).iter().map(|&(x, y, _)| (x, y)).collect();
+    let r = p.paint(&around, 52.0);
+    assert!(filled(&r, 110, 110) && filled(&r, 81, 110), "the inside");
+    for y in (90..130).step_by(3) {
+        for x in 66..=74 {
+            assert!(!filled(&r, x, y), "the outline's far half or past it at ({x}, {y})");
+            assert!(!filled(&r, y, x), "the top outline's far half or past it at ({y}, {x})");
+        }
+    }
+}
+
+/// A star's inner corner: the outline sits in a narrow wedge with the fill round both sides of
+/// it, so the closing under ink between fills took it through to its outer edge and the colour
+/// showed past the outline into the paper between the star's points (user report). Only the
+/// outline's side nearer the fill than the paper is coloured under.
+#[test]
+fn a_stars_inner_corner_is_not_coloured_through_to_the_paper() {
+    let (w, h) = (160usize, 160usize);
+    let (vx, vy) = (80.0f32, 70.0f32);
+    let tan = 20f32.to_radians().tan();
+    // the paper between two of the star's points: a 40 degree wedge opening upwards
+    let paper: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            y < vy && (x - vx).abs() < (vy - y) * tan
+        })
+        .collect();
+    let d = edt(&paper, w, h);
+    let outline: Vec<bool> = (0..w * h).map(|i| !paper[i] && d[i] <= 4.0).collect();
+    let mut fill: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            !paper[i] && !outline[i] && (x - vx).hypot(y - vy) < 60.0
+        })
+        .collect();
+    let free: Vec<bool> = (0..w * h).map(|i| !outline[i]).collect();
+    let before = fill.clone();
+    cover_ink_between(&mut fill, &free, None, w, h);
+    let (mut outer, mut inner, mut under) = (0, 0, 0);
+    for i in 0..w * h {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        if !outline[i] || (x - vx).hypot(y - vy) >= 30.0 {
+            continue;
+        }
+        if d[i] <= 1.5 {
+            assert!(!fill[i], "the outline's outer edge at ({x}, {y})");
+            outer += 1;
+        } else if d[i] >= 3.0 {
+            inner += 1;
+            under += usize::from(fill[i] && !before[i]);
+        }
+    }
+    assert!(outer > 20, "the corner has an outer edge to check");
+    assert!(under * 2 > inner, "under the outline's fill side at the corner: {under} of {inner}");
+}
+
+/// A hat whose outline has a 4 px gap, painted over past its outline with Close Gap 2: the hat
+/// and the paper round it are one area, so the fill was the stroke's shape, spill and all. With
+/// Auto Close Gap the gap closes and the hat fills to its lines, without the spill (user request).
+#[test]
+fn auto_close_gap_closes_a_leak_the_stroke_shows_it_means_to_close() {
+    let mut p = Page::new(600, 500);
+    let (dx, dy) = (240, 210);
+    p.ink(dx + 60, dy + 40, dx + 140, dy + 41);
+    p.ink(dx + 60, dy + 119, dx + 140, dy + 120);
+    p.ink(dx + 60, dy + 40, dx + 61, dy + 120);
+    p.ink(dx + 139, dy + 40, dx + 140, dy + 120);
+    for y in 78..82 {
+        for x in 60..62 {
+            p.px[(dy + y) * p.w + dx + x] = PAPER; // the gap, 4 px
+        }
+    }
+    let points: Vec<(f32, f32, f32)> = [(80.0, 55.0), (120.0, 55.0), (120.0, 80.0), (80.0, 80.0), (80.0, 105.0), (120.0, 105.0)]
+        .iter()
+        .map(|&(x, y)| (x + dx as f32, y + dy as f32, 26.0))
+        .collect();
+    let o = user_fill();
+    let fixed = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, false).expect("fills");
+    let auto = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, true).expect("fills");
+    assert!(filled(&fixed, dx as i32 + 80, dy as i32 + 33), "Close Gap 2: the stroke's shape, its spill above the hat too");
+    for (x, y) in [(100, 80), (63, 43), (137, 117), (63, 80)] {
+        assert!(filled(&auto, dx as i32 + x, dy as i32 + y), "the hat to its lines at ({x}, {y})");
+    }
+    for (x, y) in [(80, 33), (100, 126), (56, 60), (144, 100)] {
+        assert!(!filled(&auto, dx as i32 + x, dy as i32 + y), "the spill past the outline at ({x}, {y})");
+    }
+}
+
+/// A box with a 12 px gap, Close Gap 3, painted over its middle only (about a third of it): Auto
+/// Close Gap closes the gap and fills the box to its lines. It went at most 6 px wider and threw
+/// away a closed fill the stroke covered less than two thirds of, so the gap had to be closed by
+/// raising Close Gap by hand (user report).
+#[test]
+fn auto_close_gap_closes_a_wider_gap_under_a_stroke_over_part_of_the_area() {
+    let mut p = Page::new(400, 360);
+    p.ink(100, 100, 300, 101);
+    p.ink(100, 259, 300, 260);
+    p.ink(100, 100, 101, 260);
+    p.ink(299, 100, 300, 260);
+    for y in 174..186 {
+        for x in 299..301 {
+            p.px[y * p.w + x] = PAPER; // the gap, 12 px
+        }
+    }
+    let mut points = Vec::new();
+    for (i, y) in [140.0, 160.0, 180.0, 200.0, 220.0].iter().enumerate() {
+        let (a, b) = if i % 2 == 0 { (150.0, 250.0) } else { (250.0, 150.0) };
+        points.extend((0..=20).map(|t| (a + (b - a) * t as f32 / 20.0, *y, 20.0)));
+    }
+    let o = FillOptions { close_gap: 3.0, ..user_fill() };
+    let auto = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, true).expect("fills");
+    for (x, y) in [(200, 180), (104, 104), (296, 256), (104, 256), (296, 104), (290, 180)] {
+        assert!(filled(&auto, x, y), "the box to its lines at ({x}, {y})");
+    }
+    for (x, y) in [(200, 96), (200, 264), (96, 180), (304, 180), (320, 180)] {
+        assert!(!filled(&auto, x, y), "nothing past the box at ({x}, {y})");
+    }
+}
+
+/// A stroke that already fills to lines is left as it is: Auto Close Gap tries nothing wider.
+#[test]
+fn auto_close_gap_leaves_a_stroke_that_fits_its_lines() {
+    let mut p = Page::new(160, 100);
+    p.ink(30, 20, 120, 21);
+    p.ink(30, 39, 120, 40);
+    p.ink(30, 20, 31, 40);
+    p.ink(119, 20, 120, 40);
+    let points = [(24.0, 30.0, 14.0), (126.0, 30.0, 14.0)];
+    let o = user_fill();
+    let fixed = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, false).expect("fills");
+    let auto = crate::fill::smart_region_beside(&p.px, p.area(), &points, Target::Transparent, &o, None, false, None, true).expect("fills");
+    assert_eq!(fixed, auto);
+}
+
+/// User report (2026-12-07): a soft line between open paper (left) and the layer's paint of the
+/// fill's colour (right) that stops short of the line. Brushing over the line should fill under
+/// it to its middle, and leave the paper on its far side alone.
+#[test]
+fn brushing_over_a_line_beside_the_colour_fills_under_it_and_not_past_it() {
+    const BROWN: [u8; 4] = [104, 88, 70, 255];
+    for radius in [8.0f32, 14.0, 20.0] {
+        for dx in [-3.0f32, 0.0, 3.0] {
+            let mut p = Page::new(200, 220);
+            let mut same = vec![false; p.w * p.h];
+            let mut block = vec![0u8; p.w * p.h];
+            for y in 0..p.h {
+                for x in 0..p.w {
+                    // A soft line 6 px across centred on x = 80.
+                    let d = (x as f32 - 80.0).abs();
+                    let ink = (3.5 - d).clamp(0.0, 1.0);
+                    let i = y * p.w + x;
+                    if x >= 84 {
+                        p.px[i] = BROWN;
+                        same[i] = true;
+                        block[i] = 255;
+                    } else {
+                        let v = (255.0 * (1.0 - ink)).round() as u8;
+                        p.px[i] = [v, v, v, 255];
+                    }
+                }
+            }
+            let points: Vec<(f32, f32, f32)> = (0..=16).map(|k| (80.0 + dx, 30.0 + 10.0 * k as f32, radius)).collect();
+            let r = smart_region_beside(&p.px, p.area(), &points, Target::WhiteAndTransparent, &user_fill(), Some(&block), false, Some(&same), true).expect("fills");
+            let row: String = (60..90).map(|x| if filled(&r, x, 110) { '#' } else { '.' }).collect();
+            eprintln!("r {radius} dx {dx}: {row}");
+            assert!(filled(&r, 82, 110), "r {radius} dx {dx}: under the line's near half: {row}");
+            assert!(!filled(&r, 74, 110) && !filled(&r, 70, 110), "r {radius} dx {dx}: not the paper past the line: {row}");
+        }
+    }
+}
+
+/// User report (2026-12-07, a dark blue flat): a little white hole left between black lines,
+/// with the colour already painted round them, stayed white after brushing over it with the
+/// Smart Fill. The hole fills.
+#[test]
+fn brushing_over_a_small_hole_between_lines_fills_it() {
+    const BLUE: [u8; 4] = [30, 50, 80, 255];
+    let mut fails = Vec::new();
+    // Left of the band: the blue too, another flat on the layer (grey), or paper.
+    for left in 0..3 {
+    for (hw, hh) in [(2usize, 3usize), (3, 5), (5, 8), (8, 12)] {
+        for radius in [6.0f32, 12.0, 20.0] {
+            let mut p = Page::new(200, 200);
+            let mut same = vec![false; p.w * p.h];
+            let mut block = vec![0u8; p.w * p.h];
+            for y in 0..p.h {
+                for x in 0..p.w {
+                    let i = y * p.w + x;
+                    // A black band 24 px across down x = 88..112; the blue on both sides.
+                    if (88..112).contains(&x) {
+                        p.px[i] = [0, 0, 0, 255];
+                    } else if x < 88 && left == 1 {
+                        p.px[i] = [90, 90, 90, 255];
+                        block[i] = 255;
+                    } else if x < 88 && left == 2 {
+                        p.px[i] = PAPER;
+                    } else {
+                        p.px[i] = BLUE;
+                        same[i] = true;
+                        block[i] = 255;
+                    }
+                }
+            }
+            let (hx, hy) = (100 - hw / 2, 100 - hh / 2);
+            for y in hy..hy + hh {
+                for x in hx..hx + hw {
+                    p.px[y * p.w + x] = PAPER;
+                }
+            }
+            let points: Vec<(f32, f32, f32)> = (0..=6).map(|k| (100.0, 85.0 + 5.0 * k as f32, radius)).collect();
+            let r = smart_region_beside(&p.px, p.area(), &points, Target::WhiteAndTransparent, &user_fill(), Some(&block), false, Some(&same), true);
+            let ok = r.as_ref().is_some_and(|r| (hy..hy + hh).all(|y| (hx..hx + hw).all(|x| filled(r, x as i32, y as i32))));
+            if !ok {
+                fails.push(format!("left {left} hole {hw}x{hh} r {radius}: {}", if r.is_some() { "partly" } else { "nothing" }));
+            }
+        }
+    }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// The same with a soft round hole: grey at its rim, as anti-aliased line art leaves one.
+#[test]
+fn brushing_over_a_small_soft_hole_between_lines_fills_it() {
+    const BLUE: [u8; 4] = [30, 50, 80, 255];
+    let mut fails = Vec::new();
+    for rh in [1.0f32, 1.5, 2.5, 4.0, 6.0] {
+        for radius in [6.0f32, 12.0, 20.0] {
+            let mut p = Page::new(200, 200);
+            let mut same = vec![false; p.w * p.h];
+            let mut block = vec![0u8; p.w * p.h];
+            let mut hole = Vec::new();
+            for y in 0..p.h {
+                for x in 0..p.w {
+                    let i = y * p.w + x;
+                    if (88..112).contains(&x) {
+                        let d = (x as f32 - 100.0).hypot(y as f32 - 100.0);
+                        let ink = (d - rh + 0.5).clamp(0.0, 1.0);
+                        let v = (255.0 * (1.0 - ink)).round() as u8;
+                        p.px[i] = [v, v, v, 255];
+                        if v > 0 {
+                            hole.push((x as i32, y as i32, v));
+                        }
+                    } else {
+                        p.px[i] = BLUE;
+                        same[i] = true;
+                        block[i] = 255;
+                    }
+                }
+            }
+            let points: Vec<(f32, f32, f32)> = (0..=6).map(|k| (100.0, 85.0 + 5.0 * k as f32, radius)).collect();
+            let r = smart_region_beside(&p.px, p.area(), &points, Target::WhiteAndTransparent, &user_fill(), Some(&block), false, Some(&same), true);
+            let left: Vec<String> = hole.iter().filter(|(x, y, _)| !r.as_ref().is_some_and(|r| filled(r, *x, *y))).map(|(x, y, v)| format!("({x},{y})={v}")).collect();
+            if !left.is_empty() {
+                fails.push(format!("hole r {rh} brush {radius}: {} of {} left: {}", left.len(), hole.len(), left.join(" ")));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// The user's report again, as the app runs it: the user's Smart Fill settings (Close Gap 4 with
+/// Auto, Area Scaling 2, Fill Loops, tolerance 36, size 70 or smaller), a short scribble, and
+/// the flat's own layer left out of the reference (`fill_tool_cmds` excludes the editing
+/// layer: its blue shows as the paper under it, blocked).
+#[test]
+fn a_scribble_over_a_pinhole_in_solid_ink_fills_it_with_the_users_settings() {
+    let o = FillOptions { tolerance: 36.0, close_gap: 4.0, scale: 2.0, scaling: Scaling::Darkest, anti_alias: true, ..FillOptions::default() };
+    let mut fails = Vec::new();
+    for rh in [1.0f32, 1.5, 2.5, 4.0] {
+        for radius in [8.0f32, 20.0, 35.0] {
+            for loops in [false, true] {
+                let mut p = Page::new(300, 300);
+                let mut same = vec![false; p.w * p.h];
+                let mut block = vec![0u8; p.w * p.h];
+                let mut hole = Vec::new();
+                for y in 0..p.h {
+                    for x in 0..p.w {
+                        let i = y * p.w + x;
+                        // A solid black shape 60 px across round (150, 150); the blue (left out:
+                        // paper, blocked) all round it.
+                        let r = (x as f32 - 150.0).hypot(y as f32 - 150.0);
+                        if r < 30.0 {
+                            let d = (x as f32 - 150.0).hypot(y as f32 - 150.0);
+                            let ink = (d - rh + 0.5).clamp(0.0, 1.0);
+                            let v = (255.0 * (1.0 - ink)).round() as u8;
+                            p.px[i] = [v, v, v, 255];
+                            if v > 128 {
+                                hole.push((x as i32, y as i32));
+                            }
+                        } else {
+                            same[i] = true;
+                            block[i] = 255;
+                        }
+                    }
+                }
+                let pts: Vec<(f32, f32, f32)> =
+                    [(140.0, 140.0), (160.0, 145.0), (142.0, 152.0), (158.0, 158.0), (145.0, 150.0)].iter().map(|&(x, y)| (x, y, radius)).collect();
+                let r = smart_region_beside(&p.px, p.area(), &pts, Target::Transparent, &o, Some(&block), loops, Some(&same), true);
+                let left = hole.iter().filter(|(x, y)| !r.as_ref().is_some_and(|r| filled(r, *x, *y))).count();
+                if left > 0 {
+                    fails.push(format!("hole r {rh} brush {radius} loops {loops}: {left} of {} left{}", hole.len(), if r.is_none() { " (nothing)" } else { "" }));
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
 }

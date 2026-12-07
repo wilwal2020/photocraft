@@ -21,6 +21,37 @@ pub fn vector_targeted(app: &PhotocraftApp, layer: &Layer) -> bool {
     app.ui.vector_mask_target && layer.vector_mask.is_some()
 }
 
+/// The layer is an adjustment whose kind has condensed Properties
+/// (`Preferences::condensed_adjustments`): Properties stays on the adjustment while the mask is
+/// targeted, with the mask's Density and Feather on one line in place of Clip to Layer Below.
+pub fn condensed(app: &PhotocraftApp, layer: &Layer) -> bool {
+    let LayerContent::Adjustment(adj) = &layer.content else { return false };
+    let kind = photocraft_engine::commands::adjustment_kind(adj);
+    app.session.prefs().condensed_adjustments.iter().any(|k| k == kind)
+}
+
+/// Condense (or not) the Properties of every adjustment layer of `kind`.
+pub fn set_condensed(app: &mut PhotocraftApp, kind: &str, on: bool) {
+    app.session.prefs.edit(|p| {
+        p.condensed_adjustments.retain(|k| k != kind);
+        if on {
+            p.condensed_adjustments.push(kind.to_owned());
+        }
+    });
+}
+
+/// A condensed adjustment's mask line: Density and Feather side by side, greyed out while the
+/// layer has no pixel mask.
+pub fn condensed_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
+    let Some(document) = app.session.active().map(|s| s.doc.id.0) else { return };
+    let (density, feather) = layer.mask.as_ref().map_or((1.0, 0.0), |m| (m.density, m.feather));
+    ui.push_id((document, layer.id, "condensed-mask-properties"), |ui| {
+        ui.add_enabled_ui(layer.mask.is_some(), |ui| {
+            sliders(app, ui, Target { layer: layer.id.0, document, command: "layer.layerMask.edit", prefix: "pixel-mask" }, density, feather, true);
+        });
+    });
+}
+
 /// The pixel-mask section: Density, Feather and the Refine row. Pixels stay intact; the two
 /// properties ride on the mask and are applied by the compositor.
 pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
@@ -31,7 +62,7 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             return;
         }
         let (density, feather) = (mask.density, mask.feather);
-        sliders(app, ui, layer.id.0, document, "layer.layerMask.edit", "pixel-mask", density, feather);
+        sliders(app, ui, Target { layer: layer.id.0, document, command: "layer.layerMask.edit", prefix: "pixel-mask" }, density, feather, false);
         refine_row(app, ui);
     });
 }
@@ -45,7 +76,7 @@ pub fn vector_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Lay
             return;
         }
         let (density, feather) = (vm.density, vm.feather);
-        sliders(app, ui, layer.id.0, document, "layer.vectorMask.edit", "vector-mask", density, feather);
+        sliders(app, ui, Target { layer: layer.id.0, document, command: "layer.vectorMask.edit", prefix: "vector-mask" }, density, feather, false);
     });
 }
 
@@ -62,14 +93,23 @@ pub fn shape_properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Laye
             return;
         }
         let (density, feather) = (sh.density, sh.feather);
-        sliders(app, ui, layer.id.0, document, "layer.vectorMask.edit", "shape-mask", density, feather);
+        sliders(app, ui, Target { layer: layer.id.0, document, command: "layer.vectorMask.edit", prefix: "shape-mask" }, density, feather, false);
     });
 }
 
+/// The mask a pair of Density and Feather sliders edits: `command` is the mask's edit command and
+/// `prefix` keys its coalescing.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    layer: u64,
+    document: u64,
+    command: &'a str,
+    prefix: &'a str,
+}
+
 /// Density (%) and Feather (px) sliders writing one undoable edit per drag: the value lives on the
-/// mask, not in its pixels. `command` is the mask's edit command and `prefix` keys its coalescing.
-#[allow(clippy::too_many_arguments)]
-fn sliders(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: u64, document: u64, command: &str, prefix: &str, density: f32, feather: f32) {
+/// mask, not in its pixels. `side_by_side` puts the two on one line (condensed adjustment layers).
+fn sliders(app: &mut PhotocraftApp, ui: &mut egui::Ui, target: Target<'_>, density: f32, feather: f32, side_by_side: bool) {
     // Like brush settings, track pointer presses even on frames without a value change.
     // slider_row also merges numeric scrubbing, whose drag flags are not in its Response.
     let key = ui.scope_id().with("gesture");
@@ -84,13 +124,13 @@ fn sliders(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: u64, document: u64
         g.0
     });
     // Feather's track is curved like Photoshop's, so a few px can be dragged to (#6545).
-    for (field, label, mut value, max, unit, curve) in
-        [("density", tl!("Density"), density * 100.0, 100.0, "%", None), ("feather", tl!("Feather"), feather, 1000.0, "px", Some(3.0))]
-    {
+    let fields = [("density", tl!("Density"), density * 100.0, 100.0, "%", None), ("feather", tl!("Feather"), feather, 1000.0, "px", Some(3.0))];
+    let one = |app: &mut PhotocraftApp, ui: &mut egui::Ui, (field, label, mut value, max, unit, curve): (&str, &str, f32, f32, &str, Option<f32>)| {
         let gestures = widgets::RowGestures { curve, ..Default::default() };
         let response = widgets::slider_row_with(ui, label, &mut value, 0.0..=max, unit, None, gestures);
         response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(value), label));
         if response.changed() {
+            let Target { layer, document, command, prefix } = target;
             let mut params = json!({"document": document, "layer": layer,
                 "coalesce": format!("{prefix}:{document}:{layer}:{field}:{gesture}")});
             params[field] = json!(value);
@@ -104,6 +144,17 @@ fn sliders(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: u64, document: u64
                     g.0 = g.0.wrapping_add(1);
                 });
             }
+        }
+    };
+    if side_by_side {
+        ui.columns(2, |cols| {
+            for (col, f) in cols.iter_mut().zip(fields) {
+                one(app, col, f);
+            }
+        });
+    } else {
+        for f in fields {
+            one(app, ui, f);
         }
     }
 }

@@ -179,7 +179,7 @@ pub(crate) use adjust_params::inject_kind;
 use adjust_params::{adjust_mode, destructive_adjust, doc_mode, new_adjustment};
 pub use adjust_params::{adjustment_from_params, adjustment_kind};
 pub(crate) use adjust_params::{insert_fill_layer, joins_clipping_group};
-pub(crate) use enabled::{always, check_all_unlocked, check_pixels_unlocked, has_paintable, is_mask_target, mask_slot, paint_surface};
+pub(crate) use enabled::{always, check_all_unlocked, check_pixels_unlocked, has_paintable, is_mask_target, is_second_mask_target, mask_slot, paint_surface};
 use enabled::{can_redo, can_undo, has_doc, has_layer, has_pixel_layer, has_pixel_or_channel, has_selection};
 pub use enabled::{fx_mask_index, fx_mask_target};
 pub use layer_params::blend_from_str;
@@ -1436,6 +1436,8 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::select_extra_cmds::specs());
     v.extend(crate::paint_cmds::specs());
     v.extend(crate::fill_tool_cmds::specs());
+    v.extend(crate::line_weight_cmds::specs());
+    v.extend(crate::line_thin_cmds::specs());
     v.extend(crate::mask_transfer_cmds::specs());
     v.extend(crate::extra_cmds::specs());
     v.extend(crate::background_cmds::specs());

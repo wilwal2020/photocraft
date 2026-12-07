@@ -83,11 +83,22 @@ pub(super) fn humanize(key: &str) -> String {
     if key == "brushDragNeedsSelection" {
         return "Move Brushes Only Once Selected".into();
     }
+    // A quick Ctrl and click, or Ctrl still held after Ctrl+Z, paints instead of picking a layer.
+    if key == "ctrlPickDelayMs" {
+        return "Ctrl-Click Picks a Layer After Holding Ctrl (ms)".into();
+    }
     // Performance: presentation without vsync (#1343); like the other graphics settings, it
     // takes effect when the window next opens.
     // File Handling: Photoshop's wording (#8080).
     if key == "doNotAppendCopy" {
         return "Do not append \"copy\" to filename when saving a copy".into();
+    }
+    // User request: which types File › Save As offers, and what Save As suggests after the first save.
+    if key == "saveTypes" {
+        return "Save As File Types".into();
+    }
+    if key == "resaveFormat" {
+        return "Save As on a Saved File".into();
     }
     if key == "pcraftFullComposite" {
         return "Save Full-Size Composite in .pcraft Files".into();
@@ -149,6 +160,68 @@ pub(super) fn choice_label(v: &str) -> String {
         "cpu" => "CPU (no GPU acceleration)".into(),
         v => humanize(v),
     }
+}
+
+/// A Save As on a Saved File choice's label: the type's name, or "Same Type as the File".
+pub(super) fn resave_label(v: &str) -> String {
+    match photocraft_engine::save_types::type_named_by(v) {
+        Some(name) => tl!(name).to_string(),
+        None => tl!("Same Type as the File").to_string(),
+    }
+}
+
+/// How many columns the types the Save As dialog doesn't offer are laid out in.
+const SAVE_TYPES_COLUMNS: usize = 4;
+
+/// Preferences ▸ File Handling › Save As File Types (user request: only a few are used): a row
+/// per type with a checkbox (offered in the Save As dialog) and buttons moving it up or down
+/// among the offered ones, which lead in the dialog's order. Returns the offered names in order:
+/// none when all are offered in the standard order, so types added later are offered too. The
+/// last offered type can't be turned off.
+pub(super) fn save_types_editor(ui: &mut egui::Ui, shown: &[String]) -> Vec<String> {
+    let t = Tokens::get(ui.ctx());
+    let mut rows = photocraft_engine::save_types::all_in_order(shown);
+    let on = rows.iter().filter(|(_, on)| *on).count();
+    let mut swap: Option<(usize, usize)> = None;
+    ui.vertical(|ui| {
+        // The offered types, in the dialog's order, each with its arrows...
+        for (i, (name, shown)) in rows.iter_mut().enumerate().take(on) {
+            ui.horizontal(|ui| {
+                let last = on == 1;
+                ui.add_enabled_ui(!last, |ui| crate::widgets::checkbox(ui, shown, tl!(*name)));
+                let up = ui.add_enabled(i > 0, egui::Button::new("▲").small()).on_hover_text(tl!("Move Up"));
+                if up.clicked() {
+                    swap = Some((i - 1, i));
+                }
+                let down = ui.add_enabled(i + 1 < on, egui::Button::new("▼").small()).on_hover_text(tl!("Move Down"));
+                if down.clicked() {
+                    swap = Some((i, i + 1));
+                }
+            });
+        }
+        // ...then the others, side by side; one turned on joins the end of the list.
+        if on < rows.len() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(tl!("Not offered:")).small().color(t.text_dim));
+            // Set columns: the check boxes don't wrap, and a row as wide as the auto-sized dialog
+            // allowed widened the dialog.
+            egui::Grid::new("prefs-save-types-off").num_columns(SAVE_TYPES_COLUMNS).spacing([14.0, 4.0]).show(ui, |ui| {
+                for (i, (name, shown)) in rows.iter_mut().skip(on).enumerate() {
+                    crate::widgets::checkbox(ui, shown, tl!(*name));
+                    if i % SAVE_TYPES_COLUMNS == SAVE_TYPES_COLUMNS - 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+        }
+        ui.label(RichText::new(tl!("The type a document is suggested as is offered too.")).small().color(t.text_dim));
+    });
+    if let Some((a, b)) = swap {
+        rows.swap(a, b);
+    }
+    let names: Vec<String> = rows.iter().filter(|(_, on)| *on).map(|(n, _)| n.to_string()).collect();
+    let all = photocraft_engine::save_types::SAVE_TYPES;
+    if names.len() == all.len() && names.iter().zip(all).all(|(a, (b, _))| a == b) { Vec::new() } else { names }
 }
 
 /// An editable `#rrggbb` field beside a colour swatch (#668): typing a valid value sets the
@@ -466,6 +539,8 @@ pub(super) fn field_visible(section: &str, obj: &Map<String, Value>, k: &str, qu
         // View › Rulers (⌘R) sets it, as in Photoshop.
         || path == "unitsAndRulers.showRulers"
         || (section == "performance" && matches!(k, "useGpu" | "gpuBackend" | "gpuAdapter" | "renderingMode" | "memoryUsageMb"))
+        // In the Save As group (`save_as_group`).
+        || (section == "fileHandling" && matches!(k, "saveTypes" | "resaveFormat"))
         // The browser presents frames itself: Low-Latency Drawing does nothing there.
         || (cfg!(target_arch = "wasm32") && path == "performance.lowLatencyDrawing")
         || (section == "export" && !export_field_visible(obj, k))
@@ -524,7 +599,39 @@ pub(super) fn section_fields(
         });
     }
     keys.retain(|k| field_visible(section, obj, k, query));
+    // File Handling opens on its Save As group, as Photoshop's opens on File Saving Options.
+    if section == "fileHandling"
+        && obj.contains_key("saveTypes")
+        && (query.is_empty() || ["saveTypes", "resaveFormat"].iter().any(|k| preference_matches(section, k, query)))
+    {
+        save_as_group(ui, obj);
+    }
     egui::Grid::new(("prefs-grid", section)).num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| field_rows(ui, section, obj, keys, lang));
+}
+
+/// File Handling's Save As group (user request): the type Save As suggests for a document that
+/// already has a file, and which types the dialog offers, in what order.
+fn save_as_group(ui: &mut egui::Ui, obj: &mut Map<String, Value>) {
+    pref_group(ui, "Save As", |ui| {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            let label = humanize("resaveFormat");
+            ui.label(RichText::new(tl!(&label)).color(t.text_dim));
+            let opts = prefs::choices("fileHandling.resaveFormat").unwrap_or(&[]);
+            let labels: Vec<String> = opts.iter().map(|o| resave_label(o)).collect();
+            let pairs: Vec<(String, &str)> = opts.iter().map(|o| o.to_string()).zip(labels.iter().map(String::as_str)).collect();
+            let mut cur = obj.get("resaveFormat").and_then(Value::as_str).unwrap_or("same").to_string();
+            crate::widgets::dropdown(ui, "pref-fileHandling.resaveFormat", tl!(&label), &mut cur, &pairs, 200.0);
+            obj.insert("resaveFormat".into(), json!(cur));
+        });
+        ui.label(RichText::new(tl!("A new document is still saved as a PSD first.")).small().color(t.text_dim));
+        ui.add_space(8.0);
+        let label = humanize("saveTypes");
+        ui.label(RichText::new(tl!(&label)).color(t.text_dim));
+        let shown: Vec<String> = obj.get("saveTypes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let next = save_types_editor(ui, &shown);
+        obj.insert("saveTypes".into(), json!(next));
+    });
 }
 
 /// One grid row per setting in `keys` (already filtered by `field_visible`).
@@ -685,5 +792,40 @@ mod tests {
             }
         }
         assert!(preference_matches("tools", "useTabletPressure", "tablet pressure"));
+    }
+
+    /// User request: File Handling › Save As File Types turns types off and moves them up and
+    /// down; all of them in the standard order is stored as none named.
+    #[test]
+    fn the_save_types_editor_turns_types_off_and_orders_them() {
+        use egui_kittest::kittest::Queryable;
+        let step = |shown: Vec<String>, act: &dyn Fn(&egui_kittest::Harness<'_>)| -> Vec<String> {
+            let mut out = shown.clone();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(400.0, 900.0))
+                .with_context_setup(|ctx| crate::PhotocraftApp::setup_context(ctx, crate::theme::ThemeKind::Pro))
+                .build_ui(|ui| {
+                    // Each frame draws from the same `shown`: keep the frame that changed it.
+                    let next = super::save_types_editor(ui, &shown);
+                    if next != shown {
+                        out = next;
+                    }
+                });
+            h.run();
+            act(&h);
+            h.run();
+            drop(h);
+            out
+        };
+        let all: Vec<String> = photocraft_engine::save_types::SAVE_TYPES.iter().map(|(n, _)| n.to_string()).collect();
+        let off = step(Vec::new(), &|h| h.get_by_label("PSB Large Document").click());
+        assert_eq!(off.len(), all.len() - 1);
+        assert!(!off.contains(&"PSB Large Document".to_string()) && off[0] == "PSD Document");
+        let moved = step(off.clone(), &|h| h.query_all_by_label("▲").nth(1).unwrap().click());
+        assert_eq!(&moved[..2], &["PhotoCraft".to_string(), "PSD Document".to_string()]);
+        let back = step(off, &|h| h.get_by_label("PSB Large Document").click());
+        assert_eq!(back.len(), all.len(), "turned on again: last in the list");
+        assert_eq!(back.last().map(String::as_str), Some("PSB Large Document"));
+        assert_eq!(step(all.clone(), &|_| {}), Vec::<String>::new(), "all, in order: none named");
     }
 }

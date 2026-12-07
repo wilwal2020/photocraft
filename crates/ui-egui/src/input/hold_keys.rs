@@ -124,9 +124,72 @@ pub fn cmd_nudges(app: &PhotocraftApp) -> bool {
         && !(selecting && (!app.ui.polygon.is_empty() || app.ui.magnetic.active()))
 }
 
-/// Is ⌘ alone (no other temporary key) making the Move tool now?
-fn cmd_move_held(app: &PhotocraftApp, i: &InputState) -> bool {
-    i.modifiers.command && cmd_moves(app.ui.tool) && app.ui.transform.is_none() && app.ui.text_edit.is_none()
+/// Is ⌘ alone (no other temporary key) making the Move tool now? `ready`: see [`cmd_ready`].
+fn cmd_move_held(app: &PhotocraftApp, i: &InputState, ready: bool) -> bool {
+    ready && i.modifiers.command && cmd_moves(app.ui.tool) && app.ui.transform.is_none() && app.ui.text_edit.is_none()
+}
+
+/// The current ⌘ hold: when it began (egui time, seconds) and whether a key was pressed with it.
+#[derive(Clone, Copy, Debug)]
+struct CmdHold {
+    since: f64,
+    spent: bool,
+}
+
+fn cmd_hold_id() -> egui::Id {
+    egui::Id::unique("hold-keys-cmd-hold")
+}
+
+/// Note this frame's keys for the ⌘ hold before the shortcuts consume them (a ⌘Z used up).
+pub fn note_keys(app: &PhotocraftApp, ctx: &egui::Context) {
+    cmd_ready(app, ctx);
+}
+
+/// ⌘ is held with a tool it would make the Move tool, but not long enough yet or used for a
+/// shortcut: a press now goes to the tool itself.
+pub fn cmd_waiting(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    let held = ctx.input(|i| cmd_move_held(app, i, true));
+    held && !cmd_ready(app, ctx)
+}
+
+/// May ⌘ make the temporary Move tool yet (Preferences › Tools › Ctrl-Click Picks a Layer After
+/// Holding Ctrl)? Only once ⌘ has been held that long, and not for the rest of a hold already
+/// used for a shortcut (⌘Z with the button pressed while ⌘ is still down paints; user report).
+/// Until then a press paints with the tool itself. Safe to call more than once a frame.
+fn cmd_ready(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    let delay = f64::from(app.session.prefs().tools.ctrl_pick_delay_ms.min(2000)) / 1000.0;
+    let (now, held, shortcut) = ctx.input(|i| {
+        let shortcut = i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.command && !is_modifier_key(*key)));
+        (i.time, i.modifiers.command, shortcut)
+    });
+    if !held {
+        ctx.data_mut(|d| d.remove::<CmdHold>(cmd_hold_id()));
+        return false;
+    }
+    let mut hold = ctx.data(|d| d.get_temp::<CmdHold>(cmd_hold_id())).unwrap_or(CmdHold { since: now, spent: false });
+    hold.spent |= shortcut;
+    ctx.data_mut(|d| d.insert_temp(cmd_hold_id(), hold));
+    if delay <= 0.0 {
+        return true;
+    }
+    let waited = now - hold.since;
+    if hold.spent {
+        return false;
+    }
+    if waited < delay {
+        // The Move cursor shows once the wait is over, without the pointer having to move.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay - waited).max(0.0)));
+        return false;
+    }
+    true
+}
+
+/// A modifier key itself: egui 0.37 sends Ctrl, Shift, Alt and the Windows/⌘ key as key presses
+/// of their own (and repeats them while held), which are no shortcut (user report: Ctrl alone
+/// never became the Move tool).
+fn is_modifier_key(key: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
 }
 
 /// The Hand tool's own modifiers (#6434): ⌘ (Ctrl off the Mac) held is Zoom In, ⌥ (with or
@@ -191,6 +254,7 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
         m.alt as u8 + m.shift as u8 + (m.command || m.mac_cmd) as u8 + (m.ctrl && !m.command) as u8
     };
     let mut best: Option<(u8, Temporary, KeyboardShortcut)> = None;
+    let ready = cmd_ready(app, ctx);
     let mut cmd_move = false;
     let mut alt = false;
     let mut hand = None;
@@ -203,7 +267,7 @@ pub fn held_tool(app: &PhotocraftApp, ctx: &egui::Context) -> Option<Temporary> 
                 best = Some((count(&sc), t, sc));
             }
         }
-        cmd_move = cmd_move_held(app, i);
+        cmd_move = cmd_move_held(app, i, ready);
         alt = i.modifiers.alt;
         hand = hand_zoom(app, i);
     });
@@ -248,6 +312,8 @@ fn latch_id() -> egui::Id {
 /// what commits the move).
 pub fn for_frame(app: &PhotocraftApp, ctx: &egui::Context, drawing: bool) -> Option<Temporary> {
     let (down, released) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+    // Every frame, so a shortcut used during a stroke still counts against the ⌘ hold.
+    cmd_ready(app, ctx);
     let latched = ctx.data(|d| d.get_temp::<Option<Temporary>>(latch_id())).flatten();
     let t = if (down || released) && latched.is_some() {
         latched

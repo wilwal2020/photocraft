@@ -459,6 +459,14 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
     })
 }
 
+/// Drop the painting stroke in progress without committing it: nothing it drew stays and History
+/// doesn't hear of it (`spring_tools::take_over_stroke`).
+pub(crate) fn drop_stroke(app: &mut PhotocraftApp) {
+    app.drag = None;
+    app.live_stroke = None;
+    app.session.clear_live_stroke();
+}
+
 /// Cancel uncommitted mixer paint when its document, tool or input context goes away.
 pub(crate) fn cancel_mixer_on_context_change(app: &mut PhotocraftApp, ctx: &egui::Context) -> bool {
     if !app.drag.as_ref().is_some_and(|drag| drag.tool == Tool::MixerBrush) {
@@ -516,6 +524,19 @@ fn path_px(points: &[[f64; 3]], from: usize, to: usize) -> f64 {
         prev = Some(*p);
     }
     len
+}
+
+/// Brings in the Line Weight the live stroke's layers worked out on their thread (a stroke on a
+/// Line Weight layer's second mask, or on its line art) as a step of its own. Whether more is
+/// on the way: the canvas then keeps polling, pen moving or not.
+pub(super) fn poll_live_weight(app: &mut PhotocraftApp) -> bool {
+    let Some(l) = app.live_stroke.as_mut().filter(|l| !l.preview_failed) else { return false };
+    let EngineStroke::Brush(s) = &mut l.stroke else { return false };
+    let r = s.poll_weight();
+    if !r.is_empty() {
+        l.damage.push(r);
+    }
+    s.weight_busy()
 }
 
 /// Whether the live stroke has drag points it hasn't rendered yet (the frame budget left them):
@@ -812,6 +833,11 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
             }
         }
     }
+    // What the live Line Weight showed: the commit makes it again from the finished stroke.
+    let weight_shown = match &l.stroke {
+        EngineStroke::Brush(s) => s.weight_shown(),
+        _ => DRect::EMPTY,
+    };
     let LiveStroke { stroke, doc, key, damage, .. } = l;
     let before = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| st.doc.clone());
     if let EngineStroke::Brush(stroke) = stroke
@@ -831,11 +857,13 @@ pub(super) fn commit_brush_stroke(app: &mut PhotocraftApp, d: &Drag) {
     if let Some(why) = r.get("liveMissed").and_then(serde_json::Value::as_str) {
         log::warn!("stroke drawn again at pen-up in {took:.0} ms: {why}");
     }
-    let after = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| (st.revision, st.doc.clone()));
+    let after = app.session.documents().iter().find(|st| st.doc.id == doc).map(|st| (st.revision, st.doc.clone(), st.derived_damage));
     if r.get("fromLive").and_then(serde_json::Value::as_bool) == Some(true)
-        && let Some((revision, after)) = after
+        && let Some((revision, after, derived)) = after
     {
-        let relayout = before.map_or(DRect::EMPTY, |b| photocraft_compose::relayout_damage(&b, &after));
+        // Line Weight layers that followed the stroke changed at the commit, past what the live
+        // stroke showed (user report: a Line Weight layer's second mask often didn't update).
+        let relayout = before.map_or(DRect::EMPTY, |b| photocraft_compose::relayout_damage(&b, &after)).union(&derived).union(&weight_shown);
         app.committed_stroke = Some(CommittedStroke { doc, revision, key, damage, relayout });
     } else {
         // Rendered again from scratch: the commit's damage rect refreshes the stroke.

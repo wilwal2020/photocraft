@@ -1028,3 +1028,22 @@ fn gradients_export_as_grd_and_import_back() {
     assert!(s.execute("gradient.presets.exportGrd", json!({"groups": ["Nope"]})).is_err());
     assert!(s.execute("gradient.presets.exportGrd", json!({"presets": []})).is_err());
 }
+
+/// Groups reorder: `moveGroup` takes one out and puts it back at `index` (user request: moving
+/// gradients and groups around in the list).
+#[test]
+fn a_gradient_group_moves_to_another_place() {
+    let mut s = Session::new();
+    for name in ["A", "B"] {
+        s.execute("gradient.presets.edit", json!({"action": "newGroup", "name": name})).unwrap();
+    }
+    let names = |s: &Session| s.presets.gradients.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let before = names(&s);
+    let n = before.len();
+    s.execute("gradient.presets.edit", json!({"action": "moveGroup", "group": "B", "index": 0})).unwrap();
+    assert_eq!(names(&s)[0], "B");
+    s.execute("gradient.presets.edit", json!({"action": "moveGroup", "group": "B", "index": 99})).unwrap();
+    assert_eq!(names(&s)[n - 1], "B", "past the end: last");
+    assert_eq!(names(&s).len(), n);
+    assert!(s.execute("gradient.presets.edit", json!({"action": "moveGroup", "group": "Nope", "index": 0})).is_err());
+}

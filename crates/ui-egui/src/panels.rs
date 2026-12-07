@@ -47,6 +47,8 @@ mod layers;
 mod layers_empty_menu;
 pub mod layers_panel_ui;
 pub mod libraries_ui;
+pub(super) mod line_thin_ui;
+pub(super) mod line_weight_ui;
 pub(super) mod mask_props_ui;
 pub mod mask_thumbs_ui;
 mod navigator;
@@ -2100,6 +2102,10 @@ mod clipping_indicator_tests;
 
 #[cfg(test)]
 mod mask_properties_tests;
+#[cfg(test)]
+mod line_weight_ui_tests;
+#[cfg(test)]
+mod line_thin_ui_tests;
 
 #[cfg(test)]
 mod compact_visual_regressions;

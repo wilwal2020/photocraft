@@ -256,6 +256,8 @@ use panels::layer_transfer;
 pub use panels::layer_tree_ui;
 pub use panels::layers_panel_ui;
 pub use panels::libraries_ui;
+use panels::line_thin_ui;
+use panels::line_weight_ui;
 use panels::mask_props_ui;
 pub use panels::mask_thumbs_ui;
 use panels::panel_docking;
@@ -609,10 +611,11 @@ pub struct PhotocraftApp {
     /// A Fill tool click (or Magic Wand click) being dragged on, filling each area it reaches.
     pub(crate) fill_drag: Option<fill_tool_ui::DragFill>,
     /// The left button went down while the Smart Fill brush's right button painted, and filled
-    /// (`fill_tool_ui::chord`): that press is the fill's, not the tool's, until it is let go.
+    /// (`fill_tool_ui::chord`): that press is the fill's, not the tool's, and the right button
+    /// brushes nothing, until both are let go.
     pub(crate) fill_chord: bool,
-    /// A both-buttons fill (`fill_chord`) whose left button is still held: letting go of it with
-    /// the right one still down paints on from there (`fill_tool_ui::chord_release`).
+    /// A both-buttons fill (`fill_chord`) whose left button is still held: its drag fills on
+    /// until it is let go (`fill_tool_ui::chord_release`).
     pub(crate) fill_chord_resume: bool,
     /// The history length and label of the step a both-buttons fill made (`fill_tool_ui::
     /// chord`): a brush that goes on from it without moving joins that step.

@@ -199,12 +199,7 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
                     }
                 }
             }
-            if out.delete_presets {
-                crate::gradient_ui::preset_list::delete_selected(app, ui.ctx(), super::gradient_map::MAP_LIST);
-            }
-            if out.export_presets {
-                crate::gradient_ui::preset_list::export_selected(app, ui.ctx(), super::gradient_map::MAP_LIST);
-            }
+            crate::gradient_ui::preset_list::apply(app, ui.ctx(), super::gradient_map::MAP_LIST, &out.presets);
             out.edit
         }
         _ => editor(ui, kind, &mut values, &cx),

@@ -87,6 +87,7 @@ pub fn choices(path: &str) -> Option<&'static [&'static str]> {
         "historyLog.destination" => LogDestination::NAMES,
         "historyLog.detail" => LogDetail::NAMES,
         "fileHandling.imagePreviews" | "fileHandling.maximizePsdCompatibility" => Ask::NAMES,
+        "fileHandling.resaveFormat" => crate::save_types::RESAVE_CHOICES,
         "export.quickExportFormat" => QuickExportFormat::NAMES,
         "export.quickExportLocation" => ExportLocation::NAMES,
         "export.metadata" => ExportMetadata::NAMES,
@@ -121,6 +122,7 @@ pub fn range(path: &str) -> Option<(f64, f64)> {
         "actions.pauseSeconds" => (1.0, 60.0),
         "fileHandling.recentFileCount" => (0.0, 100.0),
         "tools.nudgeBundlePauseMs" => (100.0, 10_000.0),
+        "tools.ctrlPickDelayMs" => (0.0, 2000.0),
         "fileHandling.rasterizeSvgGroupsDeeperThan" => (0.0, photocraft_doc::MAX_GROUP_DEPTH as f64),
         "interface.notificationDurationSeconds" => (1.0, 120.0),
         "export.jpegQuality" | "export.webpQuality" => (1.0, 100.0),
@@ -300,6 +302,9 @@ pub(super) fn check_value(path: &str, v: &Value) -> std::result::Result<(), Stri
             }
             seen.push(theme);
         }
+    }
+    if path == "fileHandling.saveTypes" {
+        crate::save_types::check(v)?;
     }
     check_custom_theme(path, v)?;
     if matches!(path, "performance.renderingMode" | "performance.memoryUsagePercent") && v.is_null() {

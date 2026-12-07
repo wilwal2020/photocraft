@@ -17,7 +17,7 @@ use photocraft_paint::{
 use photocraft_raster::Surface;
 use serde_json::{Value, json};
 
-use crate::commands::{CommandSpec, has_paintable, is_mask_target, paint_surface};
+use crate::commands::{CommandSpec, has_paintable, is_mask_target, is_second_mask_target, paint_surface};
 use crate::{EngineError, Result, Session};
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
@@ -576,6 +576,8 @@ pub struct LiveStroke {
     /// What the last [`LiveStroke::push`] spent where (user report: 200–800 ms pushes in the app
     /// that a test of the same brush and page doesn't show).
     pub stats: PushStats,
+    /// Line Weight layers the stroke feeds, made again while it is drawn.
+    weight: Option<crate::line_weight_cmds::LiveWeight>,
 }
 
 /// Where a [`LiveStroke::push`] spent its time, in milliseconds, and the dabs it laid.
@@ -707,6 +709,7 @@ impl LiveStroke {
             (0..symmetry.as_ref().map_or(0, |s| s.mirror_count())).map(|_| StrokeRenderer::new(&brush, Some(surf.format()), zoom).with_clip(canvas)).collect();
         let mirror_distinct = vec![false; mirrors.len()];
         let pre = surf.clone();
+        let weight = crate::line_weight_cmds::LiveWeight::new(&doc, layer, is_second_mask_target(p));
         let mut live = Self {
             doc: std::sync::Arc::new(doc),
             seed,
@@ -727,6 +730,7 @@ impl LiveStroke {
             points: Vec::new(),
             base,
             stats: PushStats::default(),
+            weight,
         };
         live.push(&pts)?;
         Ok(live)
@@ -746,6 +750,22 @@ impl LiveStroke {
             surface: surf.clone(),
             bounds,
         })
+    }
+
+    /// Brings in the Line Weight the stroke's layers worked out since the last call (or push),
+    /// and starts on what was painted since. Returns where the document changed.
+    pub fn poll_weight(&mut self) -> Rect {
+        self.weight.as_mut().map_or(Rect::EMPTY, |w| w.step(&mut self.doc))
+    }
+
+    /// Line Weight is still being worked out for the stroke: poll again soon.
+    pub fn weight_busy(&self) -> bool {
+        self.weight.as_ref().is_some_and(crate::line_weight_cmds::LiveWeight::busy)
+    }
+
+    /// Everything the live Line Weight changed in the document so far.
+    pub fn weight_shown(&self) -> Rect {
+        self.weight.as_ref().map_or(Rect::EMPTY, crate::line_weight_cmds::LiveWeight::shown)
     }
 
     /// Everything the stroke has touched so far.
@@ -841,6 +861,10 @@ impl LiveStroke {
         if let Some(table) = crate::mode_cmds::paint_color_table(&self.doc, &self.params) {
             let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.layer, &self.params)?;
             crate::mode_cmds::keep_in_color_table(&table, &self.pre, surf, dmg);
+        }
+        if let Some(w) = &mut self.weight {
+            w.note(dmg);
+            return Ok(dmg.union(&w.step(&mut self.doc)));
         }
         Ok(dmg)
     }

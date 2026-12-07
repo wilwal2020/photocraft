@@ -627,6 +627,7 @@ impl Ex<'_> {
                 Err(e) => self.warnings.push(format!("frame metadata could not be written: {e}")),
             }
         }
+        self.line_weight_block(l, &mut raw);
         crate::comps_map::artboard_block(&self.guides, l, &mut raw);
         if let Some((comps, last)) = &self.comps {
             // Ids are assigned to every layer before emitting.
@@ -635,6 +636,25 @@ impl Ex<'_> {
         }
         self.layer_xmp_block(l, &mut raw);
         regenerated.into_iter().chain(raw).map(|(k, d)| TaggedBlock::new(k, d)).collect()
+    }
+
+    /// The layer's Line Weight (Line Thinning) settings as a `pcLw` (`pcLt`) block, the line art
+    /// named by its PSD id (ids are assigned to every layer before emitting).
+    fn line_weight_block(&mut self, l: &Layer, raw: &mut Vec<([u8; 4], Vec<u8>)>) {
+        use crate::line_weight_psd::{KEY, THIN_KEY, encode};
+        raw.retain(|(k, _)| *k != KEY && *k != THIN_KEY);
+        if let Some(s) = l.line_weight.as_deref() {
+            match self.layer_ids.get(&s.source).and_then(|&src| encode(s, src)) {
+                Some(data) => raw.push((KEY, data)),
+                None => self.warnings.push(format!("layer \"{}\": its Line Weight settings could not be written", l.name)),
+            }
+        }
+        if let Some(s) = l.line_thin.as_deref() {
+            match self.layer_ids.get(&s.source).and_then(|&src| encode(s, src)) {
+                Some(data) => raw.push((THIN_KEY, data)),
+                None => self.warnings.push(format!("layer \"{}\": its Line Thinning settings could not be written", l.name)),
+            }
+        }
     }
 
     /// Writes the layer's XMP packet into its `shmd` block (created when it has none). Import

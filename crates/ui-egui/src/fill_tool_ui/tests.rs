@@ -280,6 +280,36 @@ fn the_wand_closes_gaps_and_drags_on_like_the_fill() {
     assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1);
 }
 
+/// User report: with Close Gap off, the wand could not be dragged on to go on selecting. Off, the
+/// drag adds the like areas it reaches as well, as one step.
+#[test]
+fn the_wand_drags_on_with_close_gap_off() {
+    let (mut app, _colour) = inked();
+    let lines = app.session.active().unwrap().doc.walk().into_iter().find(|(_, _, l)| l.name == "Lines").map(|(_, _, l)| l.id).unwrap();
+    app.session
+        .edit("close", |doc, _| {
+            doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(18, 5, 21, 6), &[0.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.ui.tool = Tool::MagicWand;
+    app.ui.tool_options.anti_alias = false;
+    app.ui.tool_options.sample_all.magic_wand = true;
+    app.ui.tool_options.wand_fill.close_gap = 0.0;
+    let none = egui::Modifiers::NONE;
+    let sel = |app: &PhotocraftApp, x, y| app.session.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0));
+    let steps = app.session.active().unwrap().history.past_len();
+    tool_event(&mut app, ToolEvent::Down { x: 20.0, y: 20.0, pressure: 1.0 }, none);
+    assert!(sel(&app, 20, 20) > 0.5 && sel(&app, 1, 1) < 0.5, "selected on the press, the closed box held");
+    for x in [16.0, 10.0, 5.0, 2.0] {
+        tool_event(&mut app, ToolEvent::Move { x, y: 20.0, pressure: 1.0 }, none);
+    }
+    tool_event(&mut app, ToolEvent::Up { x: 2.0, y: 20.0 }, none);
+    assert!(sel(&app, 20, 20) > 0.5 && sel(&app, 1, 1) > 0.5, "the drag added the outside");
+    assert!(sel(&app, 5, 20) < 0.5, "not the line it crossed");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1, "one undo step");
+}
+
 /// User report: with a layer mask shown on its own (⌥-click), the fill still sampled the other
 /// layers with All Layers on. In that view the Fill tool and the Paint Bucket see the mask, as on
 /// screen: a click in an all-white mask fills all of it, past the lines of the layer below.
@@ -382,6 +412,13 @@ fn the_smart_fill_brush_starts_from_the_clicks_settings() {
     app.ui.tool_options.fill_tool.current_mut().tolerance = 50.0;
     assert_eq!(params(&app)["tolerance"], 50.0);
     assert_eq!(app.ui.tool_options.fill_tool.click.tolerance, 33.0);
+    // Auto Close Gap: on unless turned off, and settings saved before it load with it on.
+    assert_eq!(params(&app)["autoGap"], true);
+    app.ui.tool_options.fill_tool.current_mut().auto_gap = false;
+    assert_eq!(params(&app)["autoGap"], false);
+    let mut old = serde_json::to_value(FillSettings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("autoGap");
+    assert!(serde_json::from_value::<FillSettings>(old).unwrap().auto_gap);
     let back: FillToolOptions = serde_json::from_value(serde_json::to_value(&app.ui.tool_options.fill_tool).unwrap()).unwrap();
     assert_eq!(back, app.ui.tool_options.fill_tool);
 }
@@ -563,10 +600,10 @@ fn undo(h: &mut ChordHarness) {
 }
 
 /// Both buttons (user request): the left button pressed while the Smart Fill brush's right
-/// button paints fills the area there as the normal fill does, and the brush goes on painting.
-/// The press lands on the stroke and the fill goes through it to the lines (user report: it
-/// stopped at the end of the brush). One undo takes back the fill and the stroke it cut short
-/// (user report: three undos before it undid); the stroke after it is its own step.
+/// button paints fills the area there as the normal fill does. The press lands on the stroke and
+/// the fill goes through it to the lines (user report: it stopped at the end of the brush). What
+/// the right button brushed in that stroke goes, and holding it on brushes nothing (user request,
+/// 2026-12-07: the left click means a fill was meant). One step, one undo.
 #[test]
 fn the_left_button_pressed_while_the_right_paints_fills() {
     use egui::{Event, PointerButton, vec2};
@@ -582,25 +619,31 @@ fn the_left_button_pressed_while_the_right_paints_fills() {
     assert!(h.state().drag.as_ref().is_some_and(|d| d.tool == Tool::Brush), "the right button paints");
     let at = c + vec2(8.0, 0.0);
     press(&mut h, PointerButton::Primary, at, true);
+    assert!(h.state().drag.is_none(), "the stroke so far is dropped");
     press(&mut h, PointerButton::Primary, at, false);
-    assert!(h.state().drag.as_ref().is_some_and(|d| d.tool == Tool::Brush), "and goes on painting");
-    for k in 5..=7 {
+    for k in 5..=12 {
         h.event(Event::PointerMoved(c + vec2(2.0 * k as f32, 0.0)));
         h.run_steps(1);
+        assert!(h.state().drag.is_none(), "the right button held on brushes nothing");
     }
-    press(&mut h, PointerButton::Secondary, c + vec2(14.0, 0.0), false);
+    press(&mut h, PointerButton::Secondary, c + vec2(24.0, 0.0), false);
     h.run_steps(2);
     assert!(h.state().drag.is_none());
     assert_eq!(alpha(h.state(), colour, 8, 8), 1.0, "the box filled, not only the stroke under the pointer");
     assert_eq!(alpha(h.state(), colour, 2, 2), 0.0, "not past its lines");
-    assert_eq!(past(&h), n + 2, "the fill with the stroke it cut short, and the stroke after it");
+    assert_eq!(past(&h), n + 1, "the fill alone");
     undo(&mut h);
-    assert_eq!(alpha(h.state(), colour, 8, 8), 1.0, "the stroke after the fill went first");
-    assert_eq!(past(&h), n + 1);
-    undo(&mut h);
-    assert_eq!(alpha(h.state(), colour, 8, 8), 0.0, "then the fill");
-    assert_eq!(alpha(h.state(), colour, 10, 20), 0.0, "and the stroke before it, together");
+    assert_eq!(alpha(h.state(), colour, 8, 8), 0.0, "one undo takes it back");
+    assert_eq!(alpha(h.state(), colour, 10, 20), 0.0, "and nothing of the stroke is left");
     assert_eq!(past(&h), n);
+    // The right button pressed again paints as before.
+    press(&mut h, PointerButton::Secondary, c, true);
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(c + vec2(2.0 * k as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert!(h.state().drag.as_ref().is_some_and(|d| d.tool == Tool::Brush), "a new right press paints");
+    press(&mut h, PointerButton::Secondary, c + vec2(8.0, 0.0), false);
 }
 
 /// A right press held still has no stroke yet: the left press fills all the same (user report:
@@ -681,8 +724,8 @@ fn a_right_button_stroke_starts_where_it_was_pressed() {
 /// Both buttons held after their fill, a drag fills on as the Fill tool's drag does: each like
 /// area it reaches fills too (user request: "continuing to drag the cursor should do the same as
 /// the fill tool where it continues to fill new areas, now it just uses the brush"). Nothing is
-/// brushed meanwhile; letting go of the left button with the right still down paints on. The fill,
-/// its drag and the stroke it cut short are one undo step.
+/// brushed meanwhile, nor once the left button is let go with the right still down. The fill and
+/// its drag are one undo step.
 #[test]
 fn a_drag_with_both_buttons_fills_on_like_the_fill_tool() {
     use egui::{Event, PointerButton, vec2};
@@ -709,11 +752,15 @@ fn a_drag_with_both_buttons_fills_on_like_the_fill_tool() {
     assert_eq!(alpha(h.state(), colour, 38, 38), 1.0, "all of it");
     let end = at - vec2(29.0, 0.0);
     press(&mut h, PointerButton::Primary, end, false);
-    assert!(h.state().drag.as_ref().is_some_and(|d| d.tool == Tool::Brush), "the left button let go, the brush paints on");
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(end + vec2(0.0, 2.0 * k as f32)));
+        h.run_steps(1);
+    }
+    assert!(h.state().drag.is_none(), "the left button let go, the right held on brushes nothing");
     press(&mut h, PointerButton::Secondary, end, false);
     h.run_steps(2);
     assert!(h.state().drag.is_none());
-    assert_eq!(past(&h), n + 1, "the fills, the stroke they cut short and the still dab after them: one step");
+    assert_eq!(past(&h), n + 1, "the fills: one step");
     undo(&mut h);
     for (x, y) in [(8, 30), (2, 2), (38, 38), (30, 18)] {
         assert_eq!(alpha(h.state(), colour, x, y), 0.0, "one undo takes it all back, at ({x}, {y})");

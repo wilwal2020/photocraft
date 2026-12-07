@@ -16,6 +16,7 @@ pub mod comps;
 pub mod effects;
 pub mod frame;
 pub mod import_conversion;
+pub mod line_weight;
 pub mod mode;
 pub mod pattern;
 pub mod slices;
@@ -38,6 +39,7 @@ pub use effects::{
     Gradient, GradientStyle, Satin, Shadow, StrokeFx, StrokePosition,
 };
 pub use frame::Frame;
+pub use line_weight::{LineThin, LineWeight, WeightSide};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
 pub use pattern::Pattern;
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
@@ -736,6 +738,14 @@ pub struct Layer {
     /// A reference layer, as in Clip Studio Paint: the line art the Fill tool reads when its
     /// Reference is Reference Layers. Saved in `.pcraft`; PSD has no place for it.
     pub reference: bool,
+    /// A Line Weight layer's settings (a Solid Color fill whose mask is made from the line art
+    /// layer they name). Saved in `.pcraft`; a PSD keeps the fill and its mask. Boxed: most
+    /// layers have none.
+    pub line_weight: Option<Box<LineWeight>>,
+    /// A Line Thinning layer's settings (a Solid Color fill clipped to the line art layer they
+    /// name, erasing what its mask holds of it). Saved in `.pcraft`; a PSD keeps the fill and its
+    /// mask in the line art's colour, which shows the lines unthinned. Boxed like `line_weight`.
+    pub line_thin: Option<Box<LineThin>>,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -748,6 +758,23 @@ impl Layer {
     /// Background: use [`Document::background`] / [`Document::is_background`] to identify it.
     pub fn has_background_traits(&self) -> bool {
         self.locks.transparency && self.locks.position && !self.clipped && matches!(self.content, LayerContent::Raster(_))
+    }
+
+    /// A Line Weight or Line Thinning layer: its mask is made from the line art it names.
+    pub fn is_line_work(&self) -> bool {
+        self.line_weight.is_some() || self.line_thin.is_some()
+    }
+
+    /// The line art layer a Line Weight or Line Thinning layer is made from.
+    pub fn line_source(&self) -> Option<LayerId> {
+        self.line_weight.as_ref().map(|s| s.source).or_else(|| self.line_thin.as_ref().map(|s| s.source))
+    }
+
+    /// The second pixel mask where it is drawn as a mask: switched on, and not on a Line Weight
+    /// or Line Thinning layer (there it says how much is added or taken, which the layer's own
+    /// mask already holds, so soft masking eases the effect off instead of fading it).
+    pub fn drawn_second_mask(&self) -> Option<&LayerMask> {
+        self.second_mask.as_ref().filter(|m| m.enabled && !self.is_line_work())
     }
 
     /// The layer mask, or with `second` the second pixel mask.
@@ -813,6 +840,8 @@ impl Layer {
             advanced: AdvancedBlending::default(),
             video: None,
             reference: false,
+            line_weight: None,
+            line_thin: None,
             xmp: None,
         }
     }
@@ -854,10 +883,12 @@ impl Layer {
             _ => None,
         }
     }
-    /// Deep copy with fresh ids (for Duplicate Layer).
+    /// Deep copy with fresh ids (for Duplicate Layer). Line Weight and Line Thinning inside a
+    /// copied group follow the copy of their line art ([`relink_line_art`]).
     pub fn duplicate(&self) -> Layer {
         let mut l = self.clone();
         l.reassign_ids();
+        relink_line_art(&[self], std::slice::from_mut(&mut l));
         l
     }
     fn reassign_ids(&mut self) {
@@ -869,6 +900,54 @@ impl Layer {
             }
         }
     }
+}
+
+/// Pairs each of `originals`' layers (groups' children too) with its copy in `copy`, the same
+/// shape, into `map` (original id → copy id).
+pub fn copied_ids(original: &Layer, copy: &Layer, map: &mut std::collections::HashMap<LayerId, LayerId>) {
+    // An explicit stack: documents can nest deeply.
+    let mut stack = vec![(original, copy)];
+    while let Some((o, c)) = stack.pop() {
+        map.insert(o.id, c.id);
+        if let (Some(oc), Some(cc)) = (o.children(), c.children())
+            && oc.len() == cc.len()
+        {
+            stack.extend(oc.iter().zip(cc));
+        }
+    }
+}
+
+/// Points each Line Weight and Line Thinning layer in `layers` (groups' children too) whose line
+/// art is in `map` at its copy.
+pub fn relink_line_art_in(layers: &mut [Layer], map: &std::collections::HashMap<LayerId, LayerId>) {
+    let mut stack: Vec<&mut Layer> = layers.iter_mut().collect();
+    while let Some(l) = stack.pop() {
+        if let Some(s) = l.line_weight.as_deref_mut()
+            && let Some(&to) = map.get(&s.source)
+        {
+            s.source = to;
+        }
+        if let Some(s) = l.line_thin.as_deref_mut()
+            && let Some(&to) = map.get(&s.source)
+        {
+            s.source = to;
+        }
+        if let Some(ch) = l.children_mut() {
+            stack.extend(ch.iter_mut());
+        }
+    }
+}
+
+/// After copying `originals` to `copies` (in order, the same shape): a Line Weight or Line
+/// Thinning layer copied with its line art is linked to the copy of it, not the original (user
+/// report: copied with its line art into another document, the weight still named the original
+/// line art, there not at all, and its settings couldn't be saved).
+pub fn relink_line_art(originals: &[&Layer], copies: &mut [Layer]) {
+    let mut map = std::collections::HashMap::new();
+    for (o, c) in originals.iter().zip(copies.iter()) {
+        copied_ids(o, c, &mut map);
+    }
+    relink_line_art_in(copies, &map);
 }
 
 /// Ruler guides in document pixels. f64 like the rest of the view geometry: a guide placed in

@@ -83,41 +83,10 @@ fn open_filters() -> Vec<(&'static str, Vec<String>)> {
         .collect()
 }
 
-/// File › Save As formats: (filter name, extensions). PSD, PSB and PhotoCraft's own format, which
-/// keep the most of a document, then the rest by name, so a long list stays easy to search. The
-/// filter matching the suggested name's extension comes first, so a .pcraft document saves as
-/// .pcraft by default and everything else keeps defaulting to PSD. The PSD type takes `.psb` too:
-/// Windows adds the selected type's extension to a name whose extension isn't one of the type's,
-/// so `art.psb` typed under the PSD type would come back as `art.psb.psd`.
-const SAVE_FILTERS: &[(&str, &[&str])] = &[
-    ("PSD Document", &["psd", "psb"]),
-    ("PSB Large Document", &["psb"]),
-    ("PhotoCraft", &["pcraft"]),
-    ("Amiga IFF", &["iff"]),
-    ("BMP", &["bmp", "dib"]),
-    ("Cineon", &["cin"]),
-    // Game and 3D textures; DDS Options asks for the compression and mipmaps (#1327).
-    ("DDS", &["dds"]),
-    ("DPX", &["dpx"]),
-    ("FITS", &["fits", "fit"]),
-    ("GIF", &["gif"]),
-    // BMP and GIF are also in Photoshop's Save As list; ICO is PhotoCraft's own (#4357): up to
-    // 256×256, with alpha.
-    ("ICO", &["ico"]),
-    ("JPEG", &["jpg", "jpeg"]),
-    ("JPEG XL", &["jxl"]),
-    // The encoder picks P5, P6, P7 or PFM from the image, not from the name, so only the neutral
-    // .pnm is offered: a .pbm or .pgm name would hold pixmap data (CodeRabbit on #9775).
-    ("Netpbm", &["pnm"]),
-    ("OpenEXR", &["exr"]),
-    ("OpenRaster", &["ora"]),
-    ("PDF", &["pdf"]),
-    ("PNG", &["png"]),
-    ("Radiance HDR", &["hdr"]),
-    ("Targa", &["tga"]),
-    ("TIFF", &["tif", "tiff"]),
-    ("WebP", &["webp"]),
-];
+/// File › Save As formats: (filter name, extensions), as `photocraft_engine::save_types` lists
+/// them. The filter matching the suggested name's extension comes first, so a .pcraft document
+/// saves as .pcraft by default and everything else keeps defaulting to PSD.
+const SAVE_FILTERS: &[(&str, &[&str])] = photocraft_engine::save_types::SAVE_TYPES;
 
 /// Non-document files the shell saves (Swatches panel exports): offered alone, so the dialog
 /// never swaps their extension for a document format's.
@@ -133,7 +102,9 @@ fn netpbm_as_pnm(suggested: &str) -> String {
 }
 
 /// Lists the save dialog's file types with the `suggested` type first (added if unlisted), so the dialog keeps that extension instead of .psd.
-fn save_filters(suggested: &str) -> Vec<(String, Vec<String>)> {
+/// `types` (Preferences ▸ File Handling › Save As File Types) picks which others are listed and
+/// in what order; empty lists them all.
+fn save_filters(suggested: &str, types: &[String]) -> Vec<(String, Vec<String>)> {
     let ext = Path::new(suggested).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     // A Netpbm subtype's name (an opened .pgm) starts on the Netpbm type as .pnm: the encoder picks
     // the subtype from the image, so the old name could describe other data (CodeRabbit on #9775).
@@ -141,11 +112,22 @@ fn save_filters(suggested: &str) -> Vec<(String, Vec<String>)> {
     if let Some((name, exts)) = OTHER_SAVE_FILTERS.iter().find(|(_, exts)| exts.contains(&ext.as_str())) {
         return vec![(name.to_string(), exts.iter().map(|e| e.to_string()).collect())];
     }
-    let mut v: Vec<(String, Vec<String>)> = SAVE_FILTERS.iter().map(|(name, exts)| (name.to_string(), exts.iter().map(|e| e.to_string()).collect())).collect();
+    let all: Vec<(String, Vec<String>)> = SAVE_FILTERS.iter().map(|(name, exts)| (name.to_string(), exts.iter().map(|e| e.to_string()).collect())).collect();
     // The type the extension is first for (`.psb` starts on PSB, not on PSD's second extension),
-    // else any type that lists it.
-    let own = v.iter().position(|(_, exts)| exts.first() == Some(&ext));
-    match own.or_else(|| v.iter().position(|(_, exts)| exts.contains(&ext))) {
+    // else any type that lists it; offered even when the user's list leaves it out.
+    let own = all.iter().position(|(_, exts)| exts.first() == Some(&ext)).or_else(|| all.iter().position(|(_, exts)| exts.contains(&ext)));
+    let mut v: Vec<(String, Vec<String>)> = photocraft_engine::save_types::shown_types(types)
+        .into_iter()
+        .map(|(name, exts)| (name.to_string(), exts.iter().map(|e| e.to_string()).collect()))
+        .collect();
+    if let Some(i) = own
+        && let Some(t) = all.get(i)
+        && !v.iter().any(|(name, _)| *name == t.0)
+    {
+        v.push(t.clone());
+    }
+    let own = own.and_then(|i| all.get(i)).and_then(|t| v.iter().position(|(name, _)| *name == t.0));
+    match own {
         Some(i) => {
             let (name, mut exts) = v.remove(i);
             // Windows adds the first type's first extension to a bare name: `cat.jpeg` stays
@@ -255,9 +237,9 @@ fn show_file_dialog(request: FileDialogRequest, parent: Option<&eframe::Frame>, 
             let picked = dialog.pick_folder();
             Box::pin(async move { picked.await.map(|folder| answer_one(folder.path(), true, FileDialogAnswer::FolderTo)) })
         }
-        FileDialogRequest::Save { suggested } => {
+        FileDialogRequest::Save { suggested, types } => {
             let suggested = netpbm_as_pnm(&suggested);
-            let filters = save_filters(&suggested);
+            let filters = save_filters(&suggested, &types);
             let name = dialog_file_name(&suggested, cfg!(windows));
             let dir = Path::new(&suggested).parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
             for (name, exts) in &filters {

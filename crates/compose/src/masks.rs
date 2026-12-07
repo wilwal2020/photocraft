@@ -185,9 +185,15 @@ fn key(layer: &Layer, canvas: Rect) -> u64 {
 pub use photocraft_vector::feather::feather_sigma;
 use photocraft_vector::feather::gaussian;
 
-/// Whether `layer` has an enabled second pixel mask (rendered through [`combined_mask`]).
+/// Whether `layer` has a second pixel mask drawn as a mask (rendered through [`combined_mask`];
+/// see [`Layer::drawn_second_mask`]).
 pub fn has_second_mask(layer: &Layer) -> bool {
-    layer.second_mask.as_ref().is_some_and(|m| m.enabled)
+    layer.drawn_second_mask().is_some()
+}
+
+/// The pixel masks drawn: the layer mask and the second one, those switched on.
+fn drawn_pixel_masks(layer: &Layer) -> Vec<&photocraft_doc::LayerMask> {
+    layer.mask.iter().filter(|m| m.enabled).chain(layer.drawn_second_mask()).collect()
 }
 
 /// Whether `layer` has an enabled mask with a feather (rendered through [`combined_mask`]).
@@ -232,7 +238,7 @@ fn products() -> &'static Mutex<HashMap<u64, Product>> {
 /// [`build_mask`] for unfeathered pixel masks only (no vector mask): their effective values
 /// multiplied, per tile, reusing the previous build's tile wherever no source tile changed.
 fn product_by_tiles(layer: &Layer, canvas: Rect) -> Surface {
-    let pixels: Vec<&photocraft_doc::LayerMask> = [&layer.mask, &layer.second_mask].into_iter().flatten().filter(|m| m.enabled).collect();
+    let pixels = drawn_pixel_masks(layer);
     let eff = |m: &photocraft_doc::LayerMask| 1.0 - m.density * (1.0 - m.surface.default_pixel().first().copied().unwrap_or(1.0));
     let default: f32 = pixels.iter().map(|m| eff(m)).product();
     let settings: Vec<(u32, u32)> = pixels.iter().map(|m| (m.density.to_bits(), eff(m).to_bits())).collect();
@@ -288,7 +294,7 @@ fn product_by_tiles(layer: &Layer, canvas: Rect) -> Surface {
 fn build_mask(layer: &Layer, canvas: Rect) -> Surface {
     let vm = layer.vector_mask.as_ref().filter(|v| v.enabled);
     // The pixel masks (the layer mask and the second one), each with its density and feather.
-    let pixels: Vec<&photocraft_doc::LayerMask> = [&layer.mask, &layer.second_mask].into_iter().flatten().filter(|m| m.enabled).collect();
+    let pixels = drawn_pixel_masks(layer);
     let sv = vm.map_or(0.0, |v| feather_sigma(v.feather));
     let compiled = vm.map(photocraft_vector::CompiledVectorMask::new);
     // Far outside the path the vector mask is constant.

@@ -555,6 +555,33 @@ fn the_magic_wand_closes_gaps_like_the_fill() {
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
 }
 
+/// User report: with Close Gap off, dragging the wand did not go on selecting. The plain wand
+/// takes a drag too: each further area like the first that it reaches is added, once.
+#[test]
+fn the_plain_wand_drags_on_too() {
+    let (mut s, lines, _colour) = inked(8);
+    // Close the box's gap, so the inside and the outside are two areas.
+    s.edit("close", |doc, _| {
+        doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(18, 5, 21, 6), &[0.0, 0.0, 0.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let sel = |s: &Session, x: i32, y: i32| s.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0));
+    let wand = |s: &mut Session, x: i32, y: i32| {
+        s.execute("select.magicWand", json!({"x": x, "y": y, "sampleAllLayers": true, "antiAlias": false, "gesture": "p", "coalesce": "p", "mode": "add"})).unwrap()
+    };
+    let steps = s.active().unwrap().history.past_len();
+    wand(&mut s, 20, 20);
+    assert!(sel(&s, 20, 20) > 0.5 && sel(&s, 2, 2) < 0.5, "the click takes the inside only");
+    assert_eq!(wand(&mut s, 25, 25)["added"], false, "already selected by this drag");
+    assert_eq!(wand(&mut s, 5, 12)["added"], false, "a line is unlike the white the drag started on");
+    assert!(sel(&s, 5, 12) < 0.5, "the line stays out");
+    wand(&mut s, 2, 2);
+    assert!(sel(&s, 20, 20) > 0.5 && sel(&s, 2, 2) > 0.5, "the drag added the outside");
+    assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "one undo step for the drag");
+    assert!(s.execute("select.magicWand", json!({"x": 1, "y": 1, "gesture": 5})).is_err());
+}
+
 /// User report: on the colour layer under Multiply line art (Refer All), clicking a purple flat
 /// with orange only recoloured its edges. The whole flat takes the new colour, with or without
 /// the editing layer blocking, Close Gap and Area Scaling.
@@ -623,4 +650,78 @@ fn a_real_page_click_engine_timings() {
         let b = region.map(|r| r.bbox).unwrap_or(Rect::EMPTY);
         eprintln!("{k:2} {}x{}: region {find:5.0} ms, the whole click {whole:5.0} ms", b.width(), b.height());
     }
+}
+
+/// User report (2026-12-07): line art in a Multiply group with a patch of opaque white on it (a
+/// layer masked off, white showing through) looks like paper, and a click fills over it, but the
+/// Smart Fill brush (and Enclose and Fill), which leave the paper out, met the white as a solid
+/// thing and left it unfilled. Paint that doesn't show over the paper is see-through to them.
+#[test]
+fn white_in_a_multiply_group_is_paper_to_the_smart_fill_brush() {
+    for grouped in [true, false] {
+        let (mut s, lines, colour) = inked(8);
+        s.edit("white patch", |doc, _| {
+            doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(12, 12, 24, 24), &[1.0, 1.0, 1.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+        if grouped {
+            s.execute("layer.select", json!({"layer": lines.0, "mode": "replace"})).unwrap();
+            s.execute("layer.groupLayers", json!({"name": "Ink"})).unwrap();
+            let group = s.active().unwrap().active_layer.unwrap();
+            assert_ne!(group, lines);
+            s.edit("multiply", |doc, _| {
+                doc.layer_mut(group).unwrap().blend = BlendMode::Multiply;
+                Ok(())
+            })
+            .unwrap();
+            s.execute("layer.select", json!({"layer": colour.0, "mode": "replace"})).unwrap();
+        } else {
+            s.edit("multiply", |doc, _| {
+                doc.layer_mut(lines).unwrap().blend = BlendMode::Multiply;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+        assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+        for (x, y) in [(8, 8), (18, 18), (13, 22), (30, 30)] {
+            assert!(is_red(rgba(&s, colour, x, y)), "grouped {grouped}: ({x}, {y})");
+        }
+        assert_eq!(rgba(&s, colour, 1, 20)[3], 0.0, "grouped {grouped}: not past the lines");
+        // The lines themselves still stop it: black over white and over black alike.
+        let lasso = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "lasso": [[2, 2], [38, 2], [38, 38], [2, 38]]});
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.execute(FILL_ID, lasso).unwrap()["filled"], true);
+        assert!(is_red(rgba(&s, colour, 18, 18)) && rgba(&s, colour, 1, 1)[3] == 0.0, "grouped {grouped}: Enclose and Fill");
+    }
+}
+
+/// User report (2026-12-07, testfill.psd): line art on its own near-white paper (an upscaled
+/// layer, 229–254, in a Normal group) is paper to the Smart Fill brush, as to a click; a pale
+/// flat beside it is not.
+#[test]
+fn near_white_paper_on_the_line_layer_is_paper_to_the_smart_fill_brush() {
+    let (mut s, lines, colour) = inked(8);
+    s.edit("paper", |doc, _| {
+        let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+        surf.fill_rect(Rect::new(6, 6, 34, 34), &[0.92, 0.92, 0.9, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "tolerance": 36, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    for (x, y) in [(8, 8), (20, 20), (30, 30)] {
+        assert!(is_red(rgba(&s, colour, x, y)), "({x}, {y})");
+    }
+    // A pale flat on the line layer stays a thing of its own.
+    s.execute("edit.undo", json!({})).unwrap();
+    s.edit("pale flat", |doc, _| {
+        doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(6, 6, 34, 34), &[1.0, 0.8, 0.7, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let lasso = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "tolerance": 36, "color": RED, "lasso": [[2, 2], [38, 2], [38, 38], [2, 38]]});
+    s.execute(FILL_ID, lasso).unwrap();
+    assert!(!is_red(rgba(&s, colour, 20, 20)), "the pale flat is not paper");
 }

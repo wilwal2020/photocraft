@@ -82,6 +82,27 @@ pub fn pressed(app: &mut PhotocraftApp, letter: char, before: Tool, plain: bool,
     app.ui.spring = (before.key() != letter).then(|| Spring { previous: before, tool, keys: vec![letter], since: now, used: false, released: false });
 }
 
+/// How soon (seconds) after a painting stroke's press a held Zoom or Hand letter still takes the
+/// press over.
+pub const TAKEOVER_SECS: f64 = 0.3;
+
+/// A Zoom or Hand letter was just pressed while a painting stroke is under way. A stroke begun
+/// less than [`TAKEOVER_SECS`] ago is dropped and the held tool gets the press, as if the key had
+/// come first: a pen button set to the key reaches the app a moment after the tip when both go
+/// down together, and the stroke painted a dot or a short line under the zoom (user report).
+/// An older stroke was meant: it stays, as before.
+pub fn take_over_stroke(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let held = app.ui.spring.as_ref().is_some_and(|s| !s.released && s.tool == app.ui.tool);
+    if !held || !crate::canvas_tool_menu::is_view_tool(app.ui.tool) || !app.drag.as_ref().is_some_and(|d| crate::canvas::strokes_live(d.tool)) {
+        return;
+    }
+    let (start, now) = ctx.input(|i| (i.pointer.press_start_time(), i.time));
+    if start.is_some_and(|t| now - t <= TAKEOVER_SECS) {
+        crate::canvas::drop_stroke(app);
+        note_canvas_press(app);
+    }
+}
+
 /// The canvas was pressed: a held letter's tool becomes temporary.
 pub fn note_canvas_press(app: &mut PhotocraftApp) {
     if let Some(s) = app.ui.spring.as_mut().filter(|s| !s.released) {

@@ -1,4 +1,4 @@
-use super::{CornerRadius, Layer, LayerContent, LayerId, PhotocraftApp, Rect, RichText, Sense, Stroke, Tokens, empty, icons, json, pos2, theme, vec2, widgets};
+use super::{CornerRadius, Layer, LayerContent, PhotocraftApp, Rect, RichText, Sense, Stroke, Tokens, empty, icons, json, pos2, theme, vec2, widgets};
 
 // ----------------------------------------------------------------------------- properties
 
@@ -83,11 +83,16 @@ pub fn properties_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj: &photocraft_doc::Adjustment) {
+fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer, adj: &photocraft_doc::Adjustment) {
+    let id = layer.id;
+    let condensed = crate::mask_props_ui::condensed(app, layer);
     // Keep the scope reachable before tall editors and within a compact dock (#5231).
     // Adjustment layers affect the stack by default; clipping limits them to their base. Shading
-    // leaves it out (user request, 2026-11-29): Layer › Create Clipping Mask still clips it.
-    if !matches!(adj, photocraft_doc::Adjustment::Shading(_))
+    // leaves it out (user request, 2026-11-29): Layer › Create Clipping Mask still clips it. A
+    // condensed kind has its mask's Density and Feather there instead (user request).
+    if condensed {
+        crate::mask_props_ui::condensed_row(app, ui, layer);
+    } else if !matches!(adj, photocraft_doc::Adjustment::Shading(_))
         && let Some(mut clip) = app.session.active().and_then(|s| s.doc.layer(id).map(|l| l.clipped))
         && widgets::toggle(ui, &mut clip, tl!("Clip to layer below")).changed()
     {
@@ -100,6 +105,15 @@ fn adjustment_controls(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, 
         && widgets::toggle(ui, &mut vis, tl!("Adjustment visible")).changed()
     {
         let _ = app.run("layer.setProps", json!({"layer": id.0, "visible": vis}));
+    }
+    let mut on = condensed;
+    if widgets::toggle(ui, &mut on, tl!("Condensed panel"))
+        .on_hover_text(tl!(
+            "For every layer of this adjustment: the mask's Density and Feather take Clip to layer below's place, and Properties stays on the adjustment while its mask is targeted."
+        ))
+        .changed()
+    {
+        crate::mask_props_ui::set_condensed(app, photocraft_engine::commands::adjustment_kind(adj), on);
     }
     ui.add_space(6.0);
     if widgets::secondary_button(ui, tl!("Reset to defaults"), ui.available_width()).clicked() {
@@ -164,6 +178,7 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let doc = st.doc.clone();
     if let Some(layer) = st.active_layer.and_then(|id| doc.layer(id))
         && crate::mask_props_ui::targeted(app, layer)
+        && !crate::mask_props_ui::condensed(app, layer)
     {
         crate::props_layout::header(ui, layer);
         if layer.frame.is_some() {
@@ -201,8 +216,15 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         widgets::hairline(ui);
         ui.add_space(6.0);
     }
+    // A Line Weight layer's settings come first: they are what the layer is.
+    if layer.line_weight.is_some() {
+        crate::line_weight_ui::properties(app, ui, layer);
+    }
+    if layer.line_thin.is_some() {
+        crate::line_thin_ui::properties(app, ui, layer);
+    }
     if let LayerContent::Adjustment(adj) = &layer.content {
-        adjustment_controls(app, ui, id, adj);
+        adjustment_controls(app, ui, layer, adj);
     } else if layer.artboard().is_some() {
         crate::artboard_ui::properties(app, ui, layer);
     } else if layer.frame.is_some() {
@@ -365,5 +387,96 @@ mod tests {
             h.state_mut().run("edit.undo", json!({})).unwrap();
             assert!((value(&h) - 1.0).abs() < 1e-6, "{key}: one undo reverts the whole drag");
         }
+    }
+
+    fn adjustment_harness(kinds: &[&str]) -> egui_kittest::Harness<'static, PhotocraftApp> {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 200, "height": 120})).unwrap();
+        for kind in kinds {
+            app.run(&format!("layer.newAdjustmentLayer.{kind}"), json!({})).unwrap();
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(320.0, 900.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if ui.ctx().cumulative_pass_nr() == 0 {
+                    PhotocraftApp::setup_context(ui.ctx(), crate::theme::ThemeKind::ALL[0]);
+                    return;
+                }
+                properties_body(app, ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h
+    }
+
+    /// Target the active layer's mask, as a click on its thumbnail does.
+    fn target_mask(h: &mut egui_kittest::Harness<'static, PhotocraftApp>) {
+        let app = h.state_mut();
+        app.ui.mask_target = true;
+        app.ui.vector_mask_target = false;
+        app.ui.properties_layer = None;
+        h.run_steps(3);
+    }
+
+    fn slider_rect(h: &egui_kittest::Harness<'static, PhotocraftApp>, name: &str) -> Option<Rect> {
+        h.query_all_by_role(Role::Slider).find(|n| n.accesskit_node().label().as_deref() == Some(name)).map(|n| n.rect())
+    }
+
+    fn mask_density(h: &egui_kittest::Harness<'static, PhotocraftApp>) -> f32 {
+        let st = h.state().session.active().unwrap();
+        st.doc.layer(st.active_layer.unwrap()).unwrap().mask.as_ref().unwrap().density
+    }
+
+    /// User request: a condensed adjustment kind keeps its own Properties while its mask is
+    /// targeted, with the mask's Density and Feather on one line where Clip to Layer Below was.
+    #[test]
+    fn a_condensed_adjustment_keeps_its_properties_with_the_mask_targeted() {
+        let mut h = adjustment_harness(&["curves"]);
+        assert!(h.state().session.active().unwrap().doc.layer(h.state().session.active().unwrap().active_layer.unwrap()).unwrap().mask.is_some());
+        assert!(h.query_by_label("Clip to layer below").is_some());
+        assert!(slider_rect(&h, "Density").is_none(), "no mask settings on the adjustment's own Properties yet");
+        target_mask(&mut h);
+        assert!(h.query_by_label("Condensed panel").is_none(), "the mask's own Properties");
+        assert!(slider_rect(&h, "Density").is_some());
+
+        h.state_mut().ui.mask_target = false;
+        h.run_steps(2);
+        h.get_by_label("Condensed panel").click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.prefs().condensed_adjustments, vec!["curves".to_string()]);
+        assert!(h.query_by_label("Clip to layer below").is_none(), "Density and Feather take its place");
+        target_mask(&mut h);
+        assert!(h.query_by_label("Condensed panel").is_some(), "still the adjustment's Properties on the mask");
+        let (d, f) = (slider_rect(&h, "Density").expect("Density"), slider_rect(&h, "Feather").expect("Feather"));
+        assert!((d.center().y - f.center().y).abs() < 1.0 && d.right() < f.left(), "one line: {d:?} {f:?}");
+
+        // The slider edits the mask: a click near the left of Density's track lowers it.
+        assert!((mask_density(&h) - 1.0).abs() < 1e-6);
+        let at = egui::pos2(d.left() + d.width() * 0.25, d.center().y);
+        h.hover_at(at);
+        h.run_steps(1);
+        h.drag_at(at);
+        h.run_steps(1);
+        h.drop_at(at);
+        h.run_steps(3);
+        assert!(mask_density(&h) < 0.6, "density {}", mask_density(&h));
+    }
+
+    /// The choice is per kind: every Curves layer is condensed, a Levels layer is not.
+    #[test]
+    fn condensing_follows_the_adjustment_kind() {
+        let mut h = adjustment_harness(&["curves", "levels", "curves"]);
+        crate::mask_props_ui::set_condensed(h.state_mut(), "curves", true);
+        target_mask(&mut h);
+        assert!(slider_rect(&h, "Feather").is_some() && h.query_by_label("Condensed panel").is_some(), "the second Curves layer");
+        let layers: Vec<_> = h.state().session.active().unwrap().doc.layers.iter().map(|l| l.id).collect();
+        h.state_mut().session.active_mut().unwrap().active_layer = Some(layers[2]);
+        target_mask(&mut h);
+        assert!(h.query_by_label("Condensed panel").is_none(), "Levels shows its mask's Properties");
+        crate::mask_props_ui::set_condensed(h.state_mut(), "curves", false);
+        h.state_mut().session.active_mut().unwrap().active_layer = Some(layers[1]);
+        target_mask(&mut h);
+        assert!(h.query_by_label("Condensed panel").is_none());
+        assert!(h.state().session.prefs().condensed_adjustments.is_empty());
     }
 }

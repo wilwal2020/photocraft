@@ -94,3 +94,89 @@ fn live_tools_paint_the_interpolated_camera_during_zoom_animation() {
         assert!(((max - min) - 64.0 * shown).abs() < 0.01, "{tool:?}: image must use the animated camera, width {} at zoom {shown}", max - min);
     }
 }
+
+/// Painting a Line Weight layer's second mask: the weight under the stroke thins on the canvas
+/// while the stroke is drawn (its thread's result comes in as a step of the live stroke), and the
+/// commit, which reuses the shown pixels, redraws every pixel of weight that changed (user
+/// report: the second mask often didn't update after a stroke, and should while it is drawn).
+#[test]
+fn painting_a_line_weight_layer_s_second_mask_updates_the_weight_while_drawn_and_after() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200, "background": "white"})).unwrap();
+    app.run("layer.new.layer", json!({"name": "Lines"})).unwrap();
+    let lines = app.session.active().unwrap().active_layer.unwrap();
+    app.session
+        .edit("ink", |doc, _| {
+            let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+            surf.fill_rect(photocraft_geom::Rect::new(20, 98, 180, 102), &[0.0, 0.0, 0.0, 1.0]);
+            surf.fill_rect(photocraft_geom::Rect::new(98, 100, 102, 180), &[0.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    let r = app.run(photocraft_engine::line_weight_cmds::NEW_ID, json!({"straight": 1.0})).unwrap();
+    let weight = photocraft_doc::LayerId(r["layer"].as_u64().unwrap());
+    app.run(photocraft_engine::second_mask_cmds::ADD, json!({"layer": weight.0})).unwrap();
+    app.run("tools.setColors", json!({"foreground": "#000000"})).unwrap();
+    app.run("tools.setBrush", json!({"brush": {"size": 5, "hardness": 1.0, "smoothing": {"amount": 0.0}}})).unwrap();
+    app.ui.tool = Tool::Brush;
+    app.ui.mask_target = true;
+    app.ui.second_mask_target = true;
+    assert_eq!(paint_target(&app), json!("secondMask"));
+    let before = app.session.active().unwrap().doc.layer(weight).unwrap().mask.clone().unwrap();
+    app.sync_views();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 640.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if !ui.ctx().fonts(|fonts| fonts.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            egui::CentralPanel::default().show(ui, |ui| document_area(app, ui));
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, Default::default());
+    h.run_steps(3);
+    // Black hides: targeting a mask may have set the colours.
+    h.state_mut().run("tools.setColors", json!({"foreground": "#000000"})).unwrap();
+    h.run_steps(1);
+    // The bar's left part, in screen points.
+    let xf = ViewXform::active(h.state()).unwrap();
+    let (a, b) = (xf.to_screen(30.5, 100.5), xf.to_screen(70.5, 100.5));
+    h.input_mut().events.push(egui::Event::PointerMoved(a));
+    h.input_mut().events.push(egui::Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
+    for k in 1..=8 {
+        h.input_mut().events.push(egui::Event::PointerMoved(a + (b - a) * (k as f32 / 8.0)));
+        h.run_steps(1);
+    }
+    let near = |m: &photocraft_doc::LayerMask| (40..=60).flat_map(|x| (102..=108).map(move |y| (x, y))).map(|(x, y)| m.surface.sample_channel(x, y, 0)).sum::<f32>();
+    let full = near(&before);
+    // The pen held still: the weight comes in as its thread finishes.
+    let start = std::time::Instant::now();
+    let live_weight = |h: &egui_kittest::Harness<'_, PhotocraftApp>| {
+        let live = h.state().live_stroke.as_ref().expect("still painting");
+        near(&live.stroke.doc().layer(weight).unwrap().mask.clone().unwrap())
+    };
+    while live_weight(&h) > full * 0.2 && start.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    assert!(live_weight(&h) < full * 0.2, "thinned while drawn: {full} → {}", live_weight(&h));
+    // The canvas shows the step that brought it in.
+    let key = h.state().live_stroke.as_ref().unwrap().display_key();
+    let doc = h.state().live_stroke.as_ref().unwrap().stroke.doc().clone();
+    let (_, display) = canvas_display(h.state_mut(), &doc, None);
+    assert_eq!(h.state().canvases.values().next().unwrap().tex_preview_key, key ^ display, "the canvas shows the live weight");
+    h.input_mut().events.push(egui::Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
+    let app = h.state();
+    let c = app.committed_stroke.as_ref().expect("release reuses the shown pixels");
+    let after = app.session.active().unwrap().doc.layer(weight).unwrap().mask.clone().unwrap();
+    assert!(near(&after) < full * 0.2, "thinned at the commit");
+    for y in 0..200 {
+        for x in 0..200 {
+            if (before.surface.sample_channel(x, y, 0) - after.surface.sample_channel(x, y, 0)).abs() > 0.002 {
+                assert!(c.relayout.contains(x, y), "weight changed at ({x}, {y}) outside the redraw {:?}", c.relayout);
+            }
+        }
+    }
+}

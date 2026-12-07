@@ -114,3 +114,29 @@ fn static_sampled_flips_and_unmeasured_projection_keep_their_existing_transform(
         assert_eq!(raster(&context, &dab), raster(&context, &expected), "projection-on remains the existing local flip");
     }
 }
+
+/// User report (2026-12-06): brushes whose Angle Control is Direction, with Flip X or Flip Y
+/// Jitter, laid half their dabs across the stroke. A flip mirrors the tip's own angle; the turn
+/// toward the stroke's direction comes after it, so every dab still follows the stroke.
+#[test]
+fn flipped_dabs_still_follow_the_stroke_direction() {
+    for (x, y) in [(true, false), (false, true), (true, true)] {
+        let mut brush = brush(x, y, 3);
+        brush.angle = 0.0;
+        brush.shape_dynamics.angle.control = crate::Control::Direction;
+        let context = BrushContext::new(&brush);
+        let mut builder = DabBuilder::new(&brush);
+        let mut dabs = Vec::new();
+        let point = StrokePoint::new(64.0, 64.0, 1.0);
+        for step in 0..64 {
+            builder.build(&StepInput { point, direction: 30f32.to_radians(), initial_direction: 0.0, step }, &mut dabs);
+        }
+        assert!(dabs.iter().any(|d| d.flip_x || d.flip_y) && dabs.iter().any(|d| !d.flip_x && !d.flip_y), "some dabs flip ({x}, {y})");
+        let first = orientation(&context, &dabs[0]);
+        assert!((first.abs() - 30.0).abs() < 2.0, "the tip turns with the stroke: {first}");
+        for dab in &dabs {
+            let angle = orientation(&context, dab);
+            assert!((angle - first).abs() < 2.0, "flip ({}, {}) turned the dab to {angle}, the stroke runs at {first}", dab.flip_x, dab.flip_y);
+        }
+    }
+}

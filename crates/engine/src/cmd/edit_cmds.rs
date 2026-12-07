@@ -585,6 +585,9 @@ pub(crate) fn insert_layers(s: &mut Session, layers: &Document, dx: i32, dy: i32
     for l in &mut copies.layers {
         *l = l.duplicate();
     }
+    // Line Weight and Line Thinning pasted with their line art follow its copy.
+    let originals: Vec<&Layer> = layers.layers.iter().collect();
+    photocraft_doc::relink_line_art(&originals, &mut copies.layers);
     crate::layer_copy_cmds::adapt_copies(s, &mut copies, &d.doc)?;
     crate::layer_copy_cmds::translate_copies(&mut copies, &d.doc, dx, dy);
     let patterns: Vec<_> = copies.patterns.iter().filter(|pat| !d.doc.patterns.iter().any(|q| q.id == pat.id)).cloned().collect();

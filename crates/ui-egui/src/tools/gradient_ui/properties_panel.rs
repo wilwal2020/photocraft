@@ -156,9 +156,10 @@ fn numeric_row(ui: &mut egui::Ui, id: &str, name: &str, current: f32, range: std
 
 /// The gradient presets as Photoshop's picker lists them ([`super::preset_list`]): a click selects
 /// one (`gradient.presets.select`), which also puts it on the selected gradient fill layer. Beside
-/// the list, as in Photoshop, the settings menu (New Gradient Preset…, Delete Selected, Import
-/// Gradients…, Export Selected Gradients…), New Gradient Preset (named in a popup; the selected
-/// gradient fill layer's gradient, else the tool's, into the selected group) and Delete Selected.
+/// the list, as in Photoshop, the settings menu (New Gradient Preset…, New Group, Delete Selected,
+/// Import Gradients…, Export Selected Gradients…), New Gradient Preset (named in a popup; the
+/// selected gradient fill layer's gradient, else the tool's, into the selected group), New Group
+/// (the selected gradients go in it; named in place) and Delete Selected.
 pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     const SALT: &str = "picker";
     let colors = (app.session.tools.foreground, app.session.tools.background);
@@ -169,7 +170,10 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let any = !super::preset_list::selection(ui.ctx(), SALT).is_empty();
     let mut plus = None;
     ui.horizontal_top(|ui| {
-        let size = vec2((ui.available_width() - 30.0).max(60.0), ui.available_height());
+        // Leave the button column its full width (buttons and the gap before them): leaving it
+        // less made the resizable window grow to fit, every frame (user report, 2026-12-06).
+        let side = 24.0 + ui.spacing().item_spacing.x;
+        let size = vec2((ui.available_width() - side).max(60.0), ui.available_height());
         ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
             // The window's height is the user's: the presets take all of it.
             egui::ScrollArea::vertical().id_salt("gradient-presets").auto_shrink([false, false]).show(ui, |ui| {
@@ -182,6 +186,10 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             egui::Popup::menu(&gear).show(|ui| {
                 if ui.button(tl!("New Gradient Preset…")).clicked() {
                     name_new = true;
+                    ui.close();
+                }
+                if ui.button(tl!("New Group")).clicked() {
+                    list.new_group = true;
                     ui.close();
                 }
                 if ui.add_enabled(any, egui::Button::new(tl!("Delete Selected"))).clicked() {
@@ -199,6 +207,7 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
             });
             plus = Some(icons::button(ui, "square-plus", 24.0, false, tl!("New Gradient Preset")));
+            list.new_group |= icons::button(ui, "folder-plus", 24.0, false, tl!("New Group")).clicked();
             ui.add_enabled_ui(any, |ui| {
                 let trash = icons::button(ui, "trash", 24.0, false, tl!("Delete Selected"));
                 trash.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tl!("Delete Selected")));
@@ -219,12 +228,7 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.status = e;
         app.ui.status_error = true;
     }
-    if list.delete {
-        super::preset_list::delete_selected(app, ui.ctx(), SALT);
-    }
-    if list.export {
-        super::preset_list::export_selected(app, ui.ctx(), SALT);
-    }
+    super::preset_list::apply(app, ui.ctx(), SALT, &list);
     if import {
         crate::preset_files_ui::import_gradients_dialog(app);
     }
@@ -412,6 +416,130 @@ mod tests {
         h.run_steps(3);
     }
 
+    /// User request (2026-12-07): new gradient groups. New Group makes one with the selected
+    /// gradients in it, named in place; Rename Group… renames one; Move to Group moves the
+    /// selected gradients. None of it goes in the document's history.
+    #[test]
+    fn new_group_takes_the_selected_gradients_and_is_named_in_place() {
+        let mut app = app();
+        app.session.presets.gradients.truncate(1);
+        let first: Vec<String> = app.session.presets.gradients[0].items.iter().take(2).map(|i| i.name.clone()).collect();
+        let mut h = Harness::builder().with_size(vec2(700.0, 700.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                super::super::editor_window(app, &ctx);
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, theme::ThemeKind::ProMedium);
+        h.state_mut().ui.panels.gradient_editor = true;
+        h.state_mut().gradient.editor = EditorMode::Presets;
+        h.run_steps(3);
+        // Two gradients selected, the second with Ctrl.
+        h.get_by_label(&first[0]).click();
+        h.run_steps(2);
+        h.get_by_label(&first[1]).click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(2);
+        // (A click on a gradient puts it on the selected gradient layer: a history step.)
+        let past = h.state().session.active().unwrap().history.past_len();
+        h.get_by_label("New Group").click();
+        h.run_steps(3);
+        let groups = |h: &Harness<'_, PhotocraftApp>| h.state().session.presets.gradients.iter().map(|g| (g.name.clone(), g.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let g = groups(&h);
+        assert_eq!(g.len(), 2, "{g:?}");
+        assert_eq!(g[1].1, first, "the selected gradients moved in: {g:?}");
+        assert!(!g[0].1.contains(&first[0]));
+        // Named in place: type and Enter.
+        assert_eq!(super::super::preset_list::renaming(&h.ctx, "picker").as_deref(), Some(g[1].0.as_str()));
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.event(egui::Event::Text("Skies".into()));
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(groups(&h)[1].0, "Skies", "{:?}", groups(&h));
+        // Renamed again from its right-click menu.
+        h.get_by_label("Skies").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Rename Group…").click();
+        h.run_steps(2);
+        assert_eq!(super::super::preset_list::renaming(&h.ctx, "picker").as_deref(), Some("Skies"));
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert_eq!(super::super::preset_list::renaming(&h.ctx, "picker"), None);
+        assert_eq!(groups(&h)[1].0, "Skies", "Escape keeps the name");
+        assert_eq!(h.state().session.active().unwrap().history.past_len(), past, "groups are not document history");
+        // Move to Group from a gradient's right-click menu.
+        h.get_by_label(&first[0]).click();
+        h.run_steps(2);
+        h.get_by_label(&first[0]).click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Move to Group").hover();
+        h.run_steps(3);
+        let home = g[0].0.clone();
+        h.query_all_by_label(&home).last().unwrap().click();
+        h.run_steps(3);
+        let g = groups(&h);
+        assert!(g[0].1.contains(&first[0]) && g[1].1 == [first[1].clone()], "{g:?}");
+    }
+
+    /// User request (2026-12-07): with a gradient clicked the arrow keys step to the next one and
+    /// use it (and don't nudge the layer); gradients drag to another place, and groups too,
+    /// without dragging the window.
+    #[test]
+    fn arrow_keys_step_through_the_gradients_and_dragging_reorders_them() {
+        let mut app = app();
+        app.session.presets.gradients.truncate(1);
+        let names = |h: &Harness<'_, PhotocraftApp>| h.state().session.presets.gradients[0].items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let mut h = Harness::builder().with_size(vec2(700.0, 700.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                super::super::editor_window(app, &ctx);
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, theme::ThemeKind::ProMedium);
+        h.state_mut().ui.panels.gradient_editor = true;
+        h.state_mut().gradient.editor = EditorMode::Presets;
+        h.run_steps(3);
+        let first = names(&h);
+        h.get_by_label(&first[0]).click();
+        h.run_steps(2);
+        let selected = |h: &Harness<'_, PhotocraftApp>| super::super::preset_list::selection(&h.ctx, "picker").presets;
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(2);
+        assert_eq!(selected(&h), vec![(h.state().session.presets.gradients[0].name.clone(), first[1].clone())], "Right: the next one");
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowLeft);
+        h.run_steps(2);
+        assert_eq!(selected(&h)[0].1, first[1], "Left: back one");
+        let below = first.iter().position(|n| h.get_by_label(n).rect().top() > h.get_by_label(&first[1]).rect().bottom());
+        if let Some(below) = below {
+            h.key_press(egui::Key::ArrowDown);
+            h.run_steps(2);
+            let row: Vec<&String> = first.iter().filter(|n| (h.get_by_label(n).rect().top() - h.get_by_label(&first[below]).rect().top()).abs() < 1.0).collect();
+            assert!(row.contains(&&selected(&h)[0].1), "Down: the row below");
+        }
+        // Drag the first gradient onto the right half of the third.
+        let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor")));
+        let (a, b) = (h.get_by_label(&first[0]).rect(), h.get_by_label(&first[2]).rect());
+        let to = egui::pos2(b.right() - 3.0, b.center().y);
+        h.event(egui::Event::PointerMoved(a.center()));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: a.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        for k in 1..=8 {
+            h.event(egui::Event::PointerMoved(a.center() + (to - a.center()) * (k as f32 / 8.0)));
+            h.run_steps(1);
+        }
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+        let now = names(&h);
+        assert_eq!(&now[..3], &[first[1].clone(), first[2].clone(), first[0].clone()], "{now:?}");
+        assert!(window.is_some());
+        assert_eq!(h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor"))), window, "the window stays put");
+    }
+
     /// User request: the Gradient Editor imports gradients. Import… asks for a .grd file and its
     /// gradients show as a new group in the editor, which stays open; nothing goes in the history.
     #[test]
@@ -479,7 +607,7 @@ mod tests {
             Ok(())
         }));
         app.services.file_dialog = Some(Box::new(|request, _, reply| {
-            assert!(matches!(request, crate::FileDialogRequest::Save { ref suggested } if suggested.ends_with("Blues.grd")), "{request:?}");
+            assert!(matches!(request, crate::FileDialogRequest::Save { ref suggested, .. } if suggested.ends_with("Blues.grd")), "{request:?}");
             reply.send(Some(crate::FileDialogAnswer::SaveTo("/out/Blues.grd".into())));
         }));
         let mut h = Harness::builder().with_size(vec2(700.0, 900.0)).build_ui_state(

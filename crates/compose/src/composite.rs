@@ -635,6 +635,18 @@ pub(crate) fn texture_ctx<'a>(layer: &Layer, region: Rect, cx: &Ctx<'a>) -> effe
     effects::TextureCtx { rect: region, patterns: cx.patterns.source(), anchor: layer.effects.reference.unwrap_or((f64::from(sb.x0), f64::from(sb.y0))) }
 }
 
+/// A Line Thinning layer clipped to its line art: its masks say how much of the clipping group's
+/// ink goes, times its opacity (its fill colour is what Photoshop, which knows nothing of it,
+/// shows instead: the line art's own colour). No mask, nothing taken yet.
+fn erase_atop(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
+    let Some(mv) = mask_vals(layer, base.rect, cx) else { return };
+    let k = layer.opacity.clamp(0.0, 1.0);
+    for (p, m) in base.px.iter_mut().zip(&mv) {
+        p[3] *= 1.0 - (m * k).clamp(0.0, 1.0);
+    }
+    recycle_mask(Some(mv));
+}
+
 /// Composite `layer` onto `base` restricted to the base's alpha (clipping mask semantics),
 /// honouring its channel restrictions and Blend If.
 pub(crate) fn composite_atop(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
@@ -660,6 +672,10 @@ pub(crate) fn composite_atop(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
 
 fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
     let rect = base.rect;
+    if layer.line_thin.is_some() {
+        erase_atop(layer, base, cx);
+        return;
+    }
     if let LayerContent::Adjustment(adj) = &layer.content {
         let mut adjusted = base.clone();
         let mv = mask_vals(layer, rect, cx);

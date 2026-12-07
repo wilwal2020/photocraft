@@ -507,10 +507,10 @@ pub(crate) fn shape_sources(layer: &Layer) -> (Option<&Surface>, Option<&Surface
     (content, mask)
 }
 
-/// The enabled second pixel mask's surface, the shape's third source: the shape
+/// The drawn second pixel mask's surface, the shape's third source: the shape
 /// (`compose::layer_shape`) comes through it too, so its tiles are watched like the others.
 pub(crate) fn second_mask_source(layer: &Layer) -> Option<&Surface> {
-    layer.second_mask.as_ref().filter(|m| m.enabled).map(|m| &m.surface)
+    layer.drawn_second_mask().map(|m| &m.surface)
 }
 
 /// Everything a non-group layer's shape depends on except tile contents and position.

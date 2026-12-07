@@ -1087,10 +1087,12 @@ pub(crate) fn group_depth(file: &PsdFile) -> usize {
 /// Most pixel bytes the smart-filter `FEid` sources may keep decoded across one import.
 const MAX_UNFILTERED_BYTES: u64 = 1 << 30;
 
-const LAYER_INFO_KEYS: [&[u8; 4]; 50] = [
+const LAYER_INFO_KEYS: [&[u8; 4]; 51] = [
     b"luni", b"lyid", b"lnsr", b"lsct", b"lsdk", b"lspf", b"lclr", b"iOpa", b"clbl", b"infx", b"knko", b"tsly", b"lmgm", b"vmgm", b"brst", b"shmd", b"fxrp",
     b"lfx2", b"lfxs", b"lmfx", b"lrFX", b"lyvr", b"sn2P", b"cust", b"CgEd", b"vmsk", b"vsms", b"vogk", b"vowv", b"vstk", b"vscg", b"artb", b"artd", b"abdd",
     b"FMsk", b"PxSc", b"PxSD", b"cinf", b"ffxi", b"shpa", b"anFX", b"SoCo", b"GdFl", b"PtFl", b"TySh", b"tySh", b"SoLd", b"SoLE", b"PlLd", b"plLd",
+    // PhotoCraft's Line Weight settings, on a fill layer (not an adjustment of its own).
+    b"pcLw",
 ];
 
 /// The key of an adjustment layer whose type no mapper knows (#6575), e.g. Photoshop 4's
@@ -1612,6 +1614,8 @@ fn finish_import(mut doc: Document, mut cx: Ctx<'_>, ctl: &photocraft_raster::In
     cx.warnings.extend(crate::text_styles_map::import(&mut doc));
     // PhotoCraft's second masks (`PCm2` blocks).
     crate::second_mask_psd::after_import(&mut doc, &mut cx.warnings);
+    // PhotoCraft's Line Weight settings (`pcLw` blocks), linked by PSD layer id.
+    crate::line_weight_psd::after_import(&mut doc, &mut cx.warnings);
     // Helper layers (second and effect masks) and Lock Selection in the XMP.
     crate::psd_roundtrip::after_import(&mut doc, &mut cx.warnings);
     if ctl.cancelled() {

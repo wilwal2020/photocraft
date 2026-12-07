@@ -25,6 +25,8 @@ use photocraft_geom::Rect;
 
 /// The share of an area closed off near the stroke that painting it fills it whole.
 pub(super) const SMART_COVER: f32 = 0.5;
+/// The same for an area only the brush's rim went over (its centre never entered it).
+pub(super) const SMART_COVER_RIM: f32 = 0.9;
 
 /// How far past an area's lines the brush's centre must go, as a share of its radius, for the
 /// stroke's painted part there to fill: painted into, not spilled into. The rim of a stroke along
@@ -72,13 +74,19 @@ pub fn smart_region_blocked(
     block: Option<&[u8]>,
     loops: bool,
 ) -> Option<Region> {
-    smart_region_beside(img, area, points, target, o, block, loops, None)
+    smart_region_beside(img, area, points, target, o, block, loops, None, false)
 }
 
 /// [`smart_region_blocked`], with `same` (over `area`, like `img`) the editing layer's paint
 /// already of the fill's colour: the ink between it and the fill counts as inside the colour and
 /// fills under ([`cover_ink_between`]), as the ink between two parts of the fill does. A line
 /// between two strokes' fills, each on one side only, kept the old colour (user report).
+///
+/// With `auto_gap` (Auto Close Gap), a stroke whose fill ends at the brush's edge in open paper
+/// (an area that leaked through a gap and went on past the stroke) is tried again with Close Gap
+/// a little wider, and the first that closes the area off to its lines is kept: the stroke shows
+/// what was meant to fill (user request: a hat leaking at a gap of 3 px filled the stroke's shape
+/// and its spill; at 4 it filled the hat to its lines).
 #[allow(clippy::too_many_arguments)]
 pub fn smart_region_beside(
     img: &[[u8; 4]],
@@ -89,6 +97,7 @@ pub fn smart_region_beside(
     block: Option<&[u8]>,
     loops: bool,
     same: Option<&[bool]>,
+    auto_gap: bool,
 ) -> Option<Region> {
     let (w, h) = dims(img, area)?;
     // The rules measure against the brush as it mostly was (`[` / `]` may change it mid-stroke).
@@ -122,6 +131,9 @@ pub fn smart_region_beside(
     let block = block.filter(|b| b.len() == img.len());
     let (x0, y0, x1, y1) = mark_box(painted, w)?;
     let gap = finite(o.close_gap, MAX_GAP);
+    let tries = if auto_gap { auto_gaps(gap, radius) } else { Vec::new() };
+    // The box has room for the widest gap tried.
+    let gap = tries.last().copied().unwrap_or(gap).max(gap);
     let thin_w = finite(o.thin_lines, MAX_THIN);
     let amount = if o.scale.is_finite() { o.scale.clamp(-MAX_SCALE, MAX_SCALE).abs() } else { 0.0 };
     let tucks = if block.is_some() { super::TUCK as usize } else { 0 };
@@ -146,7 +158,57 @@ pub fn smart_region_beside(
     // where gaps close against it.
     let canvas = [cx0 == 0, cy0 == 0, cx1 == w, cy1 == h];
     let border = canvas.map(|edge| edge && o.image_border);
-    smart_in(&img, carea, &painted, &centre, cw, ch, radius, canvas, border, target, o, block.as_deref(), inside, same.as_deref())
+    let run = |o: &FillOptions| smart_fill(&img, &painted, &centre, cw, ch, radius, canvas, border, target, o, block.as_deref(), inside, same.as_deref());
+    let (mut fill, mut free) = run(o)?;
+    let cut = cut_edge(&fill, &free, cw, ch);
+    if !tries.is_empty() && cut as f32 > AUTO_GAP_CUT_MIN * radius {
+        let inside = |f: &[bool]| f.iter().zip(&painted).filter(|(f, p)| **f && **p).count();
+        // The wider gaps side by side (each a whole Smart Fill): the narrowest that fits is kept.
+        let wider = crate::par::map(tries.len(), true, |k| {
+            let g = tries.get(k).copied().unwrap_or(gap);
+            let (f, fr) = run(&FillOptions { close_gap: g, ..*o })?;
+            let into = inside(&f);
+            let out = f.iter().filter(|v| **v).count().saturating_sub(into);
+            // Closed off to its lines (the cut mostly gone) and still what the stroke covered,
+            // not an area the wider gap shut off well past it.
+            ((cut_edge(&f, &fr, cw, ch) as f32) <= AUTO_GAP_KEEP * cut as f32 && (out as f32) <= AUTO_GAP_OUTSIDE * into as f32).then_some((f, fr))
+        });
+        if let Some((f, fr)) = wider.into_iter().flatten().next() {
+            (fill, free) = (f, fr);
+        }
+    }
+    to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free))
+}
+
+/// The Close Gap widths Auto Close Gap tries after `gap`, widest last (`AUTO_GAP_STEPS` px wider;
+/// each try is a whole Smart Fill, run side by side), no wider than the brush (a gap the brush
+/// spans is one the stroke shows it means to close). User report: auto caught too few gaps, so
+/// Close Gap had to be raised by hand; it went only 6 px wider and no wider than the radius.
+fn auto_gaps(gap: f32, radius: f32) -> Vec<f32> {
+    let top = (gap + AUTO_GAP_MAX).min((2.0 * radius).max(gap)).min(MAX_GAP);
+    AUTO_GAP_STEPS.iter().map(|d| (gap.max(0.0) + d).floor()).filter(|g| *g <= top).collect()
+}
+
+/// How much wider than the user's Close Gap Auto Close Gap tries, px.
+const AUTO_GAP_STEPS: [f32; 7] = [1.0, 2.0, 4.0, 6.0, 9.0, 12.0, 16.0];
+/// How much wider than the user's Close Gap Auto Close Gap goes at most, px.
+const AUTO_GAP_MAX: f32 = 16.0;
+/// The fill's edge in open paper (px), as a share of the brush radius, below which the stroke
+/// already fills to lines and Auto Close Gap tries nothing.
+const AUTO_GAP_CUT_MIN: f32 = 1.0;
+/// The share of that edge a wider gap must leave at most to be kept.
+const AUTO_GAP_KEEP: f32 = 0.5;
+/// How much a wider gap's fill may lie outside the stroke, as a share of what it fills inside: a
+/// stroke over a quarter of the area closed off keeps it (at 0.5, a stroke over the middle of a
+/// shape lost the closed fill and kept the leak).
+const AUTO_GAP_OUTSIDE: f32 = 3.0;
+
+/// The fill's edge in open paper: its pixels beside paper it leaves (`free`, not `fill`), where
+/// the stroke's own edge (not a line) bounds it. Not the box's edge.
+fn cut_edge(fill: &[bool], free: &[bool], w: usize, h: usize) -> usize {
+    (0..fill.len().min(free.len()))
+        .filter(|&i| fill[i] && neighbours(i, w, h).into_iter().flatten().any(|j| free.get(j) == Some(&true) && fill.get(j) == Some(&false)))
+        .count()
 }
 
 /// Adds to `painted` (`w` × `h`) what it encloses: the unpainted parts that don't reach the edge
@@ -216,11 +278,11 @@ pub(super) fn centre_line(points: &[(f32, f32, f32)], area: Rect, (x0, y0, w, h)
 /// The most centre-line pixels [`centre_line`] walks.
 const MAX_CENTRE: usize = 1_000_000;
 
-/// [`smart_region_blocked`] over the box `img` (`w` × `h`, covering `area`).
+/// [`smart_region_blocked`] over the box `img` (`w` × `h`): what it fills, and the open paper
+/// (the pixels a fill may cover).
 #[allow(clippy::too_many_arguments)]
-fn smart_in(
+fn smart_fill(
     img: &[[u8; 4]],
-    area: Rect,
     painted: &[bool],
     centre: &[usize],
     w: usize,
@@ -233,7 +295,7 @@ fn smart_in(
     block: Option<&[u8]>,
     inside: bool,
     same: Option<&[bool]>,
-) -> Option<Region> {
+) -> Option<(Vec<bool>, Vec<bool>)> {
     let mut strength = match target {
         Target::Transparent => strengths(img, |p| difference(p, [0; 4])),
         Target::WhiteAndTransparent => strengths(img, darkness),
@@ -250,9 +312,23 @@ fn smart_in(
     };
     let closing = gap >= 1.0 || thin.is_some();
     let labels = if closing { areas(&passable, w, h, gap, border, None, thin.as_deref().map(|t| (t, thin_rise(o.thin_lines)))).0 } else { components(&free, w, h) };
-    let mut fill = smart_pick(&labels, &passable, painted, centre, w, h, radius, canvas, inside)?;
+    // The layer's paint of the fill's colour the stroke went over.
+    let same_painted: Vec<bool> = match same {
+        Some(s) if s.len() == painted.len() => s.iter().zip(painted).map(|(s, p)| *s && *p).collect(),
+        _ => Vec::new(),
+    };
+    let beside = same_painted.iter().filter(|v| **v).count();
+    // A stroke over a line beside the colour already there, the centre on the line, paints no
+    // area into: it fills under the line from that colour (a touch-up), not the paper past it.
+    let (mut fill, touch_up) = match smart_pick(&labels, &passable, painted, centre, w, h, radius, canvas, inside, beside) {
+        Some(f) => (f, false),
+        None if beside > 0 => (same_painted.clone(), true),
+        None => return None,
+    };
     if closing {
-        cover_seams(&mut fill, &labels, &passable, w, h);
+        if !touch_up {
+            cover_seams(&mut fill, &labels, &passable, w, h);
+        }
         fill_pockets(&mut fill, &free, &strength, margin, w, h, gap, thin_w);
         take_slivers(&mut fill, &free, &strength, margin, w, h);
     }
@@ -261,10 +337,20 @@ fn smart_in(
     cover_inner_ink(&mut fill, &free, w, h);
     take_painted_ink(&mut fill, &free, &dark_ink(img), painted, centre, w, h, radius);
     cover_ink_between(&mut fill, &free, same, w, h);
+    keep_to_middle(&mut fill, &free, same, centre, w, h, touch_up);
+    if touch_up {
+        // The colour already there stays as it is: only what the stroke adds fills.
+        for (f, s) in fill.iter_mut().zip(&same_painted) {
+            *f &= !*s;
+        }
+        if !fill.iter().any(|v| *v) {
+            return None;
+        }
+    }
     if let Some(b) = block {
         tuck(&mut fill, b, w, h);
     }
-    to_region(&fill, w, h, area, o.anti_alias, Some(&free))
+    Some((fill, free))
 }
 
 /// What the stroke `painted` fills of the areas `labels` (0: the lines and the seams between
@@ -284,6 +370,7 @@ pub(super) fn smart_pick(
     radius: f32,
     canvas: [bool; 4],
     inside: bool,
+    beside: usize,
 ) -> Option<Vec<bool>> {
     let n = labels.len();
     if n != w * h || open.len() != n || painted.len() != n || n == 0 {
@@ -323,9 +410,13 @@ pub(super) fn smart_pick(
         .collect();
     let to_rim = edt(&rim, w, h);
     let mut depth = vec![0.0f32; count];
+    let mut visited = vec![false; count];
     for &i in centre {
         if let (Some(v), Some(d)) = (depth.get_mut(label_at(i) as usize), to_rim.get(i)) {
             *v = v.max(*d);
+        }
+        if let Some(v) = visited.get_mut(label_at(i) as usize) {
+            *v = true;
         }
     }
     // An area narrower than the brush (a band between two lines) is painted into once the centre
@@ -337,16 +428,24 @@ pub(super) fn smart_pick(
         }
     }
     let deep = |l: usize| SMART_DEPTH * radius.min(room.get(l).copied().unwrap_or(0.0)).max(1.0);
+    // An area the brush's centre never entered is one its rim went over beside the thing painted
+    // (a pocket between a star's outline and a fold beside it, user report): it fills whole only
+    // when the rim covered nearly all of it (a strand or sliver).
+    let cover = |l: usize| if visited[l] || centre.is_empty() { SMART_COVER } else { SMART_COVER_RIM };
     let whole: Vec<bool> =
-        (0..count).map(|l| l != 0 && !goes_on[l] && covered[l] > 0 && covered[l] as f32 >= SMART_COVER * size[l] as f32).collect();
+        (0..count).map(|l| l != 0 && !goes_on[l] && covered[l] > 0 && covered[l] as f32 >= cover(l) * size[l] as f32).collect();
     let mut into: Vec<bool> = (0..count).map(|l| l != 0 && !whole[l] && covered[l] > 0 && depth[l] >= deep(l)).collect();
     if inside && whole.iter().any(|v| *v) {
         // A loop round something: the thing, not the paper round it inside the loop.
         into.iter_mut().for_each(|v| *v = false);
     }
     if !whole.iter().chain(&into).any(|v| *v) {
-        // Nothing stands out (a stroke along a line, both sides as deep): the area holding most of it.
-        let most = (1..count).max_by_key(|&l| covered[l]).filter(|&l| covered[l] > 0)?;
+        // Nothing stands out (a stroke along a line, both sides as deep): the area holding most of
+        // it. Not when the stroke also went over the layer's paint of the fill's colour
+        // (`beside`): that was a stroke along the colour's edge, over the line, and the paper
+        // past the line isn't what it meant (user report: brushing over a line to fill under it
+        // coloured the paper on its far side).
+        let most = (1..count).max_by_key(|&l| covered[l]).filter(|&l| covered[l] > 0 && beside == 0)?;
         if let Some(v) = into.get_mut(most) {
             *v = true;
         }
@@ -448,6 +547,42 @@ pub(super) fn take_painted_ink(fill: &mut [bool], free: &[bool], dark: &[bool], 
     }
 }
 
+/// The fill under the ink ends at the middle of the line where paper left unfilled is past it:
+/// ink is kept only where it is no nearer that paper than the fill's own paper (or ink the
+/// brush's centre went over). Each step before reaches into the ink in its own way (the grey
+/// valleys of grainy ink, Area Scaling, the ink painted over), and together they took a small
+/// star's soft outline to a few pixels from its far edge, so the colour showed through outside
+/// the line art (user report, with the line art a Color Fill's mask). Paint of the fill's colour
+/// already on the layer is not unfilled.
+///
+/// With `from_same` (a touch-up from the colour already there, [`smart_fill`]) that paint is
+/// where the fill comes from: ink no nearer the paper than it is kept.
+pub(super) fn keep_to_middle(fill: &mut [bool], free: &[bool], same: Option<&[bool]>, centre: &[usize], w: usize, h: usize, from_same: bool) {
+    let n = fill.len();
+    if n != w * h || free.len() != n || same.is_some_and(|v| v.len() != n) {
+        return;
+    }
+    let mut anchor: Vec<bool> = (0..n).map(|i| fill[i] && (free[i] || (from_same && same.is_some_and(|v| v[i])))).collect();
+    for &i in centre {
+        if let (Some(a), Some(f)) = (anchor.get_mut(i), fill.get(i)) {
+            *a |= *f;
+        }
+    }
+    let unfilled: Vec<bool> = (0..n).map(|i| free[i] && !fill[i] && !same.is_some_and(|v| v[i])).collect();
+    if !anchor.iter().any(|v| *v) || !unfilled.iter().any(|v| *v) {
+        return;
+    }
+    let (from_fill, to_paper) = (edt(&anchor, w, h), edt(&unfilled, w, h));
+    if from_fill.len() != n || to_paper.len() != n {
+        return;
+    }
+    for (i, f) in fill.iter_mut().enumerate() {
+        if *f && !free[i] && to_paper[i] < from_fill[i] {
+            *f = false;
+        }
+    }
+}
+
 /// Fills under the ink (not `free`) with the colour on both sides within [`SMART_INNER_INK`]: the
 /// fill, or `same`, the layer's paint already of its colour (a closing of the two, taken on the
 /// ink only). Only ink reached from the fill through such ink: not what lies between old paint
@@ -464,7 +599,15 @@ pub(super) fn cover_ink_between(fill: &mut [bool], free: &[bool], same: Option<&
     if near.len() != n || clear.len() != n {
         return;
     }
-    let between = |i: usize| !free[i] && !colour[i] && clear[i] > SMART_INNER_INK;
+    // Not ink nearer paper left unfilled than the colour: an outline's far side. In a star's
+    // inner corner the outline lies in a narrow wedge with the fill on both sides of it, and the
+    // closing went through to its outer edge (user report: green showing past the outline there).
+    let unfilled: Vec<bool> = (0..n).map(|i| free[i] && !colour[i]).collect();
+    let to_paper = edt(&unfilled, w, h);
+    if to_paper.len() != n {
+        return;
+    }
+    let between = |i: usize| !free[i] && !colour[i] && clear[i] > SMART_INNER_INK && near[i] <= to_paper[i];
     let mut take = vec![false; n];
     let mut stack: Vec<usize> = (0..n).filter(|&i| between(i) && neighbours(i, w, h).into_iter().flatten().any(|j| fill[j])).collect();
     for &i in &stack {

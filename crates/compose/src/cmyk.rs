@@ -467,6 +467,17 @@ pub(crate) fn quantize_inks(px: &mut [Cmyka], q: f32) {
 /// the base keeps its alpha.
 fn composite_clipped(clipped: &[Layer], base: &mut CmykBuffer, cx: &Ctx) {
     for c in clipped.iter().filter(|c| c.visible) {
+        // Line Thinning erases that much of the line art, as on the RGB compositor.
+        if c.line_thin.is_some() {
+            if let Some(mv) = mask_vals(c, base.rect, cx) {
+                let k = c.opacity.clamp(0.0, 1.0);
+                for (p, m) in base.px.iter_mut().zip(&mv) {
+                    p[4] *= 1.0 - (m * k).clamp(0.0, 1.0);
+                }
+                recycle_mask(Some(mv));
+            }
+            continue;
+        }
         if let LayerContent::Adjustment(adj) = &c.content {
             let mut adjusted = base.clone();
             adjust_inks(adj, &mut adjusted, cx.depth);
