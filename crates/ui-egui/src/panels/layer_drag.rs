@@ -263,8 +263,7 @@ fn inherit_drop(
     }
     let Some(st) = app.session.active() else { return };
     let selected = st.selected_layers();
-    let sources: Vec<u64> =
-        if selected.len() > 1 && selected.contains(&LayerId(dragged)) { selected.iter().map(|id| id.0).collect() } else { vec![dragged] };
+    let sources: Vec<u64> = if selected.len() > 1 && selected.contains(&LayerId(dragged)) { selected.iter().map(|id| id.0).collect() } else { vec![dragged] };
     if !pointer.is_some_and(|p| rect.contains(p)) || sources.contains(&l.id.0) {
         return;
     }

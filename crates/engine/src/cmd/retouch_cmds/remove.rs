@@ -22,11 +22,12 @@
 //! Grayscale image with opaque surroundings) and the patch fill otherwise, *On* uses it or fails
 //! saying why, *Off* always uses the patch fill. Masks and channels always get the patch fill.
 //!
-//! `model` picks the generative model: `lama` (fast, a fraction of a second on a GPU) or
-//! `diffusion` (Stable Diffusion inpainting, `photocraft_ml::diffusion`: seconds, but it draws what
-//! was most likely behind, such as the rest of a face under a speech bubble). `prompt` tells the
-//! diffusion model what should be there. When the diffusion model isn't installed, Auto uses
-//! LaMa and says so. `nanoBanana` is Google's Nano Banana 2.1 (`photocraft_ml::gemini`): online and
+//! `model` picks the generative model: `lama` (fast, a fraction of a second on a GPU),
+//! `mangaLama` (LaMa trained on manga, as fast) or `osor` (OSOR, `photocraft_ml::osor`: a second or
+//! so, and it sees what is under the stroke and removes it, continuing the background behind it
+//! where LaMa smudges). When the chosen model isn't installed, Auto uses LaMa and says so.
+//! `diffusion`, the Stable Diffusion inpainting model this replaced (slow, and weaker at
+//! removing), is read as `osor`, so saved options and recorded actions keep working. `nanoBanana` is Google's Nano Banana 2.1 and `nanoBanana3` Nano Banana 3 (`photocraft_ml::gemini`): online and
 //! paid with the user's own API key, and the best at what lies behind; without a key Auto uses
 //! LaMa and says so. It is sent the area near the hole (`area: "near"`, sharper) or the whole page
 //! (`"page"`). Its result always goes to a new layer above the target: everything the model drew,
@@ -40,6 +41,7 @@
 //! hole (Photoshop's way of asking Generative Fill to remove something, without a prompt).
 
 use super::content_aware_move::{Target, replace};
+use crate::timings::{Step, Times};
 use super::patch::coverage;
 use super::{
     Document, EngineError, LayerId, PixelFormat, Rect, Region, Result, SampleLayers, Session, Stroke, Surface, Value, alpha_index, bad, clamp_samples,
@@ -100,21 +102,34 @@ fn generative(p: &Value) -> Result<Generative> {
 pub(crate) enum AiModel {
     /// LaMa: fast.
     Lama,
-    /// Stable Diffusion inpainting: slow, draws what was most likely there.
-    Diffusion,
-    /// Google's Nano Banana 2.1, online: seconds, paid per image.
+    /// LaMa trained further on manga and anime: as fast, better on line art and screentones.
+    MangaLama,
+    /// OSOR: sees the object under the stroke and removes it, about a second.
+    Osor,
+    /// Google's Nano Banana, online: seconds, paid per image ([`nano_options`] has its version).
     NanoBanana,
 }
 
 impl AiModel {
-    /// `model`: "lama" (the default), "diffusion" or "nanoBanana".
+    /// `model`: "lama" (the default), "mangaLama", "osor", "nanoBanana" or "nanoBanana3"; "diffusion", the model
+    /// OSOR replaced, is OSOR.
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
         match p.get("model") {
             None | Some(Value::Null) => Ok(AiModel::Lama),
             Some(Value::String(v)) if v == "lama" => Ok(AiModel::Lama),
-            Some(Value::String(v)) if v == "diffusion" => Ok(AiModel::Diffusion),
-            Some(Value::String(v)) if v == "nanoBanana" => Ok(AiModel::NanoBanana),
-            Some(v) => Err(bad(cmd, format!("`model` is \"lama\", \"diffusion\" or \"nanoBanana\", not {v}"))),
+            Some(Value::String(v)) if v == "mangaLama" => Ok(AiModel::MangaLama),
+            Some(Value::String(v)) if v == "osor" || v == "diffusion" => Ok(AiModel::Osor),
+            Some(Value::String(v)) if v == "nanoBanana" || v == "nanoBanana3" => Ok(AiModel::NanoBanana),
+            Some(v) => Err(bad(cmd, format!("`model` is \"lama\", \"mangaLama\", \"osor\", \"nanoBanana\" or \"nanoBanana3\", not {v}"))),
+        }
+    }
+
+    /// The LaMa this model is, if it is one.
+    pub(crate) fn lama(self) -> Option<photocraft_ml::lama::Variant> {
+        match self {
+            AiModel::Lama => Some(photocraft_ml::lama::Variant::Big),
+            AiModel::MangaLama => Some(photocraft_ml::lama::Variant::Manga),
+            _ => None,
         }
     }
 
@@ -122,7 +137,8 @@ impl AiModel {
     pub(crate) fn availability(self) -> std::result::Result<(), MlError> {
         match self {
             AiModel::Lama => photocraft_ml::lama::availability(),
-            AiModel::Diffusion => photocraft_ml::diffusion::availability(),
+            AiModel::MangaLama => photocraft_ml::lama::availability_of(photocraft_ml::lama::Variant::Manga),
+            AiModel::Osor => photocraft_ml::osor::availability(),
             AiModel::NanoBanana => photocraft_ml::gemini::availability(),
         }
     }
@@ -130,7 +146,8 @@ impl AiModel {
     pub(crate) fn ready(self) -> bool {
         let state = match self {
             AiModel::Lama => photocraft_ml::lama::state(),
-            AiModel::Diffusion => photocraft_ml::diffusion::state(),
+            AiModel::MangaLama => photocraft_ml::lama::state_of(photocraft_ml::lama::Variant::Manga),
+            AiModel::Osor => photocraft_ml::osor::state(),
             // Nothing to load.
             AiModel::NanoBanana => return true,
         };
@@ -138,13 +155,10 @@ impl AiModel {
     }
 }
 
-/// The diffusion model's settings from `prompt` and `negativePrompt` (the rest stay at their
-/// defaults). Without a prompt the fill is a removal: it starts from LaMa's fill
-/// ([`photocraft_ml::diffusion::Settings::for_removal`]); a prompt asks for something new, from noise.
-pub(crate) fn diffusion_settings(p: &Value) -> photocraft_ml::diffusion::Settings {
-    let text = |k: &str| p.get(k).and_then(Value::as_str).map(|s| s.chars().take(photocraft_ml::PROMPT_MAX_CHARS).collect::<String>()).unwrap_or_default();
-    let s = photocraft_ml::diffusion::Settings { prompt: text("prompt"), negative: text("negativePrompt"), ..Default::default() };
-    if s.prompt.trim().is_empty() { s.for_removal() } else { s }
+/// `prompt`, for Nano Banana: at most [`photocraft_ml::PROMPT_MAX_CHARS`] characters (the local
+/// models take none).
+pub(crate) fn prompt(p: &Value) -> String {
+    p.get("prompt").and_then(Value::as_str).map(|s| s.chars().take(photocraft_ml::PROMPT_MAX_CHARS).collect::<String>()).unwrap_or_default()
 }
 
 /// How Nano Banana is asked: `mark`, how it is shown the hole, `"paint"` (the default: the hole
@@ -153,7 +167,8 @@ pub(crate) fn diffusion_settings(p: &Value) -> photocraft_ml::diffusion::Setting
 /// `intent`, `"remove"` (the default: what is behind) or `"outpaint"` (AI Outpaint: the picture
 /// carried on into the hole, past a panel's frame).
 pub(crate) fn nano_options(p: &Value, cmd: &str) -> Result<photocraft_ml::gemini::Options> {
-    use photocraft_ml::gemini::{Area, Intent, Mark, Options};
+    use photocraft_ml::gemini::{Area, Intent, Mark, Options, Version};
+    let version = if p.get("model").and_then(Value::as_str) == Some("nanoBanana3") { Version::V3 } else { Version::V2_1 };
     let intent = match p.get("intent") {
         None | Some(Value::Null) => Intent::Remove,
         Some(Value::String(v)) if v == "remove" => Intent::Remove,
@@ -161,6 +176,8 @@ pub(crate) fn nano_options(p: &Value, cmd: &str) -> Result<photocraft_ml::gemini
         Some(v) => return Err(bad(cmd, format!("`intent` is \"remove\" or \"outpaint\", not {v}"))),
     };
     let mark = match p.get("mark") {
+        // Nano Banana 3 takes a real mask, 2.1 does better with the area painted.
+        None | Some(Value::Null) if version == Version::V3 => Mark::Mask,
         None | Some(Value::Null) => Mark::Paint,
         Some(Value::String(v)) if v == "mask" => Mark::Mask,
         Some(Value::String(v)) if v == "paint" => Mark::Paint,
@@ -172,7 +189,7 @@ pub(crate) fn nano_options(p: &Value, cmd: &str) -> Result<photocraft_ml::gemini
         Some(Value::String(v)) if v == "page" => Area::Page,
         Some(v) => return Err(bad(cmd, format!("`area` is \"near\" or \"page\", not {v}"))),
     };
-    Ok(Options { mark, area, intent })
+    Ok(Options { version, mark, area, intent })
 }
 
 /// Most a Nano Banana mask may be expanded or feathered, in pixels.
@@ -240,6 +257,34 @@ pub(crate) fn high_quality(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
+/// A fill of `hole` (covering `window`) with `model` as a step of a job: `what` for Nano Banana,
+/// one kind for the local models (the same work whatever asked for it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_step(
+    what: &'static str,
+    model: AiModel,
+    high: bool,
+    nano: photocraft_ml::gemini::Options,
+    prompt: &str,
+    canvas: Rect,
+    window: Rect,
+    hole: &[bool],
+) -> Step {
+    let name = match model {
+        AiModel::NanoBanana => {
+            let sends = photocraft_ml::gemini::sends(canvas, window, hole, nano);
+            let size = sends.iter().copied().max_by_key(|(w, h)| u64::from(*w) * u64::from(*h)).unwrap_or((1, 1));
+            return Step::request(what, nano.version.name(), size, prompt).times(sends.len());
+        }
+        AiModel::Lama if high => "LaMa (quality)",
+        AiModel::Lama => "LaMa",
+        AiModel::MangaLama if high => "Manga LaMa (quality)",
+        AiModel::MangaLama => "Manga LaMa",
+        AiModel::Osor => "OSOR",
+    };
+    Step::local("inpaint", crate::timings::model_name(name, model.ready()), (window.width(), window.height()))
+}
+
 /// Fill the hole of a [`Request`] with `model` (`read` gives the source's pixels), LaMa in its
 /// Quality mode when `high`, and with its texture matched to the surroundings when `texture`
 /// (`photocraft_algo::detail`; off, LaMa's own fill as it drew it); the device it ran on goes to
@@ -250,18 +295,18 @@ pub(crate) fn fill_with_model(
     high: bool,
     texture: bool,
     nano: photocraft_ml::gemini::Options,
-    settings: &photocraft_ml::diffusion::Settings,
+    prompt: &str,
     req: &Request,
     read: &mut dyn FnMut(Rect) -> Vec<f32>,
     ctl: &Interrupt,
     device: &mut Option<Device>,
 ) -> std::result::Result<Vec<f32>, MlError> {
     match model {
-        AiModel::Lama => photocraft_ml::inpaint::fill_with(
+        AiModel::Lama | AiModel::MangaLama => photocraft_ml::inpaint::fill_with(
             req,
             read,
             &mut |rgb, mask, _hint| {
-                let (out, d) = photocraft_ml::lama::inpaint(rgb, mask)?;
+                let (out, d) = photocraft_ml::lama::inpaint_with(model.lama().unwrap_or(photocraft_ml::lama::Variant::Big), rgb, mask)?;
                 *device = Some(d);
                 Ok(out)
             },
@@ -271,11 +316,11 @@ pub(crate) fn fill_with_model(
                 ..if high { photocraft_ml::inpaint::LAMA_QUALITY } else { photocraft_ml::inpaint::LAMA }
             },
         ),
-        AiModel::Diffusion => photocraft_ml::diffusion::fill(req, read, settings, ctl).map(|(out, d)| {
+        AiModel::Osor => photocraft_ml::osor::fill(req, read, ctl).map(|(out, d)| {
             *device = Some(d);
             out
         }),
-        AiModel::NanoBanana => photocraft_ml::gemini::fill(req, read, &settings.prompt, nano, ctl).inspect(|_| *device = Some(Device::Google)),
+        AiModel::NanoBanana => photocraft_ml::gemini::fill(req, read, prompt, nano, ctl).inspect(|_| *device = Some(Device::Google)),
     }
 }
 
@@ -313,7 +358,7 @@ pub(super) struct Plan {
     pub(super) composite_layer: bool,
     /// Whether the generative model fills the hole (Off for masks and channels, except LaMa).
     pub(super) generative: Generative,
-    /// Which model, and what the diffusion model is asked for.
+    /// Which model.
     pub(super) model: AiModel,
     /// LaMa's Quality mode (`quality: "high"`).
     pub(super) high: bool,
@@ -326,7 +371,8 @@ pub(super) struct Plan {
     creative: bool,
     /// How Nano Banana's layer mask meets the original when not `creative`.
     edge: MaskEdge,
-    settings: photocraft_ml::diffusion::Settings,
+    /// What Nano Banana is asked for (`prompt`).
+    prompt: String,
 }
 
 /// The stroke's bounding box (points ± the brush radius), before any coverage is rendered.
@@ -435,8 +481,8 @@ pub(super) fn plan(s: &Session, p: &Value) -> Result<Plan> {
     // patched the mask, until an empty layer was clicked): where it can't fill the target in
     // place, it fills what is visible onto a layer of its own.
     // LaMa fills a mask or channel in place, from its own greys (user request, 2026-11-30); the
-    // models that draw a picture (Diffusion, Nano Banana) put it on a layer of their own.
-    let lama_in_place = !targets_pixels(p) && auto_fallback(mode, model).map_or(model, |_| AiModel::Lama) == AiModel::Lama;
+    // models that draw a picture (OSOR, Nano Banana) put it on a layer of their own.
+    let lama_in_place = !targets_pixels(p) && auto_fallback(mode, model).map_or(model, |_| AiModel::Lama).lama().is_some();
     let composite_layer =
         mode != Generative::Off && ai_usable(model, mode) && !lama_in_place && own_layer_needed(&d.doc, id, p, window, sample_all);
     let all_layers = sample_all || composite_layer;
@@ -465,7 +511,7 @@ pub(super) fn plan(s: &Session, p: &Value) -> Result<Plan> {
         nano,
         creative,
         edge,
-        settings: diffusion_settings(p),
+        prompt: prompt(p),
     })
 }
 
@@ -480,7 +526,8 @@ pub(super) fn ai_will_run(p: &Value) -> bool {
     }
 }
 
-/// Why Auto falls back to LaMa: the diffusion model is missing, or Nano Banana has no key.
+/// Why Auto falls back to LaMa: the chosen model (Manga LaMa, OSOR) is missing, or Nano Banana
+/// has no key.
 fn auto_fallback(mode: Generative, model: AiModel) -> Option<MlError> {
     if mode != Generative::Auto || model == AiModel::Lama {
         return None;
@@ -661,7 +708,7 @@ fn layerless_format(doc: &Document, plan: &Plan, p: &Value) -> Option<PixelForma
     })
 }
 
-fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str) -> Result<Option<Removal>> {
+fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str, times: &Times) -> Result<Option<Removal>> {
     let hole = hole(plan, doc.selection.as_ref())?;
     if !hole.iter().any(|m| *m) {
         let what = if plan.from_selection { "nothing is selected there" } else { "the stroke doesn't cover anything that can change (check the selection)" };
@@ -708,20 +755,26 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
     if use_model {
         let message = match (model, model.ready()) {
             (AiModel::Lama, true) => "Remove (Generative AI)",
-            (AiModel::Diffusion, true) => "Remove (Generative AI, diffusion)",
+            (AiModel::MangaLama, true) => "Remove (Generative AI, Manga LaMa)",
+            (AiModel::MangaLama, false) => "Remove: loading Manga LaMa (the first time takes a few seconds)",
+            (AiModel::Osor, true) => "Remove (Generative AI, OSOR)",
             (AiModel::Lama, false) => "Remove: loading the Generative AI model (the first time takes a few seconds)",
-            (AiModel::Diffusion, false) => "Remove: loading the diffusion model (the first time takes up to a minute)",
+            (AiModel::Osor, false) => "Remove: loading OSOR (the first time takes about 15 seconds)",
+            (AiModel::NanoBanana, _) if plan.nano.version == photocraft_ml::gemini::Version::V3 => "Remove (Nano Banana 3): waiting for Google",
             (AiModel::NanoBanana, _) => "Remove (Nano Banana 2.1): waiting for Google",
         };
         let mut device = None;
         let mut drawn: Option<Vec<Region>> = None;
-        let filled = ctx.stage(0.0, 1.0, message, |ctl| {
+        let step = fill_step("remove", model, plan.high, plan.nano, &plan.prompt, doc.bounds(), win, &hole);
+        let what = step.what;
+        ctx.plan(times.plan(vec![step]));
+        let filled = ctx.timed(what, message, |ctl| {
             fill_generative(doc, plan, p, &img, &hole, ctl, &mut |req, read, ctl| {
                 if model != AiModel::NanoBanana {
-                    return fill_with_model(model, plan.high, plan.texture, plan.nano, &plan.settings, req, read, ctl, &mut device);
+                    return fill_with_model(model, plan.high, plan.texture, plan.nano, &plan.prompt, req, read, ctl, &mut device);
                 }
                 // Everything the model drew, for its own layer; the window stays as it is.
-                let pieces = photocraft_ml::gemini::generate(req, read, &plan.settings.prompt, plan.nano, ctl)?;
+                let pieces = photocraft_ml::gemini::generate(req, read, &plan.prompt, plan.nano, ctl)?;
                 device = Some(Device::Google);
                 drawn = Some(pieces.iter().map(|g| Region { rect: g.rect, ch: req.ch, data: photocraft_ml::gemini::samples(req, g) }).collect());
                 Ok(req.pixels.to_vec())
@@ -744,6 +797,8 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
             }
             Err(e) => note = Some(format!("{e}; used the patch fill")),
         }
+        // The patch fill tells its own progress.
+        ctx.unplan();
     }
     let (w, h) = (win.width() as usize, win.height() as usize);
     let mut data = ctx
@@ -901,6 +956,7 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let composite = plan.all_layers;
     let creative = plan.creative;
     let edge = plan.edge;
+    let times = Times::of(s);
     crate::jobs::run(
         s,
         label,
@@ -910,7 +966,7 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             move |ctx| {
                 ctx.progress(0.0, label);
                 let mut work = (*doc).clone();
-                run_remove(&mut work, &plan, &p, ctx, label)
+                run_remove(&mut work, &plan, &p, ctx, label, &times)
             }
         },
         move |s, filled| {

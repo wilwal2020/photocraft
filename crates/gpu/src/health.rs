@@ -36,12 +36,20 @@ pub enum Fault {
     /// An uncaptured wgpu error (out of memory, validation, internal): the GPU output can't be
     /// trusted, and on most drivers the device is about to be lost anyway.
     Error(String),
+    /// Work around the GPU calls panicked (a bug) and the device did not turn out to be lost: the
+    /// GPU output can't be trusted, but the window still draws.
+    Panicked(String),
 }
 
 impl Fault {
     /// Whether the device itself was lost (rather than an error reported).
     pub fn is_lost(&self) -> bool {
         matches!(self, Fault::Lost(_))
+    }
+
+    /// Whether a panic was caught in GPU work on a device that isn't lost.
+    pub fn is_panic(&self) -> bool {
+        matches!(self, Fault::Panicked(_))
     }
 
     /// An out-of-memory error on a device that still works: freeing memory and trying again can
@@ -55,7 +63,7 @@ impl Fault {
     /// The driver's or wgpu's message.
     pub fn detail(&self) -> &str {
         match self {
-            Fault::Lost(s) | Fault::Error(s) => s,
+            Fault::Lost(s) | Fault::Error(s) | Fault::Panicked(s) => s,
         }
     }
 }
@@ -66,8 +74,14 @@ impl fmt::Display for Fault {
             Fault::Lost(s) if s.is_empty() => f.write_str("GPU device lost"),
             Fault::Lost(s) => write!(f, "GPU device lost: {s}"),
             Fault::Error(s) => write!(f, "GPU error: {s}"),
+            Fault::Panicked(s) => write!(f, "GPU work panicked: {s}"),
         }
     }
+}
+
+/// The text of a caught panic's payload (`panic!` with a message gives a `String` or a `&str`).
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_else(|| "(no message)".into())
 }
 
 /// The message an out-of-memory [`Fault::Error`] carries (wgpu's `Error::OutOfMemory`).
@@ -160,14 +174,17 @@ impl DeviceHealth {
         self.fault().is_some_and(|f| f.is_lost())
     }
 
-    /// Mark the device unusable. The first fault is kept; a later device loss upgrades an error,
+    /// Mark the device unusable. The first fault is kept; a later device loss upgrades any other,
+    /// a panic (a bug, which needs unsaved work saved) replaces an error,
     /// and a later out-of-memory error upgrades another one, so the canvas can still recover by
     /// itself when memory ran out after a validation error in the same frame (#6564).
     pub fn mark(&self, fault: Fault) {
         let mut slot = self.0.fault.lock().unwrap_or_else(PoisonError::into_inner);
         let replace = match slot.as_ref() {
             None => true,
-            Some(old) => !old.is_lost() && (fault.is_lost() || (fault.is_out_of_memory() && !old.is_out_of_memory())),
+            Some(old) => {
+                !old.is_lost() && (fault.is_lost() || (!old.is_panic() && (fault.is_panic() || (fault.is_out_of_memory() && !old.is_out_of_memory()))))
+            }
         };
         if replace {
             *slot = Some(fault);
@@ -213,21 +230,35 @@ impl DeviceHealth {
         }
     }
 
-    /// Run GPU work (queue writes, submissions) unless the device is already unusable. wgpu
-    /// panics inside `Queue::write_*` when the device was lost but its lost callback hasn't run
-    /// yet (a DirectX 12 device removed between polls, #13529): the panic is caught here and
-    /// recorded as a device loss, so the loss path runs instead of the app closing. `None` when
-    /// the work was skipped or panicked; the device must not be used again after that.
-    pub fn guard<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
+    /// Run GPU work (queue writes, submissions) unless the device is already unusable, and catch a
+    /// panic in it ([`note_panic`](Self::note_panic)). wgpu panics inside `Queue::write_*` when the
+    /// device was lost but its lost callback hasn't run yet (a DirectX 12 device removed between
+    /// polls, #13529), and the work may hold CPU code (compositing, texture conversion) that panics
+    /// for its own reasons. `None` when the work was skipped or panicked; the device must not be
+    /// used again after that.
+    pub fn guard<R>(&self, device: Option<&wgpu::Device>, work: impl FnOnce() -> R) -> Option<R> {
         if !self.is_ok() {
             return None;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
             Ok(r) => Some(r),
-            Err(_) => {
-                self.lost_by_poll();
+            Err(payload) => {
+                self.note_panic(payload.as_ref(), device);
                 None
             }
+        }
+    }
+
+    /// A panic was caught in GPU work. Its text never decides whether the device is lost: it is
+    /// recorded as a panic ([`Fault::Panicked`]; the GPU is no longer used), and the device is
+    /// asked (polled as [`probe`](Self::probe) does). Only a device that really is lost becomes a
+    /// [`Fault::Lost`], now or on a later frame when its callback reports it.
+    pub fn note_panic(&self, payload: &(dyn std::any::Any + Send), device: Option<&wgpu::Device>) {
+        let detail = panic_detail(&panic_message(payload));
+        log::error!("GPU work panicked: {detail}");
+        self.mark(Fault::Panicked(detail));
+        if let Some(device) = device {
+            self.probe(device);
         }
     }
 
@@ -388,6 +419,21 @@ fn first_line(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// What a panic message is kept as: its first line, and the first line under its "Caused by" (wgpu's errors end in
+/// their cause), within the length [`first_line`] allows.
+fn panic_detail(message: &str) -> String {
+    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let cause = lines.by_ref().find(|l| l.starts_with("Caused by")).and_then(|l| {
+        let rest = l.trim_start_matches("Caused by").trim_start_matches(':').trim();
+        if rest.is_empty() { lines.next() } else { Some(rest) }
+    });
+    first_line(&match cause {
+        Some(cause) => format!("{first} (caused by {cause})"),
+        None => first.to_string(),
+    })
 }
 
 #[cfg(test)]

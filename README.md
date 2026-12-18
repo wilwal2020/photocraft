@@ -59,12 +59,14 @@ Things PhotoCraft didn't have and Photoshop doesn't do this way. Largest first.
 
 #### AI Remove and Generative Fill
 
-- **Three models in the Remove tool**, each with its own settings:
+- **Four models in the Remove tool**, each with its own settings:
   - **LaMa**, local and fast, with Standard and High quality. It keeps screentones and grain, and
     matches the colour around the hole.
-  - **Stable Diffusion XL inpainting**, local. It starts from LaMa's fill and redraws it.
-  - **Google's Nano Banana 2.1**, online. It uses your own paid Google API key, kept in the
-    system's credential store.
+  - **Manga LaMa**, local and as fast, trained on manga and anime pages.
+  - **OSOR**, local, about a second. It sees the object under the stroke and removes it,
+    continuing the background behind it.
+  - **Google's Nano Banana 2.1 and 3**, online. They use your own paid Google API key, kept in
+    the system's credential store.
 - **AI Remove** removes the selection, and **AI Outpaint** extends the picture into it.
 - **Nano Banana's result** goes on its own layer, with a mask showing only your selection. You can
   paint the mask to reveal more of what the model drew.
@@ -72,12 +74,49 @@ Things PhotoCraft didn't have and Photoshop doesn't do this way. Largest first.
   - **Close up** (sharper) or **Whole page** (more context).
   - **Creative**, which keeps everything the model drew around the selection.
   - Mask expand and feather.
-- **Edit › Generative Fill** runs SDXL or Nano Banana with your prompt alone.
+- **Edit › Generative Fill** runs LaMa, Manga LaMa, OSOR, or Nano Banana with your prompt alone.
+  - **Nano Banana 3 extras:** sharper fills, a new **object** on its own layer, and **only what
+    changed** masked in after a whole-page edit.
+  - It remembers all its settings, and the prompt box can be dragged taller from its bottom row.
+- **Layer › Split into Layers** (Nano Banana 3) splits a picture into layers, each drawn whole, so
+  they can be moved without leaving holes.
 - **The prompt box** grows with long prompts, and a dropdown lists your last five.
 - **A funds button** in the title bar shows your remaining AI credit, and each generation shows
   what it cost, in kroner.
 - **The Remove tool** is always a hard brush that removes exactly what its preview shows.
 - The model files aren't included.
+
+#### Make Flat Colors
+
+**Layer › Make Flat Colors** asks Nano Banana for the flats of a line-art page and builds them the
+way a colourist works: one group per thing, each holding a Color Fill with its own mask, under the
+line art.
+
+- **Distinct colours** by default, so mistakes show; **Natural** colours for reference.
+- **The shapes stay as generated:** smooth edges, every small part kept, colours unchanged.
+- **Each flat reaches under the flats above that touch it,** so erasing an upper flat shows the
+  one beneath instead of a hole.
+- **A second look** by Nano Banana (optional, a few cents more) fixes parts it got wrong.
+- **Keep All Flat Colors** on one hidden layer too, and it remembers its reach and colours.
+- **Layer › Merge Flat Colors** joins the selected flats (groups or their Color Fill layers), or
+  only the part inside a selection.
+
+#### Lighting groups
+
+**Layer › New Lighting** shades a flat-coloured drawing with a group of ordinary layers: shadows,
+cast shadows (an arm on the body, the figure on the backdrop), creases, ambient occlusion, one
+layer per light, rims and highlights. Change a setting and the layers are made again.
+
+- **Suns, lamps, rim lights and ambient light**, each with its own colour and strength.
+- **Aim the lights on the canvas:** a ring with the Move tool, or a shaded ball per light that you
+  drag to aim, with rotation rings.
+- **Maps:** parts from the flats, line art, roundness, and depth from a local Depth Anything model
+  or from Nano Banana 3, with its surface-direction map for folds. The maps sit in a hidden group
+  you can view and paint on.
+- **Output layers** as Shading 2 and Lighting adjustments, or Solid Colors in Multiply and Color
+  Dodge.
+- **Make Layers** drops the settings and keeps the layers.
+- **Layer › Generate Depth Map and Generate Occlusion Map** make those maps as their own layers.
 
 #### Shading and Lighting adjustment layers
 
@@ -121,6 +160,29 @@ draw on the line art and they follow, live while you paint.
   layers belong together.
 - **Settings are kept in PSD files**, and come back when the PSD is opened here again.
 
+#### Clean Greys adjustment layer
+
+Takes flat greys and gradients out of a scanned manga page, leaving white paper and the line
+art, in place of a Curves layer per grey.
+
+- **Line Width**, **Intensity** and **Remove Dots** (specks and screentone).
+- **Complete Clean** also removes grain, keeping only strokes and nearly black marks, with its own
+  mask to use it on chosen areas only.
+- **Solid black stays black**, even inked over a paper texture.
+- **Auto** picks the settings from the page. It runs on the GPU.
+
+#### Blur adjustment layer
+
+A blur that leaves what its mask hides out of the blur, so a blurred background has no haze round
+a masked-out character.
+
+- **Types:** Gaussian, Lens, Motion, Spin, Zoom and Surface, with separate radii and Edge
+  Threshold.
+- **Fill Reach**, grain, linear light and Blur Transparency.
+- **The second mask sets the blur amount,** with a Blur Curve and a Focal Distance, and **Make
+  Depth Map** makes one with a local depth model.
+- It runs on the GPU.
+
 #### Fill tool, like Clip Studio Paint's
 
 - **Smart Fill brush:** scribble roughly over a part, and it fills what you meant when you let go:
@@ -143,6 +205,8 @@ draw on the line art and they follow, live while you paint.
   does.
 - **The Magic Wand** uses the same Refer options, and a drag keeps selecting, with or without
   Close Gap.
+- **Smart Select,** the Magic Wand's second sub tool, selects what the Smart Fill brush would
+  fill, with settings of its own.
 
 #### Second masks, effect masks and Lock Selection
 
@@ -210,6 +274,11 @@ it, on one line, so the adjustment's settings stay in view while its mask is sel
 
 Red/blue shift, softness and presets, on the CPU and the GPU.
 
+#### Bleed filter
+
+**Filter › Other › Bleed** grows print sheets outwards by a set number of millimetres, as Bleed
+Maker does, with a live preview. Registration marks are left exactly as they were.
+
 #### Smaller new features
 
 - **Painting:**
@@ -236,6 +305,7 @@ Red/blue shift, softness and presets, on the CPU and the GPU.
     Optionally, the colours then snap to black or white.
 - **Select Blend If Pixels** (layer right-click menu, on layers with Blend If): selects the layer's
   pixels as its Blend If leaves them.
+- **Prices in kroner** in the AI dialogs, and generation times learned from your own runs.
 - **Move tool Pick From %:** how opaque a pixel must be to count for ⌘/Ctrl-click and Auto-Select.
 - **Canvas and view:**
   - **Zooming out centres the canvas** when it fits, and you can still pan afterwards.
@@ -367,10 +437,19 @@ Photoshop 2026's Grain, matched to Photoshop's look. It round-trips through PSD.
 - **Transform Selection and Free Transform** grab a side anywhere along it.
 - **Free Transform of several layers** in one box.
 - **Masks on fill and adjustment layers** transform with a live preview of what they show.
+- **Free Transform on a fill layer** moves the part its mask hides, as in Photoshop, and a Solid
+  Color's mask previews exactly while you drag.
+
+#### PDFs
+
+- **PDFs show in the Open window**, and big print sheets (800 MB and more) import at full
+  resolution with their transparency.
+- **CMYK PDFs** open and place as CMYK, with their exact inks: pure black stays black ink only.
 
 #### Canvas and cursors
 
 - **Sharper canvas** when zoomed out.
+- **Brush cursor outlines** as detailed as Photoshop's, traced for the tip's size on screen.
 - **Selection autoscroll** shows a little of the pasteboard at an edge.
 - **Photoshop's sampling ring**, and tool cursors drawn as real system cursors (different for Alt
   and Ctrl).
@@ -409,6 +488,20 @@ Biggest gains first.
   - A watch that warns when graphics memory runs short.
   - The compositor starts in about 5 s instead of 14 s with Microsoft's DXC compiler beside the
     exe.
+  - Filter previews draw on the GPU canvas.
+- **Redraw caches for big documents** (from upstream 0.24): the layers below and above the one you
+  edit are kept, so repeated edits redraw less.
+- **No more one-second freezes:**
+  - Hiding, recolouring or moving a layer clipped to weighted line art went from up to 7.9 s to
+    1–2 ms; the weight follows a moment later.
+  - Ctrl-clicking a layer and marquee presses no longer take up to 1.1 s.
+  - Releasing a moved selection and opening filter previews are quicker on big pages.
+- **Merges:**
+  - Merging Shading layers went from 1.4 s to 0.3 s.
+  - Merge Flat Colors is about 3 times faster.
+- **Lighting drags** and the Solid Color picker stay smooth on big pages.
+- **The app log** records slow frames and what caused them, so slowdowns can be found from real
+  use.
 
 #### Reliability
 
@@ -425,7 +518,8 @@ Biggest gains first.
   - It no longer selects layers clipped to a hidden base.
   - Faint mask leftovers no longer steal a Ctrl+Space click.
 - **On a rotated canvas, the brush cursor is the brush's true size,** so the Shift line matches it.
-- **Strokes are no longer jagged** when zoomed out.
+- **Strokes are no longer jagged** when zoomed out: no screen-pixel staircase on slanted lines.
+- **On a rotated view,** the brush tip turns with the cursor.
 - **Fill acts like Fill** (not Opacity) on clipped layers.
 - **Lighting** now visibly lifts bright colours.
 - **Solid Color:**

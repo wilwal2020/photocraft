@@ -717,9 +717,28 @@ fn content_pixels(doc: &Document, l: &Layer) -> photocraft_raster::Surface {
     tmp.clipped = false;
     tmp.visible = true;
     let canvas = doc.bounds();
-    let buf = photocraft_compose::render_layer(&tmp, canvas);
     let fmt = doc.pixel_format();
     let n = fmt.channels();
+    // A solid colour is one pixel repeated: the canvas's tiles share one (#705), instead of a
+    // full-canvas float render converted pixel by pixel (95 ms of the user's 2125×3000 action).
+    if tmp.frame.is_none() && matches!(tmp.content, LayerContent::Fill(photocraft_doc::Fill::Solid(_))) {
+        let one = photocraft_compose::render_layer(&tmp, Rect::new(canvas.x0, canvas.y0, canvas.x0.saturating_add(1), canvas.y0.saturating_add(1)));
+        if let Some(p) = one.px.first().filter(|_| !canvas.is_empty()) {
+            let mut px = vec![0.0f32; n];
+            from_rgba_into(&fmt, *p, &mut px);
+            let mut s = photocraft_raster::Surface::new(fmt);
+            s.fill_rect(canvas, &px);
+            s.prune();
+            return s;
+        }
+    }
+    rendered_pixels(&tmp, canvas, fmt)
+}
+
+/// `l` rendered over `canvas` pixel by pixel, in `fmt`.
+fn rendered_pixels(l: &Layer, canvas: Rect, fmt: photocraft_color::PixelFormat) -> photocraft_raster::Surface {
+    let n = fmt.channels();
+    let buf = photocraft_compose::render_layer(l, canvas);
     let mut data = vec![0.0f32; buf.px.len() * n];
     for (p, out) in buf.px.iter().zip(data.chunks_exact_mut(n)) {
         from_rgba_into(&fmt, *p, out);

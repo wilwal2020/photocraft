@@ -191,6 +191,9 @@ pub struct AdjustPreview {
     session: u64,
     /// The session's [`base_document`], or None when it previews on the CPU proxy.
     base: Option<Arc<Document>>,
+    /// A layer mask target ([`mask_target`]): the committed document, whose mask each change
+    /// adjusts in a copy ([`mask_preview`]).
+    mask_base: Option<Arc<Document>>,
     region: Rect,
     /// Hash of the kind, settings and Preview checkbox (0: no dialog).
     hash: u64,
@@ -245,6 +248,40 @@ pub(crate) fn targets_channel(app: &PhotocraftApp, idx: usize, kind: &str, param
         || !app.with_mask_target(&format!("image.adjustments.{kind}"), Value::Null).is_null()
 }
 
+/// The params of Image › Adjustments `kind` when it edits the active layer's mask (`"target"`
+/// `"mask"` or `"secondMask"`) in the composite view: the mask path previews it ([`mask_preview`]).
+/// Not a mask shown on its own, a channel or the Quick Mask: those keep the CPU proxy.
+fn mask_target(app: &PhotocraftApp, idx: usize, kind: &str, params: &Value) -> Option<Value> {
+    use photocraft_engine::channel_cmds::ChannelTarget;
+    let st = app.session.documents().get(idx)?;
+    if !matches!(st.channel_view.target, ChannelTarget::Composite | ChannelTarget::LayerMask) || st.doc.quick_mask.is_some() || app.paste_goes_to_mask() {
+        return None;
+    }
+    let p = app.with_mask_target(&format!("image.adjustments.{kind}"), params.clone());
+    matches!(p.get("target").and_then(Value::as_str), Some("mask" | "secondMask")).then_some(p)
+}
+
+/// `doc` with Image › Adjustments `kind` run on the active layer's mask (`params` name it): the
+/// command itself, on a copy whose tiles are shared, so it matches what OK does. Only the mask's
+/// tiles change; the canvas composites the result as it does the layer path's (user report,
+/// 2026-12-10: Curves on a Solid Color layer's mask was laggy, since each change flattened the
+/// whole document on the CPU).
+fn mask_preview(app: &PhotocraftApp, doc: &Document, kind: &str, params: &Value) -> Option<Document> {
+    let st = app.session.active()?;
+    crate::filter_dialog::preview_document_for_target(
+        doc,
+        st.active_layer,
+        &format!("image.adjustments.{kind}"),
+        params,
+        1,
+        None,
+        st.channel_view.target,
+        &[],
+        &app.session.color.settings,
+        Some((app.session.tools.foreground, app.session.tools.background)),
+    )
+}
+
 /// FNV-1a over `parts`, never 0.
 fn hash(parts: &[&[u8]]) -> u64 {
     parts.iter().flat_map(|p| p.iter()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)) | 1
@@ -293,6 +330,7 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
     if app.adjust_preview.as_ref().is_none_or(|p| (p.doc, p.session) != (doc_id, session)) {
         let doc = st.doc.clone();
         let base = if channel_target { None } else { base_document(&doc, target).ok() };
+        let mask_base = (channel_target && cheap(app, &doc) && mask_target(app, idx, &kind, &params).is_some()).then(|| Arc::clone(&doc));
         // A target the layer path can't preview (or the GPU can't draw) falls to the CPU proxy: say
         // why (#7487), in the preview's own slot. A channel target's proxy is by design, not a
         // fallback.
@@ -302,12 +340,20 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
             None => crate::render_path::adjust_preview_ok(app),
         }
         let base = base.filter(|b| cheap(app, b)).map(Arc::new);
-        let region = if base.is_some() { region(&doc, target) } else { Rect::EMPTY };
+        // A mask reaches past its stored tiles (its default pixel changes too): the whole canvas.
+        let region = if base.is_some() {
+            region(&doc, target)
+        } else if mask_base.is_some() {
+            doc.bounds()
+        } else {
+            Rect::EMPTY
+        };
         app.adjust_preview = Some(AdjustPreview {
             doc: doc_id,
             revision,
             session,
             base,
+            mask_base,
             region,
             hash: 0,
             layer_path: false,
@@ -318,8 +364,12 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
             covered: None,
         });
     }
+    let masked = app.adjust_preview.as_ref().and_then(|p| p.mask_base.clone()).map(|m| mask_target(app, idx, &kind, &params).and_then(|mp| mask_preview(app, &m, &kind, &mp)));
     let p = app.adjust_preview.as_mut()?;
-    let built = p.base.as_ref().and_then(|b| with_settings(b, &kind, &params).ok());
+    let built = match masked {
+        Some(m) => m,
+        None => p.base.as_ref().and_then(|b| with_settings(b, &kind, &params).ok()),
+    };
     let key = TAG | ((session & 0x7_ffff) << SESSION_SHIFT) | (h & ((1 << SESSION_SHIFT) - 1));
     p.layer_path = built.is_some();
     p.shown = built.filter(|_| preview).map(|d| (Arc::new(d), key));

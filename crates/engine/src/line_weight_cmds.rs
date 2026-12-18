@@ -245,12 +245,35 @@ fn nearest_seeds(seed: &[bool], w: usize, h: usize) -> Vec<u32> {
     near
 }
 
-/// The weight's colours over `inner` (`doc`'s pixel format, row-major), for a layer that takes
-/// the line art's (user request): each pixel the colour of the line art's nearest line (read
-/// over `read`, which holds `inner`), with the layers clipped to the line art (but Line
-/// Thinning) laid over it as they are over the line art, so paint clipped to the lines colours
-/// the weight beside them too. Transparent where `weight` (the mask over `inner`) is 0.
-fn line_art_colors(doc: &Document, src: &Layer, weight: &[f32], inner: Rect, read: Rect) -> Option<Vec<f32>> {
+/// Rows one band of [`nearest_lines`] works out.
+const SEED_BAND: usize = 256;
+
+/// [`nearest_seeds`] in bands worked out at the same time, each with [`READ_MARGIN`] rows more on
+/// either side (further from a line than that, no weight is added that a stroke's own update
+/// would colour otherwise).
+fn nearest_lines(seed: &[bool], w: usize, h: usize) -> Vec<u32> {
+    use rayon::prelude::*;
+    let margin = READ_MARGIN as usize;
+    if w == 0 || h <= SEED_BAND + margin {
+        return nearest_seeds(seed, w, h);
+    }
+    let mut near = vec![u32::MAX; w * h];
+    near.par_chunks_mut(w * SEED_BAND).enumerate().for_each(|(i, out)| {
+        let top = (i * SEED_BAND).saturating_sub(margin);
+        let bottom = ((i + 1) * SEED_BAND + margin).min(h);
+        let part = nearest_seeds(&seed[top * w..bottom * w], w, bottom - top);
+        let first = (i * SEED_BAND - top) * w;
+        for (o, s) in out.iter_mut().zip(&part[first..]) {
+            *o = if *s == u32::MAX { u32::MAX } else { s.saturating_add(u32::try_from(top * w).unwrap_or(u32::MAX)) };
+        }
+    });
+    near
+}
+
+/// The colour of `src`'s nearest line at each pixel of `inner`, read over `read` (which holds
+/// it): opaque, black where there is no line near.
+fn line_colors(doc: &Document, src: &Layer, inner: Rect, read: Rect) -> Option<Surface> {
+    use rayon::prelude::*;
     if !read.contains_rect(&inner) || area(read) > MAX_PIXELS {
         return None;
     }
@@ -259,53 +282,123 @@ fn line_art_colors(doc: &Document, src: &Layer, weight: &[f32], inner: Rect, rea
         return None;
     }
     let (w, h) = (read.width() as usize, read.height() as usize);
-    let seed: Vec<bool> = own.px.iter().map(|p| p[3] >= 0.5 && !(p[3] > 0.99 && 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2] > PAPER_LUMA)).collect();
-    let near = nearest_seeds(&seed, w, h);
-    let mut px = Vec::with_capacity(area(inner) as usize);
-    for y in inner.y0..inner.y1 {
-        let row = (y - read.y0) as usize * w;
-        for x in inner.x0..inner.x1 {
-            let s = near.get(row + (x - read.x0) as usize).copied().unwrap_or(u32::MAX);
-            let c = own.px.get(s as usize).map_or([0.0, 0.0, 0.0, 1.0], |p| [p[0], p[1], p[2], 1.0]);
-            px.push(c);
+    let seed: Vec<bool> = own.px.par_iter().map(|p| p[3] >= 0.5 && !(p[3] > 0.99 && 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2] > PAPER_LUMA)).collect();
+    let near = nearest_lines(&seed, w, h);
+    let (x0, y0, iw) = ((inner.x0 - read.x0) as usize, (inner.y0 - read.y0) as usize, inner.width() as usize);
+    let mut px = vec![[0.0, 0.0, 0.0, 1.0]; area(inner) as usize];
+    px.par_chunks_mut(iw.max(1)).enumerate().for_each(|(y, row)| {
+        let at = (y0 + y) * w + x0;
+        for (o, s) in row.iter_mut().zip(near.get(at..at + iw).unwrap_or(&[])) {
+            if let Some(p) = own.px.get(*s as usize) {
+                *o = [p[0], p[1], p[2], 1.0];
+            }
         }
-    }
-    let fmt = doc.pixel_format();
-    let base = photocraft_compose::Buffer { rect: inner, px };
-    let clipped: Vec<Layer> = clipped_to(doc, src.id).into_iter().filter(|l| l.line_thin.is_none() && l.line_weight.is_none()).cloned().collect();
-    let shown = if clipped.is_empty() {
-        base
-    } else {
-        let mut lines = Layer::new("line art", LayerContent::Raster(crate::cmd::file_cmds::buffer_surface(&base, fmt)));
-        lines.visible = true;
-        let mut children = vec![lines];
-        children.extend(clipped);
-        let out = photocraft_compose::render_layer_in(doc, &Layer::group("clip group", children), inner);
-        if out.rect != inner {
-            return None;
-        }
-        out
-    };
-    let n = fmt.channels();
-    let mut data = vec![0f32; shown.px.len() * n];
-    for ((p, out), m) in shown.px.iter().zip(data.chunks_exact_mut(n)).zip(weight) {
-        let c = if *m > 0.0 { [p[0], p[1], p[2], 1.0] } else { [0.0; 4] };
-        photocraft_raster::from_rgba_into(&fmt, c, out);
-    }
-    Some(data)
+    });
+    Some(crate::cmd::file_cmds::buffer_surface(&photocraft_compose::Buffer { rect: inner, px }, doc.pixel_format()))
 }
 
-/// Where the layers clipped to `source` changed from `before` to `doc`: nothing, the rects their
-/// pixels changed in, or the whole page (one added, removed, shown, hidden, or restyled).
-pub(crate) fn clip_change(before: &Document, doc: &Document, source: LayerId, page: Rect) -> Rect {
-    let (now, was) = (clipped_to(doc, source), clipped_to(before, source));
-    if now.len() != was.len() || now.iter().zip(&was).any(|(a, b)| a.id != b.id) {
-        return page;
+/// The [`line_colors`] of the whole page for the line art last asked for. They don't depend on
+/// the layers clipped to it, so hiding, fading or painting on one (user report: each lagged)
+/// needn't find every line's colour again.
+struct PageColors {
+    /// The line art they are of, as it was.
+    src: Layer,
+    page: Rect,
+    colors: Surface,
+}
+
+fn page_colors(doc: &Document, src: &Layer) -> Option<Surface> {
+    static LAST: std::sync::Mutex<Option<PageColors>> = std::sync::Mutex::new(None);
+    let page = doc.bounds();
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = last.as_ref()
+        && c.src.id == src.id
+        && c.page == page
+        && c.colors.format() == doc.pixel_format()
+        && changed(&c.src, src, page).is_none()
+    {
+        return Some(c.colors.clone());
     }
-    now.iter().zip(&was).fold(Rect::EMPTY, |r, (a, b)| {
-        let props = a.visible != b.visible || a.opacity != b.opacity || a.fill_opacity != b.fill_opacity || a.blend != b.blend || a.effects != b.effects;
-        if props { page } else { r.union(&changed(b, a, page).unwrap_or(Rect::EMPTY)) }
-    })
+    *last = None;
+    let colors = line_colors(doc, src, page, page)?;
+    *last = Some(PageColors { src: plain(src), page, colors: colors.clone() });
+    Some(colors)
+}
+
+/// The weight's colours over `inner` (`doc`'s pixel format, row-major), for a layer that takes
+/// the line art's (user request): each pixel the colour of the line art's nearest line (read
+/// over `read`, which holds `inner`; with `same_lines`, when the line art itself didn't change,
+/// or over the whole page from [`page_colors`]), with the layers clipped to the line art (but Line Thinning) laid over
+/// it as they are over the line art, so paint clipped to the lines colours the weight beside
+/// them too. Transparent where `weight` (the mask over `inner`) is 0.
+fn line_art_colors(doc: &Document, src: &Layer, weight: &[f32], inner: Rect, read: Rect, same_lines: bool) -> Option<Vec<f32>> {
+    use rayon::prelude::*;
+    let colors = (same_lines || inner == doc.bounds()).then(|| page_colors(doc, src)).flatten();
+    let colors = match colors {
+        Some(c) => c,
+        None => line_colors(doc, src, inner, read)?,
+    };
+    let fmt = doc.pixel_format();
+    let mut lines = Layer::new("line art", LayerContent::Raster(colors));
+    lines.visible = true;
+    let mut children = vec![lines];
+    children.extend(clipped_to(doc, src.id).into_iter().filter(|l| !l.is_line_work()).cloned());
+    let group = Layer::group("clip group", children);
+    // Bands side by side: the rest is per pixel, or reaches as far as the renderer reads.
+    let (w, n) = (inner.width() as usize, fmt.channels());
+    let mut data = vec![0f32; area(inner) as usize * n];
+    let ok = data.par_chunks_mut((w * n * SEED_BAND).max(1)).zip(weight.par_chunks((w * SEED_BAND).max(1))).enumerate().map(|(i, (out, weight))| {
+        // Only as wide as there is weight.
+        let y0 = inner.y0 + (i * SEED_BAND) as i32;
+        let band = Rect::new(inner.x0, y0, inner.x1, (y0 + SEED_BAND as i32).min(inner.y1));
+        let (mut a, mut b, mut top, mut bottom) = (w, 0, usize::MAX, 0);
+        for (y, row) in weight.chunks_exact(w.max(1)).enumerate() {
+            if let Some(first) = row.iter().position(|m| *m > 0.0) {
+                a = a.min(first);
+                b = b.max(row.iter().rposition(|m| *m > 0.0).map_or(0, |x| x + 1));
+                (top, bottom) = (top.min(y), y + 1);
+            }
+        }
+        if a >= b {
+            return true;
+        }
+        let part = Rect::new(band.x0 + a as i32, band.y0 + top as i32, band.x0 + b as i32, band.y0 + bottom as i32);
+        let shown = photocraft_compose::render_layer_in(doc, &group, part);
+        if shown.rect != part {
+            return false;
+        }
+        for (y, row) in shown.px.chunks_exact(b - a).enumerate() {
+            let at = (top + y) * w + a;
+            for (x, p) in row.iter().enumerate() {
+                if weight.get(at + x).is_some_and(|m| *m > 0.0)
+                    && let Some(o) = out.get_mut((at + x) * n..(at + x + 1) * n)
+                {
+                    photocraft_raster::from_rgba_into(&fmt, [p[0], p[1], p[2], 1.0], o);
+                }
+            }
+        }
+        true
+    });
+    ok.reduce(|| true, |a, b| a && b).then_some(data)
+}
+
+/// Where the layers clipped to `source` (but the line work ones, which colour nothing) changed
+/// what they show from `before` to `doc`: what the step from one to the other would redraw if
+/// they lay over a page filled with colour, not the line art's own pixels, as the weight goes
+/// beyond those. The whole page when that can't be told.
+pub(crate) fn clip_change(before: &Document, doc: &Document, source: LayerId, page: Rect) -> Rect {
+    let over_a_fill = |d: &Document| {
+        let mut base = Layer::new("", LayerContent::Fill(Fill::Solid(Color::BLACK.in_mode(doc.mode))));
+        base.id = source;
+        let above = clipped_to(d, source).into_iter().filter(|l| !l.is_line_work()).map(|l| {
+            let mut l = l.clone();
+            l.clipped = false;
+            l
+        });
+        let layers = std::iter::once(base).chain(above).collect();
+        Document { layers, ..d.clone() }
+    };
+    crate::cmd::layer_multi_cmds::step_damage(&over_a_fill(before), &over_a_fill(doc)).map_or(page, |r| r.intersect(&page))
 }
 
 /// Whether `l` is a Line Weight layer that takes its line art's colours (and holds them).
@@ -386,6 +479,149 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Rect {
     jobs(before, doc, false).into_iter().fold(thinned, |out, (id, r, only)| out.union(&regenerate(doc, id, r, only)))
 }
 
+/// Line work over this many pixels in all waits for [`Later`] (less is made in a few milliseconds).
+const LATER_PIXELS: u64 = 512 * 512;
+
+/// Line work made again on a thread after the edit it follows (user's log, 2026-12-13: hiding a
+/// layer clipped to weighted line art stopped the app for 0.6 to 1 s while the weight's colours
+/// were worked out for the whole page): the edit shows at once, the weight a moment later.
+/// [`Session::settle_line_work`] waits for it before anything else is done to the document; the
+/// further steps of one drag ([`Session::line_work_follows`]) don't wait, and are worked out
+/// together when the thread is done with the step before them.
+pub(crate) struct Later {
+    /// The document the thread works from.
+    snap: std::sync::Arc<Document>,
+    /// The document changed again since.
+    again: bool,
+    job: std::thread::JoinHandle<Vec<Worked>>,
+}
+
+/// The line work the edit from `before` to `snap` calls for. As in [`refresh`], the weight works
+/// from the thinned lines.
+fn work(before: &Document, mut snap: std::sync::Arc<Document>) -> Vec<Worked> {
+    let mut done = Vec::new();
+    for thin in [true, false] {
+        for (id, r, colors_only) in jobs(before, &snap, thin) {
+            if let Some(w) = work_out(&snap, id, r, colors_only) {
+                apply(std::sync::Arc::make_mut(&mut snap), &w);
+                done.push(w);
+            }
+        }
+    }
+    done
+}
+
+/// Whether the line work the edit from `before` to `doc` calls for is worth a [`Later`]. Not for a
+/// layer without its mask yet: the command making it may go on to read it.
+pub(crate) fn can_wait(before: &Document, doc: &Document) -> bool {
+    if cfg!(target_arch = "wasm32") || !any_line_work(&doc.layers, 0) {
+        return false;
+    }
+    let mut all = jobs(before, doc, true);
+    all.extend(jobs(before, doc, false));
+    let pixels = all.iter().fold(0u64, |n, (_, r, _)| n.saturating_add(area(*r)));
+    pixels >= LATER_PIXELS && all.iter().all(|(id, _, _)| doc.layer(*id).is_some_and(|l| l.mask.is_some()))
+}
+
+impl Session {
+    /// Line work over a large area is made on a thread after the edit ([`Session::poll_line_work`]
+    /// puts it in): for the app, which shows the edit meanwhile.
+    pub fn set_line_work_later(&mut self, on: bool) {
+        self.line_work_later = on;
+    }
+
+    /// Whether an edit with this `coalesce` key is a further step of the drag whose line work is
+    /// on its way: one history step with it, so no history state is left with half of an edit.
+    pub(crate) fn line_work_follows(&self, key: Option<&str>) -> bool {
+        let (Some(l), Some(st), Some(key)) = (&self.line_work, self.active(), key) else { return false };
+        self.line_work_later && l.snap.id == st.doc.id && st.coalesce.as_deref() == Some(key) && st.history.can_undo()
+    }
+
+    /// Starts the line work for the edit of the active document from `before`, or leaves it for
+    /// when the one under way is done.
+    pub(crate) fn start_line_work(&mut self, before: std::sync::Arc<Document>) {
+        if let Some(l) = &mut self.line_work {
+            l.again = true;
+            return;
+        }
+        let Some(snap) = self.active().map(|st| st.doc.clone()) else { return };
+        let (from, doc) = (before.clone(), snap.clone());
+        match std::thread::Builder::new().name("line weight (after an edit)".into()).spawn(move || work(&from, doc)) {
+            Ok(job) => self.line_work = Some(Later { snap, again: false, job }),
+            Err(_) => {
+                let done = work(&before, snap.clone());
+                self.put_line_work(snap.id, &done);
+            }
+        }
+    }
+
+    /// Whether line work is still on its way.
+    pub fn line_work_pending(&self) -> bool {
+        self.line_work.is_some()
+    }
+
+    /// Puts finished line work in its document, and starts it again for what changed meanwhile.
+    /// Returns whether there was any.
+    pub fn poll_line_work(&mut self) -> bool {
+        let Some(l) = self.line_work.take_if(|l| l.job.is_finished()) else { return false };
+        let active = self.active().is_some_and(|st| st.doc.id == l.snap.id);
+        let again = l.again;
+        let snap = self.finish_line_work(l);
+        if again && active {
+            self.start_line_work(snap);
+        } else if again {
+            self.line_work_since(&snap);
+        }
+        true
+    }
+
+    /// Waits for line work on its way and puts it in its document: before anything reads or
+    /// changes the document, so no later step, file or history state has half of an edit.
+    pub fn settle_line_work(&mut self) {
+        if let Some(l) = self.line_work.take() {
+            let again = l.again;
+            let snap = self.finish_line_work(l);
+            if again {
+                self.line_work_since(&snap);
+            }
+        }
+    }
+
+    /// Waits for `l` and puts its work in. Returns the document it worked from.
+    fn finish_line_work(&mut self, l: Later) -> std::sync::Arc<Document> {
+        // A panic on the thread leaves the masks as they were (logged by the panic hook).
+        let done = l.job.join().unwrap_or_default();
+        self.put_line_work(l.snap.id, &done);
+        l.snap
+    }
+
+    /// The line work for what changed since `snap`, here and now.
+    fn line_work_since(&mut self, snap: &Document) {
+        let Some(doc) = self.docs.iter().find(|st| st.doc.id == snap.id).map(|st| st.doc.clone()) else { return };
+        let done = work(snap, doc);
+        self.put_line_work(snap.id, &done);
+    }
+
+    /// Writes worked-out line work: part of the edit before it, so no history state of its own.
+    fn put_line_work(&mut self, doc: photocraft_doc::DocId, done: &[Worked]) {
+        let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == doc) else { return };
+        if done.is_empty() {
+            return;
+        }
+        let before = st.doc.clone();
+        let d = std::sync::Arc::make_mut(&mut st.doc);
+        let changed = done.iter().fold(Rect::EMPTY, |r, w| r.union(&apply(d, w)));
+        crate::session::drop_unmasked_fill_caches(&before, &mut d.layers, 0);
+        if changed.is_empty() {
+            return;
+        }
+        let clean = !st.is_dirty();
+        st.bump_revision(clean);
+        st.last_damage = Some(changed);
+        st.derived_damage = Rect::EMPTY;
+    }
+}
+
 /// The Line Thinning (`thin`) or Line Weight layers to make again, where, and whether only their
 /// colours (the line art's, see [`line_art_colors`]) are to be made again.
 fn jobs(before: &Document, doc: &Document, thin: bool) -> Vec<(LayerId, Rect, bool)> {
@@ -443,7 +679,8 @@ fn regenerate(doc: &mut Document, id: LayerId, changed: Rect, colors_only: bool)
 pub(crate) struct Worked {
     id: LayerId,
     inner: Rect,
-    values: Vec<f32>,
+    /// `None`: the mask is kept.
+    values: Option<Vec<f32>>,
     colors: Option<Vec<f32>>,
 }
 
@@ -453,20 +690,30 @@ fn work_out(doc: &Document, id: LayerId, changed: Rect, colors_only: bool) -> Op
     let page = doc.bounds();
     let l = doc.layer(id)?;
     let src = doc.layer(l.line_source()?)?;
+    if let (true, true, Some(m)) = (colors_only, takes_colors(l), &l.mask) {
+        // The weight stays: its colours change where the layers over the lines did, and only
+        // where there is weight to colour.
+        let inner = changed.intersect(&page).intersect(&m.surface.content_bounds());
+        if inner.is_empty() {
+            return None;
+        }
+        let values = m.surface.read_region(inner);
+        let colors = line_art_colors(doc, src, &values, inner, inner.inflate(READ_MARGIN).intersect(&page), true)?;
+        return Some(Worked { id, inner, values: None, colors: Some(colors) });
+    }
     let mut inner = changed.inflate(REDO_MARGIN).intersect(&page);
     let whole = l.mask.is_none() || area(inner) as f64 > area(page) as f64 * WHOLE_SHARE;
     if whole {
         inner = page;
     }
     let read = inner.inflate(READ_MARGIN).intersect(&page);
-    let values = match (l.line_thin.as_deref(), l.line_weight.as_deref(), &l.mask) {
-        (None, Some(_), Some(m)) if colors_only && takes_colors(l) => m.surface.read_region(inner),
-        (Some(s), _, _) => crate::line_thin_cmds::removal(doc, src, s, l.second_mask.as_ref(), inner, read)?,
-        (None, Some(s), _) => weight(doc, src, s, l.second_mask.as_ref(), inner, read)?,
-        (None, None, _) => return None,
+    let values = match (l.line_thin.as_deref(), l.line_weight.as_deref()) {
+        (Some(s), _) => crate::line_thin_cmds::removal(doc, src, s, l.second_mask.as_ref(), inner, read)?,
+        (None, Some(s)) => weight(doc, src, s, l.second_mask.as_ref(), inner, read)?,
+        (None, None) => return None,
     };
-    let colors = if takes_colors(l) { line_art_colors(doc, src, &values, inner, read) } else { None };
-    Some(Worked { id, inner, values, colors })
+    let colors = if takes_colors(l) { line_art_colors(doc, src, &values, inner, read, false) } else { None };
+    Some(Worked { id, inner, values: Some(values), colors })
 }
 
 /// Writes worked-out weight into its layer's mask: only the pixels that differ, so the rest of
@@ -500,6 +747,7 @@ fn apply_colors(doc: &mut Document, w: &Worked) -> Rect {
 
 /// Writes a worked-out mask (see [`apply`]).
 fn apply_mask(doc: &mut Document, w: &Worked) -> Rect {
+    let Some(values) = &w.values else { return Rect::EMPTY };
     let Some(l) = doc.layer_mut(w.id) else { return Rect::EMPTY };
     let fresh = l.mask.is_none();
     let mask = l.mask.get_or_insert_with(LayerMask::hide_all);
@@ -507,16 +755,16 @@ fn apply_mask(doc: &mut Document, w: &Worked) -> Rect {
     // whole page's weight too.
     let r = if fresh || mask.surface.format() != PixelFormat::GRAY8 {
         mask.surface = Surface::with_default(PixelFormat::GRAY8, &[0.0]);
-        mask.surface.write_region(w.inner, &w.values);
+        mask.surface.write_region(w.inner, values);
         w.inner
     } else {
         let old = mask.surface.read_region(w.inner);
-        let Some(d) = differ(&old, &w.values, w.inner, 1) else { return Rect::EMPTY };
+        let Some(d) = differ(&old, values, w.inner, 1) else { return Rect::EMPTY };
         let width = w.inner.width() as usize;
         let mut part = Vec::with_capacity(d.width() as usize * d.height() as usize);
         for y in d.y0..d.y1 {
             let row = (y - w.inner.y0) as usize * width;
-            part.extend_from_slice(&w.values[row + (d.x0 - w.inner.x0) as usize..row + (d.x1 - w.inner.x0) as usize]);
+            part.extend_from_slice(&values[row + (d.x0 - w.inner.x0) as usize..row + (d.x1 - w.inner.x0) as usize]);
         }
         mask.surface.write_region(d, &part);
         d

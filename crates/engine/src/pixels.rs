@@ -140,6 +140,68 @@ pub fn adjust_mask(s: &mut Surface, adj: &Adjustment, selection: Option<&Surface
     adjust_mask_with_transfer(s, adj, selection, adjust::Transfer::for_document(photocraft_color::ColorMode::Grayscale, s.format().sample), false)
 }
 
+/// How many mask tiles are adjusted in parallel at a time: their buffers are held together, not
+/// the whole mask's.
+const MASK_BATCH: usize = 64;
+
+/// `adjusted_with_transfer` over each of `rects` of `s`, on every core (user report, 2026-12-10:
+/// Curves on a layer mask was slow, a tile at a time on one core: 750 ms on 4000 × 3000).
+fn adjusted_batch(
+    s: &Surface,
+    rects: &[Rect],
+    adj: &Adjustment,
+    selection: Option<&Surface>,
+    mode: photocraft_color::ColorMode,
+    transfer: adjust::Transfer,
+) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    rects.par_iter().map(|r| adjusted_with_transfer(s, *r, adj, selection, mode, transfer)).collect()
+}
+
+/// Adjustments whose result at a pixel depends on its value alone (not its place or neighbours).
+fn per_value(adj: &Adjustment) -> bool {
+    matches!(
+        adj,
+        Adjustment::BrightnessContrast { .. }
+            | Adjustment::Levels { .. }
+            | Adjustment::Curves { .. }
+            | Adjustment::Exposure { .. }
+            | Adjustment::Vibrance { .. }
+            | Adjustment::HueSaturation { .. }
+            | Adjustment::ColorBalance { .. }
+            | Adjustment::BlackWhite { .. }
+            | Adjustment::PhotoFilter { .. }
+            | Adjustment::ChannelMixer { .. }
+            | Adjustment::ColorLookup { .. }
+            | Adjustment::Invert
+            | Adjustment::Posterize { .. }
+            | Adjustment::Threshold { .. }
+            | Adjustment::GradientMap { .. }
+            | Adjustment::SelectiveColor { .. }
+    )
+}
+
+/// For a one-channel 8- or 16-bit plane and a [`per_value`] adjustment: what each stored value
+/// becomes, as `adjusted_with_transfer` encodes it, from one pass over every possible value (256 or
+/// 65536) instead of one per pixel.
+fn plane_table(fmt: photocraft_color::PixelFormat, adj: &Adjustment, mode: photocraft_color::ColorMode, transfer: adjust::Transfer) -> Option<Vec<f32>> {
+    let levels: u32 = match fmt.sample {
+        photocraft_color::SampleType::U8 => 256,
+        photocraft_color::SampleType::U16 => 65536,
+        photocraft_color::SampleType::F32 => return None,
+    };
+    if fmt.channels() != 1 || !per_value(adj) {
+        return None;
+    }
+    let r = Rect::from_xywh(0, 0, 256, levels / 256);
+    let mut all = Surface::new(fmt);
+    let max = (levels - 1) as f32;
+    let values: Vec<f32> = (0..levels).map(|i| i as f32 / max).collect();
+    all.write_region(r, &values);
+    let table = adjusted_with_transfer(&all, r, adj, None, mode, transfer);
+    (table.len() == levels as usize).then_some(table)
+}
+
 /// A native component is scalar, but Exposure must retain its source document's tone transfer.
 pub(crate) fn adjust_mask_with_transfer(
     s: &mut Surface,
@@ -162,9 +224,12 @@ pub(crate) fn adjust_mask_with_transfer(
         let mask_default = Surface::with_default(sel.format(), &sel.default_pixel());
         let mut out = Surface::with_default(fmt, &adjusted_with_transfer(&blank, unit, adj, Some(&mask_default), mode, transfer));
         let stored: std::collections::BTreeSet<_> = s.tiles().map(|(c, _)| *c).chain(sel.tiles().map(|(c, _)| *c)).collect();
-        for coord in stored {
-            let r = coord.rect();
-            out.try_write_region(r, &adjusted_with_transfer(s, r, adj, selection, mode, transfer)).map_err(|e| e.to_string())?;
+        let rects: Vec<Rect> = stored.into_iter().map(|c| c.rect()).collect();
+        for chunk in rects.chunks(MASK_BATCH) {
+            for (r, data) in chunk.iter().zip(adjusted_batch(s, chunk, adj, selection, mode, transfer)) {
+                out.try_write_region(*r, &data).map_err(|e| e.to_string())?;
+                photocraft_raster::scratch::give(data);
+            }
         }
         out.prune();
         *s = out;
@@ -187,10 +252,12 @@ pub(crate) fn adjust_mask_with_transfer(
             }
             tile_rects(r).collect()
         };
-        for t in &tiles {
-            let out = adjusted_with_transfer(s, *t, adj, Some(sel), mode, transfer);
-            s.write_region(*t, &out);
-            photocraft_raster::scratch::give(out);
+        // Each tile reads only itself, so a batch is read before any of it is written.
+        for chunk in tiles.chunks(MASK_BATCH) {
+            for (t, out) in chunk.iter().zip(adjusted_batch(s, chunk, adj, Some(sel), mode, transfer)) {
+                s.write_region(*t, &out);
+                photocraft_raster::scratch::give(out);
+            }
         }
         if !tiles.is_empty() {
             s.prune();
@@ -203,10 +270,30 @@ pub(crate) fn adjust_mask_with_transfer(
     // Everything the mask doesn't store reads as its default, which `out` already holds adjusted.
     // So only the stored tiles are adjusted, not the (possibly huge) rectangle around them.
     let stored: Vec<Rect> = s.tiles().map(|(c, _)| c.rect()).collect();
-    for r in stored {
-        let data = adjusted_with_transfer(s, r, adj, None, mode, transfer);
-        out.write_region(r, &data);
-        photocraft_raster::scratch::give(data);
+    let table = plane_table(fmt, adj, mode, transfer);
+    for chunk in stored.chunks(MASK_BATCH) {
+        let done = match &table {
+            // Each value looked up (user report, 2026-12-10: Curves on a layer mask was slow).
+            Some(t) => {
+                use rayon::prelude::*;
+                let max = (t.len() - 1) as f32;
+                chunk
+                    .par_iter()
+                    .map(|r| {
+                        let mut d = s.read_region(*r);
+                        for v in &mut d {
+                            *v = t.get((v.clamp(0.0, 1.0) * max + 0.5) as usize).copied().unwrap_or(*v);
+                        }
+                        d
+                    })
+                    .collect()
+            }
+            None => adjusted_batch(s, chunk, adj, None, mode, transfer),
+        };
+        for (r, data) in chunk.iter().zip(done) {
+            out.write_region(*r, &data);
+            photocraft_raster::scratch::give(data);
+        }
     }
     out.prune();
     *s = out;

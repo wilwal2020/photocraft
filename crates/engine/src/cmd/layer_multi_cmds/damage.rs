@@ -174,6 +174,7 @@ fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
         // Settings only: the mask they make is compared above.
         line_weight: _,
         line_thin: _,
+        lighting: _,
         xmp: _,
     } = a;
     *id == b.id

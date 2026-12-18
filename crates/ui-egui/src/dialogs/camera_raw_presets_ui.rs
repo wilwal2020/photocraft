@@ -84,7 +84,9 @@ fn keep(folders: Vec<(String, Source)>, list: Arc<Vec<PresetFile>>) {
     *SCANNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((folders, list));
 }
 
-/// Lists the presets in the background at startup, so the first Camera Raw window has them.
+/// Lists the presets in the background at startup, so the first Camera Raw window has them, and
+/// then the creative profiles they may name (user report: the first preset picked froze the
+/// window for ten seconds while every profile file was opened).
 pub(crate) fn prefetch(dirs: &CameraRawPresetDirs) {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -95,6 +97,7 @@ pub(crate) fn prefetch(dirs: &CameraRawPresetDirs) {
         let _ = std::thread::Builder::new().name("camera-raw-presets".into()).spawn(move || {
             let list = Arc::new(store::scan(&folders));
             keep(folders, list);
+            xmp::prefetch_profiles();
         });
     }
     #[cfg(target_arch = "wasm32")]

@@ -1,11 +1,11 @@
 //! A device lost between two polls (a DirectX 12 device removal, #13529) makes wgpu panic inside
 //! `Queue::write_*` before its lost callback has run. The canvas must turn that into a recorded
-//! loss, not a panic that closes the app.
+//! panic (and, once the device reports the loss, a loss), not a panic that closes the app.
 
 use super::*;
 
 #[test]
-fn queue_writes_on_a_lost_device_record_the_loss_instead_of_panicking() {
+fn a_panicking_queue_write_is_recorded_and_the_gpu_is_left_alone() {
     let _gpu = photocraft_testkit::gpu_lock();
     let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| egui_kittest::wgpu::create_render_state(wgpu_setup(), Default::default())));
     let Ok(rs) = rs else {
@@ -18,27 +18,32 @@ fn queue_writes_on_a_lost_device_record_the_loss_instead_of_panicking() {
     assert!(gpu.health.is_ok());
     // wgpu's `Device::destroy` leaves later queue writes quiet (they are accepted), so the panic of a
     // device removed by the driver is injected: a write that panics like wgpu does.
-    let panicked = gpu.health.guard(|| -> () { std::panic::panic_any("Error in Queue::write_texture: Parent device is lost".to_string()) });
+    let panicked = gpu.health.guard(Some(&rs.device), || -> () { std::panic::panic_any("Error in Queue::write_texture: Parent device is lost".to_string()) });
     assert_eq!(panicked, None);
     let wrote = gpu.upload_rect(1, [0, 0], [8, 8], &rgba);
-    assert!(!wrote, "a write on a lost device must not report success");
-    assert!(!gpu.health.is_ok(), "the lost device must be recorded");
-    assert!(gpu.fault().is_some_and(|f| f.is_lost()));
+    assert!(!wrote, "a write after the panic must not report success");
+    // The device itself answers, so this is a panic and not a loss, whatever its text says.
+    assert!(gpu.fault().is_some_and(|f| f.is_panic()), "{:?}", gpu.fault());
+    assert!(!gpu.health.device_lost());
     // And never touched again: every upload path now skips quietly.
     gpu.upload_full(1, [8, 8], &rgba);
     assert!(!gpu.upload_rect(1, [0, 0], [8, 8], &rgba));
 }
 
-/// The guard itself: a panic inside GPU work (a wgpu-style message) marks the device lost, the
-/// work is skipped afterwards, and no panic escapes.
+/// The guard itself: a panic inside GPU work is recorded, the work is skipped afterwards, and no
+/// panic escapes. A loss the device reports later still takes over.
 #[test]
-fn a_panicking_gpu_frame_marks_the_device_lost() {
+fn a_panicking_gpu_frame_stops_the_gpu_until_the_device_decides() {
     let health = photocraft_gpu::DeviceHealth::new();
-    let ran = health.guard(|| -> u32 { std::panic::panic_any("Error in Queue::write_texture: Parent device is lost".to_string()) });
+    let ran = health.guard(None, || -> u32 { std::panic::panic_any("Error in Queue::write_texture: Parent device is lost".to_string()) });
     assert_eq!(ran, None);
-    assert!(health.device_lost());
-    assert!(health.fault().is_some_and(|f| f.is_lost()));
-    assert_eq!(health.guard(|| 1), None, "no GPU work once the device is lost");
+    assert!(!health.device_lost());
+    assert!(health.fault().is_some_and(|f| f.is_panic()));
+    assert_eq!(health.guard(None, || 1), None, "no GPU work after a panic");
+    health.mark(photocraft_gpu::Fault::Error("validation".into()));
+    assert!(health.fault().is_some_and(|f| f.is_panic()), "an error does not hide the panic");
+    health.mark(photocraft_gpu::Fault::Lost("removed".into()));
+    assert!(health.fault().is_some_and(|f| f.is_lost()), "a loss does");
     let ok = photocraft_gpu::DeviceHealth::new();
-    assert_eq!(ok.guard(|| 7), Some(7));
+    assert_eq!(ok.guard(None, || 7), Some(7));
 }

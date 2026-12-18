@@ -67,9 +67,9 @@ impl Colours {
 /// The inpainting network as [`fill`] calls it: planar RGB (`SIDE × SIDE`, 0–1, zero in the hole)
 /// and its mask (1 = fill) in, planar RGB (0–1) out.
 ///
-/// The third argument is a hint for the masked pixels (planar RGB on the same grid), when the fill
-/// redoes an earlier one: a model that can start from it (diffusion) keeps its shapes; one that
-/// can't (LaMa) ignores it.
+/// The third argument is a hint for the masked pixels (planar RGB on the same grid): what is there
+/// now, for a model that removes what it sees ([`Options::see_hole`], OSOR), or an earlier fill
+/// when the fill redoes one ([`fill_from`]). LaMa ignores it.
 pub type Model<'a> = dyn FnMut(&[f32], &[f32], Option<&[f32]>) -> Result<Vec<f32>, MlError> + 'a;
 
 /// What [`fill`] works on.
@@ -191,10 +191,13 @@ pub struct Options {
     /// Take the model's small wanderings in tone out and put back the fine texture (grain, a
     /// halftone screen) it smoothed away ([`restore_detail`]).
     pub detail: bool,
+    /// The model is shown what is in the hole (the hint): it removes an object it sees rather than
+    /// filling an unknown area (OSOR). Transparent pixels it is to fill are shown mid-grey.
+    pub see_hole: bool,
 }
 
 /// LaMa's: 512 square, refined, corrected, its tone settled and its texture restored.
-pub const LAMA: Options = Options { side: SIDE, refine: true, max_runs: 48, correct: true, rings: true, detail: true };
+pub const LAMA: Options = Options { side: SIDE, refine: true, max_runs: 48, correct: true, rings: true, detail: true, see_hole: false };
 
 /// LaMa's Quality mode (the Remove tool's Quality: High): the same model at 1024 square, so a
 /// hole up to 896 pixels across is filled 1:1 instead of shrunk to 512, and a larger one is shrunk
@@ -202,10 +205,12 @@ pub const LAMA: Options = Options { side: SIDE, refine: true, max_runs: 48, corr
 /// fewer runs for a large hole. Measured on a public-domain photo (RTX 5070 Laptop, DirectML): a
 /// 700 × 420 hole kept 61 % of its surroundings' sharpness instead of 43 %, in 1.3 s instead of
 /// 1.8 s. Averaging each run with a run on the mirrored crop was tried and blurred texture.
-pub const LAMA_QUALITY: Options = Options { side: 1024, refine: true, max_runs: 24, correct: true, rings: true, detail: true };
+pub const LAMA_QUALITY: Options = Options { side: 1024, refine: true, max_runs: 24, correct: true, rings: true, detail: true, see_hole: false };
 
-/// Stable Diffusion's: 512 square, refined in one hinted pass, corrected.
-pub const DIFFUSION: Options = Options { side: 512, refine: true, max_runs: 24, correct: true, rings: false, detail: false };
+/// OSOR's ([`crate::osor`]): 512 square, shown the hole, corrected, not refined. A refinement tile
+/// would show it the shrunk fill rather than the object, which it has nothing to remove from; one
+/// run sees the whole object and its surroundings. Its fills keep their own texture.
+pub const OSOR: Options = Options { side: 512, refine: false, max_runs: 1, correct: true, rings: false, detail: false, see_hole: true };
 
 /// The square crop the model sees for `group`: its extent plus context, at least [`SIDE`],
 /// centred on it and moved inside the canvas. A group up to `SIDE - 2 × FULL_RES_MARGIN` across
@@ -351,10 +356,13 @@ enum Px {
 
 /// Read `crop` in bands and shrink or enlarge it to the model's `side`. `state(k)` says, for
 /// window pixel `k`, where its value comes from (pixels outside the window are the source's).
+#[allow(clippy::too_many_arguments)]
 fn sample(
     req: &Request,
     crop: Rect,
     side: usize,
+    // The model is shown the hole's pixels as the hint ([`Options::see_hole`]).
+    see: bool,
     out: &[f32],
     state: &dyn Fn(usize) -> Px,
     read: &mut dyn FnMut(Rect) -> Vec<f32>,
@@ -433,6 +441,8 @@ fn sample(
                     Colours::Gray => [c(0), c(0), c(0)],
                 };
                 *slot = match st {
+                    Px::Masked if see && clear => [0.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.5],
+                    Px::Masked if see => [0.0, 0.0, 0.0, 1.0, rgb[0], rgb[1], rgb[2]],
                     Px::Masked => [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
                     Px::Redo => [0.0, 0.0, 0.0, 1.0, rgb[0], rgb[1], rgb[2]],
                     Px::Source | Px::Out => [rgb[0], rgb[1], rgb[2], 0.0, rgb[0], rgb[1], rgb[2]],
@@ -468,7 +478,7 @@ fn sample(
     let (holes, hint) = rest.split_at(n);
     // A cell any hole pixel reaches is filled; its colour is zeroed as the model expects.
     let mask: Vec<f32> = holes.iter().map(|m| if *m > 1e-6 { 1.0 } else { 0.0 }).collect();
-    let hint = redone.then(|| hint.to_vec());
+    let hint = (redone || see).then(|| hint.to_vec());
     let mut rgb = rgb.to_vec();
     for (p, m) in mask.iter().enumerate() {
         if *m > 0.0 {
@@ -748,7 +758,7 @@ pub fn fill_with(req: &Request, read: &mut dyn FnMut(Rect) -> Vec<f32>, model: &
 
 /// [`fill_with`] from a first fill of the hole: `start` is the window's pixels (as
 /// [`Request::pixels`]) with the hole already filled, and every run is hinted with it, so a model
-/// that can start from a hint ([`crate::diffusion`]) redraws it instead of starting from nothing.
+/// that can start from a hint redraws it instead of starting from nothing.
 pub fn fill_from(
     req: &Request,
     start: Option<&[f32]>,
@@ -790,7 +800,7 @@ pub fn fill_from(
                 Px::Source
             }
         };
-        let input = sample(req, crop, side, &out, &state, read, ctl)?;
+        let input = sample(req, crop, side, opts.see_hole, &out, &state, read, ctl)?;
         let merged = run_model(model, &input, opts)?;
         runs += 1;
         let planes: Vec<&[f32]> = merged.chunks_exact(n).collect();
@@ -931,7 +941,7 @@ fn refine(
                         Px::Source
                     }
                 };
-                let input = sample(req, tile, side, out, &state, read, ctl)?;
+                let input = sample(req, tile, side, opts.see_hole, out, &state, read, ctl)?;
                 let merged = run_model(model, &input, opts)?;
                 *runs += 1;
                 for y in ty..cy1 {
@@ -1140,7 +1150,7 @@ mod tests {
         let (side, n) = (256usize, 256 * 256);
         let at = |x: i32, y: i32| ((y + 68) as usize) * side + (x + 28) as usize;
         let mut seen = None;
-        let opts = Options { side, refine: false, max_runs: 1, correct: false, rings: false, detail: false };
+        let opts = Options { side, refine: false, max_runs: 1, correct: false, rings: false, detail: false, see_hole: false };
         let out = fill_with(
             &req,
             &mut |r| read(r),

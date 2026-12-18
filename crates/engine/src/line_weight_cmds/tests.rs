@@ -410,3 +410,156 @@ fn copied_with_its_line_art_the_weight_follows_the_copy() {
     s.execute("layer.duplicate", json!({})).unwrap();
     assert!(weighted_copies(&s).iter().all(|(_, src)| *src == lines));
 }
+
+/// User report: hiding or fading a layer clipped to line art with a weight lagged, as the whole
+/// page's colours were worked out again. Now only what the clipped layer covers is, from the
+/// line colours kept, and that gives the pixels the whole page's does, whatever changed.
+#[test]
+fn a_change_to_a_clipped_layer_recolours_only_under_it_as_the_whole_page_would() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 360, "height": 900, "background": "white"})).unwrap();
+    s.execute("layer.new.layer", json!({"name": "Lines"})).unwrap();
+    let lines = s.active().unwrap().active_layer.unwrap();
+    s.edit("ink", |doc, _| {
+        let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+        for (i, y) in (40..860).step_by(90).enumerate() {
+            let c = [[0.8, 0.1, 0.1, 1.0], [0.1, 0.1, 0.7, 1.0], [0.0, 0.0, 0.0, 1.0]][i % 3];
+            surf.fill_rect(Rect::new(20, y, 340, y + 4), &c);
+            surf.fill_rect(Rect::new(98, y, 102, y + 60), &c);
+            surf.fill_rect(Rect::new(250, y - 30, 254, y), &c);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let weight = new_weight(&mut s, json!({"layer": lines.0}));
+    let clip = |s: &mut Session, name: &str, r: Rect, c: [f32; 4]| {
+        s.execute("layer.select", json!({"layer": lines.0})).unwrap();
+        s.execute("layer.new.layer", json!({"name": name})).unwrap();
+        s.execute("layer.createClippingMask", json!({})).unwrap();
+        let id = s.active().unwrap().active_layer.unwrap();
+        s.edit("paint", |doc, _| {
+            doc.layer_mut(id).unwrap().surface_mut().unwrap().fill_rect(r, &c);
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    let green = clip(&mut s, "Green", Rect::new(60, 200, 300, 500), [0.0, 0.8, 0.2, 1.0]);
+    let soft = clip(&mut s, "Soft", Rect::new(0, 420, 200, 700), [1.0, 0.9, 0.0, 0.5]);
+    let shown = |s: &Session| {
+        let d = &s.active().unwrap().doc;
+        let l = d.layer(weight).unwrap();
+        let mut px = l.surface().unwrap().read_region(d.bounds());
+        for (p, m) in px.as_chunks_mut::<4>().0.iter_mut().zip(l.mask.as_ref().unwrap().surface.read_region(d.bounds())) {
+            if m == 0.0 {
+                p.fill(0.0);
+            }
+        }
+        px
+    };
+    let mut last = shown(&s);
+    for (cmd, p, reach) in [
+        ("layer.setProps", json!({"layer": green.0, "visible": false}), Rect::new(60, 200, 300, 500)),
+        ("layer.setProps", json!({"layer": green.0, "visible": true}), Rect::new(60, 200, 300, 500)),
+        ("layer.setProps", json!({"layer": soft.0, "opacity": 0.4}), Rect::new(0, 420, 200, 700)),
+        ("layer.setProps", json!({"layer": soft.0, "blend": "multiply"}), Rect::new(0, 420, 200, 700)),
+        ("layer.delete", json!({"layer": green.0}), Rect::new(60, 200, 300, 500)),
+    ] {
+        let before = s.active().unwrap().doc.clone();
+        s.execute(cmd, p.clone()).unwrap();
+        let page = before.bounds();
+        let r = clip_change(&before, &s.active().unwrap().doc, lines, page);
+        assert!(!r.is_empty() && reach.contains_rect(&r), "{cmd} {p}: {r:?}");
+        let now = shown(&s);
+        assert!(now != last, "{cmd} {p} shows");
+        // The whole page worked out again, its line colours too.
+        let d = s.active().unwrap().doc.clone();
+        let art = d.layer(lines).unwrap();
+        assert!(page_colors(&d, art).unwrap().read_region(page) == line_colors(&d, art, page, page).unwrap().read_region(page), "the colours kept are still right");
+        let values = d.layer(weight).unwrap().mask.as_ref().unwrap().surface.read_region(page);
+        let whole = line_art_colors(&d, art, &values, page, page, false).unwrap();
+        let off = now.iter().zip(&whole).filter(|(a, b)| (*a - *b).abs() > 1.5 / 255.0).count();
+        assert_eq!(off, 0, "{cmd} {p}");
+        last = now;
+    }
+    // A property that shows nowhere works nothing out.
+    let before = s.active().unwrap().doc.clone();
+    s.execute("layer.setProps", json!({"layer": soft.0, "name": "Other"})).unwrap();
+    assert!(clip_change(&before, &s.active().unwrap().doc, lines, before.bounds()).is_empty());
+}
+
+/// The bands give the same nearest line as one pass over everything, near the lines.
+#[test]
+fn nearest_lines_in_bands_match_one_pass() {
+    let (w, h) = (70usize, 1500usize);
+    let seed: Vec<bool> = (0..w * h).map(|i| (i % w == 11 && i / w > 900) || (i / w).is_multiple_of(190) && i % w > 30).collect();
+    let d2 = |i: usize, s: u32| (i % w).abs_diff(s as usize % w).pow(2) + (i / w).abs_diff(s as usize / w).pow(2);
+    for (i, (a, b)) in nearest_lines(&seed, w, h).into_iter().zip(nearest_seeds(&seed, w, h)).enumerate() {
+        assert!(a != u32::MAX && d2(i, a).abs_diff(d2(i, b)) <= 4, "{i}: {a} {b}");
+    }
+}
+
+/// User's log, 2026-12-13: hiding a layer clipped to weighted line art stopped the app while the
+/// weight's colours were worked out for the whole page.
+#[test]
+fn a_large_edit_leaves_the_weight_to_a_thread_and_the_next_command_has_it() {
+    let make = |later: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 900, "height": 900, "depth": 8, "background": "white"})).unwrap();
+        s.execute("layer.new.layer", json!({"name": "Lines"})).unwrap();
+        let lines = s.active().unwrap().active_layer.unwrap();
+        ink_rects(&mut s, lines, &[Rect::new(20, 448, 880, 452), Rect::new(448, 20, 452, 880)]);
+        let weight = new_weight(&mut s, json!({}));
+        s.execute("layer.select", json!({"layer": lines.0})).unwrap();
+        s.execute("layer.new.layer", json!({"name": "Paint"})).unwrap();
+        let paint = s.active().unwrap().active_layer.unwrap();
+        s.edit("paint", |doc, _| {
+            let l = doc.layer_mut(paint).unwrap();
+            l.clipped = true;
+            l.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 900, 900), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+        s.set_line_work_later(later);
+        (s, weight, paint)
+    };
+    let (mut now, weight, paint) = make(false);
+    let (mut s, weight2, paint2) = make(true);
+    let red = weight_color(&s, weight2, 446, 454);
+    assert!(red[0] > 0.9, "coloured by the paint over the lines: {red:?}");
+    let states = s.active().unwrap().history.past_len();
+    for (s, paint) in [(&mut now, paint), (&mut s, paint2)] {
+        s.execute("layer.setProps", json!({"layer": paint.0, "visible": false})).unwrap();
+    }
+    assert!(!now.line_work_pending() && s.line_work_pending());
+    assert_eq!(weight_color(&s, weight2, 446, 454), red, "as it was until the thread is done");
+    let revision = s.active().unwrap().revision;
+    s.settle_line_work();
+    let black = weight_color(&s, weight2, 446, 454);
+    assert!(black[0] < 0.05 && black == weight_color(&now, weight, 446, 454), "{black:?}");
+    let st = s.active().unwrap();
+    assert!(st.revision > revision && st.last_damage.is_some_and(|d| !d.is_empty()), "the canvas draws it");
+    assert_eq!(st.history.past_len(), states + 1, "no history state of its own");
+    // The next command waits for it, so Undo and Redo go between two whole edits.
+    s.execute("layer.setProps", json!({"layer": paint2.0, "visible": true})).unwrap();
+    assert!(s.line_work_pending());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.line_work_pending());
+    assert_eq!(weight_color(&s, weight2, 446, 454), black);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(weight_color(&s, weight2, 446, 454), red);
+    // The steps of one drag don't wait for each other, and end as if they had.
+    for (s, paint) in [(&mut now, paint), (&mut s, paint2)] {
+        s.execute("layer.setProps", json!({"layer": paint.0, "visible": true})).unwrap();
+        for opacity in [0.8, 0.6, 0.4] {
+            s.execute("layer.setProps", json!({"layer": paint.0, "opacity": opacity, "coalesce": "drag"})).unwrap();
+        }
+    }
+    assert!(s.line_work_pending());
+    s.settle_line_work();
+    assert!(!s.line_work_pending());
+    let dragged = weight_color(&s, weight2, 446, 454);
+    assert!(dragged != red && dragged != black && dragged == weight_color(&now, weight, 446, 454), "{dragged:?}");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(weight_color(&s, weight2, 446, 454), red, "one step back is before the drag");
+}

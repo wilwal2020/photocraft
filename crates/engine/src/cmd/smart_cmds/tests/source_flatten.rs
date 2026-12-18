@@ -60,14 +60,17 @@ fn an_8_bit_source_in_a_32_bit_document_matches() {
     same("8 into 32", &doc, PixelFormat { mode: ColorMode::Rgb, sample: SampleType::F32, alpha: true });
 }
 
-/// The banded compositor composites CMYK in inks and Lab in L, a and b, and lands up to 16 and 1
-/// steps (8-bit) off the RGBA buffer on visible pixels, so these sources keep the buffer path.
+/// A CMYK source in a CMYK document keeps its own inks: through the RGBA buffer they would be
+/// separated anew, up to 16 steps (8-bit) off.
 #[test]
-fn a_cmyk_source_matches() {
+fn a_cmyk_source_keeps_its_inks() {
     let doc = source(ColorMode::Cmyk, SampleType::U8);
-    same("cmyk", &doc, doc.pixel_format());
+    let out = flattened_source(&doc, doc.pixel_format()).unwrap();
+    assert!(pixels(&out, doc.bounds()) == pixels(doc.layers[0].surface().unwrap(), doc.bounds()));
 }
 
+/// The banded compositor composites Lab in L, a and b, up to 1 step (8-bit) off the RGBA buffer
+/// on visible pixels, so these sources keep the buffer path.
 #[test]
 fn a_lab_source_matches() {
     let doc = source(ColorMode::Lab, SampleType::U8);

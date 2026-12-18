@@ -609,13 +609,7 @@ impl Gear {
     pub(crate) fn placeholder(self) -> bool {
         matches!(
             self,
-            Gear::NewGroup
-                | Gear::AdditionalInfo
-                | Gear::AppendDefaults
-                | Gear::ExportSelected
-                | Gear::GetMore
-                | Gear::LegacyToolPresets
-                | Gear::LegacyBrushes
+            Gear::NewGroup | Gear::AdditionalInfo | Gear::AppendDefaults | Gear::ExportSelected | Gear::GetMore | Gear::LegacyToolPresets | Gear::LegacyBrushes
         )
     }
 }

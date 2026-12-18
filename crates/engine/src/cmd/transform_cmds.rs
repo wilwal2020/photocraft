@@ -71,7 +71,69 @@ pub(crate) fn whole_layer_bounds(doc: &Document, layer: &Layer) -> Rect {
         LayerContent::Shape(sh) if sh.has_soft_mask() => photocraft_compose::soft_shape_frame(sh, doc.pixel_format(), doc.bounds()).unwrap_or(Rect::EMPTY),
         _ => layer.surface().map_or(Rect::EMPTY, photocraft_compose::bounds::content_bounds),
     };
-    if content.is_empty() { layer.mask.as_ref().map_or(Rect::EMPTY, |m| mask_shown_bounds(doc, &m.surface)) } else { content }
+    if !content.is_empty() {
+        return content;
+    }
+    let Some(m) = layer.mask.as_ref() else { return Rect::EMPTY };
+    match hidden_part(doc, layer, &m.surface) {
+        Some(hidden) => hidden,
+        None => mask_shown_bounds(doc, &m.surface),
+    }
+}
+
+/// The part of a fill layer's mask the box moves when it moves what the mask hides (user request,
+/// 2026-12-12, as in Photoshop): a mask that hides the whole canvas, or one whose colour reaches
+/// the canvas's edges round a hidden part that doesn't. The box frames that hidden part, and what
+/// it uncovers shows the fill. `None`: the box moves what the mask shows, as before (a new Solid
+/// Color's white mask; a black mask with a white shape painted on it frames the shape).
+fn hidden_part(doc: &Document, layer: &Layer, mask: &Surface) -> Option<Rect> {
+    if !matches!(layer.content, LayerContent::Fill(_)) {
+        return None;
+    }
+    let canvas = doc.bounds();
+    let shown = shown_in_canvas(mask, canvas);
+    let hidden = photocraft_compose::bounds::differing_within(mask, canvas, &[1.0]);
+    if hidden.is_empty() {
+        return None;
+    }
+    (shown.is_empty() || (shown == canvas && hidden != canvas)).then_some(hidden)
+}
+
+/// A fill layer's linked mask as Free Transform moves it when it moves what the mask hides
+/// ([`hidden_part`]): as it reads on the canvas, white everywhere past it, so what the box
+/// uncovers shows the fill. `None` when the box moves what the mask shows.
+pub fn hidden_mask_moved(doc: &Document, layer: &Layer) -> Result<Option<Surface>> {
+    let Some(m) = layer.mask.as_ref().filter(|m| m.linked) else { return Ok(None) };
+    if hidden_part(doc, layer, &m.surface).is_none() {
+        return Ok(None);
+    }
+    canvas_bounded_on(&m.surface, doc.bounds(), 1.0).map(Some)
+}
+
+/// A Solid Color layer's linked mask as Free Transform starts moving the layer, for a live
+/// preview of the whole document: a solid colour looks the same wherever it is, so moving the
+/// layer only moves this mask, bounded to the canvas as the commit bounds it
+/// ([`bound_masks_to_canvas_plain`]); [`warp_mask`] then places it as the commit does. `None`
+/// when the box moves more than this one mask (a selection, another linked mask) or moves what
+/// the mask hides ([`hidden_mask_moved`]).
+pub fn solid_fill_mask_to_move(doc: &Document, layer: &Layer) -> Result<Option<Surface>> {
+    if !matches!(layer.content, LayerContent::Fill(photocraft_doc::Fill::Solid(_))) || doc.selection.is_some() {
+        return Ok(None);
+    }
+    if layer.second_mask.as_ref().is_some_and(|m| m.linked) || layer.vector_mask.as_ref().is_some_and(|m| m.linked) {
+        return Ok(None);
+    }
+    let Some(m) = layer.mask.as_ref().filter(|m| m.linked) else { return Ok(None) };
+    if hidden_part(doc, layer, &m.surface).is_some() {
+        return Ok(None);
+    }
+    if m.surface.default_pixel().first().is_some_and(|v| *v > 0.0) { canvas_bounded(&m.surface, doc.bounds()).map(Some) } else { Ok(Some(m.surface.clone())) }
+}
+
+/// `mask` moved from `rect` to `quad` as Free Transform's commit moves a linked mask.
+pub fn warp_mask(mask: &Surface, rect: [f64; 4], quad: [[f64; 2]; 4], interpolation: &str) -> Result<Surface> {
+    let h = Homography::rect_to_quad(rect, quad).ok_or_else(|| bad("degenerate quad"))?;
+    warp_gray(mask, &h, Interp::parse(interpolation))
 }
 
 /// Where a mask lets its layer show: its painted values, and on the canvas wherever it isn't
@@ -95,7 +157,12 @@ fn shown_in_canvas(mask: &Surface, canvas: Rect) -> Rect {
 /// brings that white back where the box was made smaller (user report: the transform reset, or
 /// painted the fill in round the edges).
 fn canvas_bounded(mask: &Surface, canvas: Rect) -> Result<Surface> {
-    let mut out = Surface::with_default(mask.format(), &[0.0]);
+    canvas_bounded_on(mask, canvas, 0.0)
+}
+
+/// `mask` as it reads on `canvas`, `past` everywhere past it.
+fn canvas_bounded_on(mask: &Surface, canvas: Rect, past: f32) -> Result<Surface> {
+    let mut out = Surface::with_default(mask.format(), &[past]);
     let mut y = canvas.y0;
     while y < canvas.y1 {
         let strip = Rect::new(canvas.x0, y, canvas.x1, y.saturating_add(photocraft_geom::TILE_SIZE).min(canvas.y1));
@@ -109,7 +176,8 @@ fn canvas_bounded(mask: &Surface, canvas: Rect) -> Result<Surface> {
 
 /// Before Free Transform moves `l`: a layer without pixels of its own (a fill or an adjustment)
 /// shows only through its masks, so its linked masks are cut to the canvas ([`canvas_bounded`]).
-fn bound_masks_to_canvas(l: &mut Layer, canvas: Rect) -> Result<()> {
+/// (A fill's mask moving what it hides is made by [`hidden_mask_moved`] instead.)
+fn bound_masks_to_canvas_plain(l: &mut Layer, canvas: Rect) -> Result<()> {
     if !matches!(l.content, LayerContent::Fill(_) | LayerContent::Adjustment(_)) {
         return Ok(());
     }
@@ -1086,11 +1154,19 @@ fn transform_doc(
         let group = group_locks(doc, id);
         // Photoshop turns the Background into a normal layer before transforming it.
         crate::extra_cmds::background_to_layer(doc, id);
+        let hidden = if h.is_identity() { None } else { doc.layer(id).map(|l| hidden_mask_moved(doc, l)).transpose()?.flatten() };
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let doc_sel = layer_sel(l);
         if !h.is_identity() {
             taken.extend(crate::smart_cmds::take_caches(std::slice::from_mut(l)));
-            bound_masks_to_canvas(l, canvas)?;
+            match hidden {
+                Some(m) => {
+                    if let Some(mask) = l.mask.as_mut() {
+                        mask.surface = m;
+                    }
+                }
+                None => bound_masks_to_canvas_plain(l, canvas)?,
+            }
         }
         apply_transform(doc_sel, group, l, h, affine, interp, ctl)?;
     }

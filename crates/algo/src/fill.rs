@@ -170,7 +170,7 @@ pub fn click_region_blocked(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &F
         if let Some(b) = block {
             tuck(&mut fill, b, w, h);
         }
-        return to_region(&fill, w, h, area, o.anti_alias, Some(&free));
+        return to_region(&fill, w, h, area, o.anti_alias, Some(&free), Some((&strength, margin)));
     }
     // The seed's area before any gap is closed. Closing gaps only splits it, and Area Scaling
     // reaches a few pixels past it, so the rest works on its box and a margin: a click on a page
@@ -234,7 +234,7 @@ pub fn click_region_blocked(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &F
     if let Some(b) = &block {
         tuck(&mut fill, b, cw, ch);
     }
-    to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free))
+    to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free), Some((&strength, margin)))
 }
 
 /// How far across ink [`cover_inner_ink`] looks for the fill on its other side, px: strokes up to
@@ -500,7 +500,7 @@ fn enclosed_in(
     if let Some(b) = block {
         tuck(&mut fill, b, w, h);
     }
-    to_region(&fill, w, h, area, o.anti_alias, Some(&free))
+    to_region(&fill, w, h, area, o.anti_alias, Some(&free), Some((&strength, margin)))
 }
 
 /// The pixels of `area` inside the polygon `points` (even-odd, pixel centres): a lasso.
@@ -615,6 +615,11 @@ fn finite(v: f32, max: f32) -> f32 {
 }
 
 /// The colour margin in 8-bit levels.
+/// A free pixel at least this share (percent) of the colour margin from the clicked colour or the
+/// paper, and at least [`INKY_MIN`], counts as a line's soft edge for [`to_region`].
+const INKY_PERCENT: u32 = 25;
+const INKY_MIN: u32 = 12;
+
 fn margin(tolerance: f32) -> u8 {
     (finite(tolerance, 100.0) * 2.55).round() as u8
 }
@@ -2058,7 +2063,14 @@ fn square_grow(mask: &[bool], w: usize, h: usize, reach: usize) -> Vec<bool> {
 /// Every pixel the fill takes is whole, and the soft edge lies outside it, on the line: softened
 /// inwards too, the fill faded out under the line's soft edge and showed through a grey line as a
 /// paler band, and a slit two pixels wide was half covered (user report).
-fn to_region(fill: &[bool], w: usize, h: usize, area: Rect, anti_alias: bool, free: Option<&[bool]>) -> Option<Region> {
+///
+/// `ink` (each pixel's difference from the clicked colour or the paper, and the colour margin):
+/// a free pixel it doesn't take that is noticeably inky ([`INKY`] of the margin) is the soft edge
+/// of a line, which the margin let in, so the edge stays soft there too (user report,
+/// 2026-12-11: the Smart Fill brush left hard edges along thin anti-aliased lines, and Area
+/// Scaling made more), and so does the last pixel of a line the fill took whole, against the paper
+/// beyond it. Only the fill's own paper meeting paper (a closed gap) keeps the hard edge.
+fn to_region(fill: &[bool], w: usize, h: usize, area: Rect, anti_alias: bool, free: Option<&[bool]>, ink: Option<(&[u8], u8)>) -> Option<Region> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
     for (y, row) in fill.chunks_exact(w).enumerate().take(h) {
         if let (Some(a), Some(b)) = (row.iter().position(|f| *f), row.iter().rposition(|f| *f)) {
@@ -2071,14 +2083,23 @@ fn to_region(fill: &[bool], w: usize, h: usize, area: Rect, anti_alias: bool, fr
     let marks: Vec<u8> = fill.iter().map(|f| if *f { 255 } else { 0 }).collect();
     let mut region = region_from_marks(&marks, w, h, area, (x0, y0, x1, y1), anti_alias, None);
     let Some(free) = free.filter(|f| anti_alias && f.len() == fill.len()) else { return Some(region) };
-    let open = |i: usize| free.get(i) == Some(&true) && fill.get(i) == Some(&false);
+    let ink = ink.filter(|(s, _)| s.len() == fill.len());
+    let inky = |i: usize| ink.is_some_and(|(s, m)| s.get(i).is_some_and(|v| u32::from(*v) > (u32::from(m) * INKY_PERCENT / 100).max(INKY_MIN)));
+    let open = |i: usize| free.get(i) == Some(&true) && fill.get(i) == Some(&false) && !inky(i);
+    // A line the fill took whole (Area Scaling grows it across a thin one) ends on the paper
+    // beyond: its last pixel of ink keeps its soft value, so the edge is soft without anything
+    // reaching onto that paper. A closed gap has the fill's paper there, which stays whole.
+    let ink_edge = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        inky(i) && ((x > 0 && open(i - 1)) || (x + 1 < w && open(i + 1)) || (y > 0 && open(i - w)) || (y + 1 < h && open(i + w)))
+    };
     let (bx, by) = ((region.bbox.x0 - area.x0) as usize, (region.bbox.y0 - area.y0) as usize);
     let bw = (region.bbox.width() as usize).max(1);
     for (k, m) in region.mask.iter_mut().enumerate() {
         let i = (by + k / bw) * w + bx + k % bw;
         if open(i) {
             *m = 0;
-        } else if fill.get(i) == Some(&true) {
+        } else if fill.get(i) == Some(&true) && !ink_edge(i) {
             *m = 255;
         }
     }

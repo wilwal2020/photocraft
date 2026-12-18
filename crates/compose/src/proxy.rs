@@ -89,6 +89,8 @@ fn shrink_layer(l: &mut Layer, k: u32) {
         LayerContent::Smart(so) => shrink_smart(so, k),
         // Chromatic Aberration's shifts are in document pixels: they shrink with the proxy.
         LayerContent::Adjustment(photocraft_doc::Adjustment::ChromaticAberration(c)) => *c = c.scaled(k as f32),
+        LayerContent::Adjustment(photocraft_doc::Adjustment::Blur(b)) => *b = b.scaled(k as f32),
+        LayerContent::Adjustment(photocraft_doc::Adjustment::CleanGreys(g)) => *g = g.scaled(k as f32),
         LayerContent::Adjustment(_) | LayerContent::Fill(_) => {}
     }
 }

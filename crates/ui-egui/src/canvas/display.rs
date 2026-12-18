@@ -161,6 +161,10 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
     if let Some(shown) = crate::adjust_preview::display_doc(app, idx) {
         return shown;
     }
+    // A filter dialog's preview, composited on the GPU like the document.
+    if let Some(shown) = super::filter_preview::display_doc(app, idx) {
+        return shown;
+    }
     // Gradient tool (live) drag, or a stop dragged in the Properties panel.
     if let Some(shown) = crate::gradient_ui::display_doc(app, idx) {
         return shown;
@@ -233,9 +237,15 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> (std::sync::Ar
         && let LayerContent::Adjustment(a) = &l.content
     {
         let key = crate::adjust_preview::live_key(app, &snapshot, revision, layer, &params);
+        // A Blur is drawn rougher while one of its settings is dragged; letting go commits it and
+        // shows the document itself.
         let shown = memo_display(app, &snapshot, key, || {
             let kind = photocraft_engine::commands::adjustment_kind(a);
             let preview = photocraft_engine::adjust_params::from_params(kind, &params, Some(a), snapshot.mode).unwrap_or_else(|_| a.clone());
+            let preview = match preview {
+                photocraft_doc::Adjustment::Blur(b) => photocraft_doc::Adjustment::Blur(photocraft_doc::adjust::Blur { draft: true, ..b }),
+                other => other,
+            };
             let mut doc = (*snapshot).clone();
             if let Some(lm) = doc.layer_mut(layer) {
                 lm.content = LayerContent::Adjustment(preview);

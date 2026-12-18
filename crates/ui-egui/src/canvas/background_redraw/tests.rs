@@ -798,3 +798,50 @@ fn a_flipped_view_records_why_it_draws_on_the_cpu() {
     g.harness.run_steps(3);
     assert!(on_gpu_canvas(&g), "back on the GPU");
 }
+
+/// #6533: over the wgpu compositor, an edit at the top of the stack redraws from the CPU
+/// compositor's prefix cache, which the redraw before it filled, with the synchronous pixels.
+#[test]
+fn an_edit_at_the_top_of_the_stack_redraws_from_the_cached_composite_below_it() {
+    let _gpu = photocraft_testkit::gpu_lock();
+    let Some(mut g) = gpu_app() else { return };
+    let doc = cpu_only_document(g.harness.state_mut(), 2600, 1700);
+    g.harness.state_mut().run("layer.newAdjustmentLayer.levels", json!({"gamma": 1.2})).expect("levels");
+    let levels = g.harness.state().session.active().and_then(|st| st.active_layer).expect("layer");
+    settle(&mut g);
+    assert_matches_synchronous(&mut g, doc);
+    let hits = |g: &Gpu| g.harness.state().gpu.as_ref().expect("gpu canvas").cpu_prefix().hits();
+    let before = hits(&g);
+    for gamma in [0.8, 1.4] {
+        g.harness.state_mut().run("layer.setAdjustment", json!({"layer": levels.0, "gamma": gamma})).expect("settings");
+        g.harness.step();
+        assert!(g.harness.state().redraws.contains_key(&doc), "a redraw: {}", g.harness.state().perf.last_refresh);
+        settle(&mut g);
+        assert_matches_synchronous(&mut g, doc);
+    }
+    // Each redraw's blocks are whole render tiles, every one resumed from its composite below the
+    // levels layer.
+    let tiles = u64::from(2600u32.div_ceil(256) * 1700u32.div_ceil(256));
+    let served = hits(&g) - before;
+    assert!(served >= 2 * tiles, "{served} tiles came from the cache");
+}
+
+/// #10126: the CPU compositor's prefix cache stays within what Memory Usage leaves, as kept
+/// composites do, rather than a fixed amount for the document's life.
+#[test]
+fn the_prefix_cache_holds_nothing_when_memory_usage_leaves_nothing() {
+    let _gpu = photocraft_testkit::gpu_lock();
+    let Some(mut g) = gpu_app() else { return };
+    let doc = cpu_only_document(g.harness.state_mut(), 2600, 1700);
+    g.harness.state_mut().run("layer.newAdjustmentLayer.levels", json!({"gamma": 1.2})).expect("levels");
+    settle(&mut g);
+    let bytes = |g: &Gpu| g.harness.state().gpu.as_ref().expect("gpu canvas").cpu_prefix().bytes();
+    assert!(bytes(&g) > 0, "the redraw filled the cache");
+    // Less than the document's memory_bytes: nothing is left beside its pixels and History.
+    g.harness.state_mut().session.edit_prefs(|p| p.performance.memory_usage_mb = 1);
+    let levels = g.harness.state().session.active().and_then(|st| st.active_layer).expect("layer");
+    g.harness.state_mut().run("layer.setAdjustment", json!({"layer": levels.0, "gamma": 0.8})).expect("settings");
+    settle(&mut g);
+    assert_matches_synchronous(&mut g, doc);
+    assert_eq!(bytes(&g), 0, "composites cached over Memory Usage");
+}

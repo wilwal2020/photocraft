@@ -205,6 +205,31 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "selected": selected }))
 }
 
+/// Smart Select (user request, 2026-12-11): the Smart Fill brush's area as a selection. A rough
+/// stroke over what to select selects the areas it mostly covered or was painted into, to their
+/// lines, and leaves what it spilled over; the fill's settings decide the areas.
+fn smart_select(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("smart").is_none_or(Value::is_null) {
+        return Err(EngineError::BadParams { cmd: "select.smart".into(), msg: "give `smart`: the stroke, [[x,y,size?],…]".into() });
+    }
+    let mut fp = p.clone();
+    if let Some(o) = fp.as_object_mut() {
+        o.remove("mode");
+        o.remove("gesture");
+        o.insert("selecting".into(), json!(true));
+    }
+    let region = crate::fill_tool_cmds::region(s, &fp)?;
+    let Some(region) = region else {
+        return Ok(json!({ "selected": s.active().is_some_and(|d| d.doc.selection.is_some()), "added": false }));
+    };
+    let m = mode(p);
+    let selected = s.edit("Smart Select", |doc, _| {
+        doc.selection = sel::combine_region(doc.selection.as_ref(), Some(&region), m);
+        Ok(doc.selection.is_some())
+    })?;
+    Ok(json!({ "selected": selected, "added": true, "bounds": [region.bbox.x0, region.bbox.y0, region.bbox.x1, region.bbox.y1] }))
+}
+
 fn parse_color(p: &Value) -> [f32; 3] {
     match p.get("color") {
         Some(Value::Array(a)) if a.len() >= 3 => [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(0.0) as f32),
@@ -843,6 +868,14 @@ pub fn specs() -> Vec<CommandSpec> {
             r##"{"x":px,"y":px,"tolerance":0..255=32,"contiguous":bool=true,"antiAlias":bool=true,"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","closeGap":0..100?,"areaScaling":-100..100?,"scalingMode":"darkest|round|square"?,"reference":"layer|all|selected|folder|reference"?,"exclude":[…]?,"imageBorder":bool?,"gesture":str?} (samples the visible alpha, Quick Mask, or layer mask when that is the picture). With any of closeGap, areaScaling or reference it selects what paint.fill with those options would fill (Clip Studio's Auto Select). A gesture (a drag going on from its click, with or without those) makes later clicks with the same gesture select only areas like its first one's that it hasn't selected (→ {selected, added:false} when none)"##,
             has_doc,
             magic_wand
+        ),
+        spec!(
+            "select.smart",
+            "Smart Select",
+            [],
+            r##"{"smart":[[x,y,size?],…],"size":px=20,"mode":"replace|add|subtract|intersect"="replace", and paint.fill's area settings: "reference","exclude","tolerance","closeGap","thinLines","areaScaling","scalingMode","antiAlias","imageBorder","targetColor","loops","autoGap","layerBlocks"} → {selected, added, bounds?} — the Smart Fill brush's area as a selection: what a rough stroke mostly covered or was painted into, to its lines; unlike the brush, it reads the editing layer too (unless exclude has "layer"), and the selection's own edge is no line to it"##,
+            has_doc,
+            smart_select
         ),
         spec!(
             "select.colorRange",

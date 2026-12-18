@@ -158,7 +158,8 @@ fn connected_layers_show_the_line_art_link() {
     h.run_steps(4);
     let doc = h.state().session.active().unwrap().doc.clone();
     let rows = crate::layer_row_ui::recorded(&h.ctx);
-    let linked = |id: u64| rows.iter().find(|r| r.layer == id).is_some_and(|r| r.indicators.iter().any(|(k, _)| *k == crate::layer_row_ui::Indicator::LineLink));
+    let linked =
+        |id: u64| rows.iter().find(|r| r.layer == id).is_some_and(|r| r.indicators.iter().any(|(k, _)| *k == crate::layer_row_ui::Indicator::LineLink));
     let mut colors = Vec::new();
     for l in &doc.layers {
         let expect = l.name != "Background";

@@ -465,6 +465,347 @@ impl Lighting {
     }
 }
 
+/// How a [`Blur`] layer blurs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlurKind {
+    /// A Gaussian of sigma `radius`, as the Gaussian Blur filter.
+    #[default]
+    Gaussian,
+    /// A lens's out-of-focus disc of radius `radius` (bokeh), shaped by the aperture blades.
+    Lens,
+    /// A straight streak `distance` long at `angle`.
+    Motion,
+    /// A streak around `center` (Radial Blur's Spin), `distance` long at the farthest corner.
+    Spin,
+    /// A streak towards and away from `center` (Radial Blur's Zoom), `distance` long at the
+    /// farthest corner.
+    Zoom,
+    /// An even blur of radius `radius` over pixels of a similar colour, so edges stay.
+    Surface,
+}
+
+impl BlurKind {
+    /// Whether it is a streak measured by `distance` (the others go by `radius`).
+    pub fn is_streak(self) -> bool {
+        matches!(self, BlurKind::Motion | BlurKind::Spin | BlurKind::Zoom)
+    }
+}
+
+/// Blur: PhotoCraft's blur adjustment layer (user request, 2026-12-08: blur the background, mask
+/// out the subject). The composite beneath is blurred as `kind` says; its alpha is kept unless
+/// `blur_alpha` is on.
+///
+/// With `exclude_masked` (the default) each pixel weighs in by the layer's mask: what the mask
+/// hides adds nothing to the blur, and the pixels it shows fill in across the edge, so a subject
+/// masked out of a blurred background leaves no dark halo around it. The weights are normalized,
+/// `blur(colour × mask) / blur(mask)`. Off, it is a plain blur that the mask then mixes in.
+///
+/// With `second_mask_amount` the layer's second mask is no longer drawn as a mask
+/// ([`crate::Layer::drawn_second_mask`]): it says how strong the blur is at each pixel
+/// ([`Self::amount`]).
+///
+/// It samples neighbouring pixels, so a compositor renders the pixels within [`Self::reach`] of
+/// what it draws too. Pixels outside the canvas take no part. Saved in `.pcraft`, flattened in PSD.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Blur {
+    pub kind: BlurKind,
+    /// Gaussian: the sigma in pixels; Lens and Surface: the disc's radius
+    /// (0..=[`Self::MAX_RADIUS`]). 0 changes nothing.
+    pub radius: f32,
+    /// The vertical radius while `linked` is off (then `radius` is the horizontal one).
+    pub radius_y: f32,
+    /// One radius for both directions.
+    pub linked: bool,
+    /// Pixels the layer's mask hides take no part in the blur (see [`Blur`]).
+    pub exclude_masked: bool,
+    /// Mask values at or below this (0..=1) count as hidden for `exclude_masked`, so soft mask
+    /// edges don't feed the subject's colour in. They still count, barely, where nothing more
+    /// visible is in reach.
+    pub edge_threshold: f32,
+    /// How far, in pixels, the visible pixels are first pulled in behind the mask's edge
+    /// (0..=[`Self::MAX_FILL`]), so the blur there keeps more of the colours next to the edge.
+    /// 0: they fill in only as far as the blur itself reads.
+    pub fill_reach: f32,
+    /// Blur in linear light, as a lens does: highlights spread and bright against dark leaves no
+    /// muddy band. Surface ignores it.
+    pub linear: bool,
+    /// Noise added to the blurred pixels (0..=1), to match a photo's grain.
+    pub noise: f32,
+    /// Gaussian noise (off: uniform).
+    pub noise_gaussian: bool,
+    /// The same noise in every channel (off: coloured).
+    pub noise_mono: bool,
+    /// The second mask sets the blur's strength (see [`Blur`]).
+    pub second_mask_amount: bool,
+    /// The second mask's value that stays sharp (0..=1): 0 keeps black sharp.
+    pub focal_distance: f32,
+    /// How the strength grows away from there: from the distance (0: the value that stays sharp,
+    /// 1: the one farthest from it) to the strength, through these points (user request). Before
+    /// the first and past the last it stays level. Empty: a straight line.
+    pub amount_curve: Vec<CurvePoint>,
+    /// Lens: the aperture's blades (3..=9), or 0 for a round one.
+    pub blades: u32,
+    /// Lens: the aperture's rotation in degrees (-180..=180).
+    pub blade_rotation: f32,
+    /// Lens: how rounded the blades are (0: straight, 1: a circle).
+    pub blade_curvature: f32,
+    /// Lens: pixels brighter than this (0..=1) are highlights.
+    pub highlight_threshold: f32,
+    /// Lens: how much brighter the highlights count (0..=1), so they bloom into bright discs.
+    pub highlight_boost: f32,
+    /// Motion: the streak's direction in degrees (-180..=180), counter-clockwise.
+    pub angle: f32,
+    /// Motion, Spin and Zoom: the streak's length in pixels (0..=[`Self::MAX_DISTANCE`]); Spin
+    /// and Zoom have it at the canvas corner farthest from `center`, down to nothing there.
+    pub distance: f32,
+    /// Spin and Zoom: the centre, as fractions of the canvas width and height (0..=1).
+    pub center: [f32; 2],
+    /// Surface: how different a pixel may be and still blend in, in levels (1..=255).
+    pub surface_threshold: f32,
+    /// Blur the transparency too, so the edges of what is beneath soften (not with Surface, nor on
+    /// a clipped layer, which keeps its base's shape).
+    pub blur_alpha: bool,
+    /// A quicker, rougher rendering while a setting is being dragged. Never saved.
+    #[serde(skip)]
+    pub draft: bool,
+}
+
+impl Default for Blur {
+    fn default() -> Self {
+        Self {
+            kind: BlurKind::Gaussian,
+            radius: 10.0,
+            radius_y: 10.0,
+            linked: true,
+            exclude_masked: true,
+            edge_threshold: 0.0,
+            fill_reach: 0.0,
+            linear: false,
+            noise: 0.0,
+            noise_gaussian: true,
+            noise_mono: true,
+            second_mask_amount: false,
+            focal_distance: 0.0,
+            amount_curve: Vec::new(),
+            blades: 6,
+            blade_rotation: 0.0,
+            blade_curvature: 0.5,
+            highlight_threshold: 0.9,
+            highlight_boost: 0.0,
+            angle: 0.0,
+            distance: 40.0,
+            center: [0.5, 0.5],
+            surface_threshold: 15.0,
+            blur_alpha: false,
+            draft: false,
+        }
+    }
+}
+
+impl Blur {
+    /// Largest radius, in pixels: its reach (three times as far for a Gaussian) stays under the
+    /// compositors' apron limit with room for other layers that read around.
+    pub const MAX_RADIUS: f32 = 100.0;
+    /// Longest streak, in pixels (its reach is half of it).
+    pub const MAX_DISTANCE: f32 = 500.0;
+    /// Largest fill reach, in pixels.
+    pub const MAX_FILL: f32 = 50.0;
+
+    /// The settings with every number finite and in its range.
+    pub fn sanitized(&self) -> Self {
+        let f = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let d = Self::default();
+        Self {
+            radius: f(self.radius, 0.0, Self::MAX_RADIUS, d.radius),
+            radius_y: f(self.radius_y, 0.0, Self::MAX_RADIUS, d.radius_y),
+            edge_threshold: f(self.edge_threshold, 0.0, 1.0, d.edge_threshold),
+            fill_reach: f(self.fill_reach, 0.0, Self::MAX_FILL, d.fill_reach),
+            noise: f(self.noise, 0.0, 1.0, d.noise),
+            focal_distance: f(self.focal_distance, 0.0, 1.0, d.focal_distance),
+            amount_curve: sanitized_amount_curve(&self.amount_curve),
+            blades: if self.blades < 3 { 0 } else { self.blades.min(9) },
+            blade_rotation: f(self.blade_rotation, -180.0, 180.0, d.blade_rotation),
+            blade_curvature: f(self.blade_curvature, 0.0, 1.0, d.blade_curvature),
+            highlight_threshold: f(self.highlight_threshold, 0.0, 1.0, d.highlight_threshold),
+            highlight_boost: f(self.highlight_boost, 0.0, 1.0, d.highlight_boost),
+            angle: f(self.angle, -180.0, 180.0, d.angle),
+            distance: f(self.distance, 0.0, Self::MAX_DISTANCE, d.distance),
+            center: [f(self.center[0], 0.0, 1.0, d.center[0]), f(self.center[1], 0.0, 1.0, d.center[1])],
+            surface_threshold: f(self.surface_threshold, 1.0, 255.0, d.surface_threshold),
+            ..self.clone()
+        }
+    }
+
+    /// The horizontal and vertical radius, in range.
+    pub fn radii(&self) -> [f32; 2] {
+        let s = self.sanitized();
+        [s.radius, if s.linked { s.radius } else { s.radius_y }]
+    }
+
+    /// Whether it leaves every pixel as it is: a radius or distance too small to move anything.
+    pub fn is_identity(&self) -> bool {
+        if self.kind.is_streak() {
+            return self.sanitized().distance < Self::MIN_DISTANCE;
+        }
+        let [x, y] = self.radii();
+        x.max(y) < Self::MIN_RADIUS
+    }
+
+    /// Whether it blurs the transparency beneath too.
+    pub fn changes_alpha(&self) -> bool {
+        self.blur_alpha && self.kind != BlurKind::Surface && !self.is_identity()
+    }
+
+    /// Below this radius the blur changes nothing.
+    pub const MIN_RADIUS: f32 = 0.05;
+    /// Below this distance a streak changes nothing.
+    pub const MIN_DISTANCE: f32 = 0.5;
+
+    /// How far from a pixel the result there can read, in pixels. 0 when it changes nothing.
+    pub fn reach(&self) -> i32 {
+        if self.is_identity() {
+            return 0;
+        }
+        let s = self.sanitized();
+        let [x, y] = s.radii();
+        let own = match s.kind {
+            // Three sigmas, and a little for a wide one's two steps.
+            BlurKind::Gaussian => (x.max(y) * 3.0).ceil() as i32,
+            BlurKind::Lens | BlurKind::Surface => (x.max(y) * 1.3).ceil() as i32 + 2,
+            BlurKind::Motion | BlurKind::Spin | BlurKind::Zoom => (s.distance * 0.5).ceil() as i32 + 2,
+        };
+        own + if s.exclude_masked { s.fill_reach.ceil() as i32 } else { 0 }
+    }
+
+    /// How far (0..=1) the second mask's value `v` is from the focal distance, 1 at the far end of
+    /// the range: the blur's strength there, before [`Self::amount_table`].
+    pub fn amount(&self, v: f32) -> f32 {
+        let f = self.focal_distance;
+        ((v - f).abs() * self.amount_scale()).min(1.0)
+    }
+
+    /// The amount curve at `n` even steps of the distance; `None` for the straight line. A
+    /// monotone cubic, which never swings past its points.
+    pub fn amount_table(&self, n: usize) -> Option<Vec<f32>> {
+        let p = sanitized_amount_curve(&self.amount_curve);
+        let (first, last) = (p.first()?, p.last()?);
+        let slope: Vec<f32> = p.windows(2).map(|w| (w[1].output - w[0].output) / (w[1].input - w[0].input)).collect();
+        // A point's tangent: level at a turn, else the harmonic mean of its two slopes; at the
+        // ends it follows on from the next point's (a parabola), so the curve has no corners.
+        let inner = |i: usize| match (i.checked_sub(1).and_then(|j| slope.get(j)), slope.get(i)) {
+            (Some(a), Some(b)) if a * b > 0.0 => 2.0 * a * b / (a + b),
+            _ => 0.0,
+        };
+        let tangent = |i: usize| match (slope.as_slice(), i) {
+            ([s], _) => *s,
+            ([s, ..], 0) => 1.5 * s - 0.5 * inner(1),
+            ([.., s], i) if i == slope.len() => 1.5 * s - 0.5 * inner(i - 1),
+            _ => inner(i),
+        };
+        let at = |x: f32| {
+            if x <= first.input {
+                return first.output;
+            }
+            let Some(i) = p.windows(2).position(|w| x < w[1].input) else { return last.output };
+            let (a, b) = (&p[i], &p[i + 1]);
+            let h = b.input - a.input;
+            let s = (x - a.input) / h;
+            let (s2, s3) = (s * s, s * s * s);
+            let ends = a.output + (b.output - a.output) * (3.0 * s2 - 2.0 * s3);
+            (ends + h * ((s3 - 2.0 * s2 + s) * tangent(i) + (s3 - s2) * tangent(i + 1))).clamp(0.0, 1.0)
+        };
+        Some((0..n).map(|i| at(i as f32 / n.saturating_sub(1).max(1) as f32)).collect())
+    }
+
+    /// What [`Self::amount`] multiplies the distance from the focal plane by.
+    pub fn amount_scale(&self) -> f32 {
+        1.0 / self.focal_distance.max(1.0 - self.focal_distance)
+    }
+
+    /// The same settings for a copy of the document scaled down by `k` (a proxy or a reduced
+    /// preview): the pixel distances shrink with it, and so does the noise, which averages out.
+    pub fn scaled(&self, k: f32) -> Self {
+        let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+        Self {
+            radius: self.radius / k,
+            radius_y: self.radius_y / k,
+            fill_reach: self.fill_reach / k,
+            distance: self.distance / k,
+            noise: self.noise / k.max(1.0),
+            ..self.clone()
+        }
+    }
+}
+
+/// Clean Greys: PhotoCraft's adjustment layer that turns the flat greys and grey gradients of a
+/// drawing white and keeps the lines over them (user request, 2026-12-13). It works out the
+/// paper's tone around every pixel and divides it out, so every grey comes clean at once and the
+/// thin lines on the light ones aren't burnt away (`compose::adjust::greys`).
+///
+/// It samples neighbouring pixels. Distances are in document pixels. Saved in `.pcraft`, flattened
+/// in PSD.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanGreys {
+    /// Tones darker than this (0..=1) are ink and stay black; the greys above it go white.
+    pub darkest: f32,
+    /// The widest grey line, dot or gap between lines, in pixels, that is drawing and not a grey
+    /// area (2..=[`Self::MAX_LINE`]). Black lines stay whatever their width.
+    pub line_width: f32,
+    /// Marks less dark than this against their paper (0..=1) fade out: grain, texture, leftovers.
+    pub faint: f32,
+    /// Grain, speckle and texture go altogether (user request, 2026-12-13): only what is nearly black
+    /// or drawn as a stroke stays. Faint lines can go with them, so the layer's second mask says where
+    /// it happens ([`crate::Layer::amount_mask`]): white fully, black the normal cleaning alone.
+    pub complete: bool,
+    /// How much Complete Clean takes (0..=1; user request, 2026-12-14): from grain alone to all that
+    /// isn't nearly black.
+    pub intensity: f32,
+    /// Complete Clean takes black dots up to this wide too, in pixels (0..=[`Self::MAX_DOT`]):
+    /// specks, or a screentone. 0 keeps them.
+    pub dots: f32,
+    /// Darkens (above 0) or lightens the lines (-1..=1).
+    pub strength: f32,
+    /// Leaves coloured pixels as they are. Off, everything comes out as black lines on white.
+    pub keep_colors: bool,
+}
+
+impl Default for CleanGreys {
+    fn default() -> Self {
+        Self { darkest: 0.15, line_width: 10.0, faint: 0.2, complete: false, intensity: 0.5, dots: 0.0, strength: 0.0, keep_colors: true }
+    }
+}
+
+impl CleanGreys {
+    /// Widest line, in pixels.
+    pub const MAX_LINE: f32 = 60.0;
+    /// Largest dot Complete Clean can take, in pixels.
+    pub const MAX_DOT: f32 = 30.0;
+
+    /// The settings with every number finite and in its range.
+    pub fn sanitized(&self) -> Self {
+        let f = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let d = Self::default();
+        Self {
+            darkest: f(self.darkest, 0.02, 0.9, d.darkest),
+            line_width: f(self.line_width, 2.0, Self::MAX_LINE, d.line_width),
+            faint: f(self.faint, 0.0, 1.0, d.faint),
+            complete: self.complete,
+            intensity: f(self.intensity, 0.0, 1.0, d.intensity),
+            dots: f(self.dots, 0.0, Self::MAX_DOT, d.dots),
+            strength: f(self.strength, -1.0, 1.0, d.strength),
+            keep_colors: self.keep_colors,
+        }
+    }
+
+    /// The same settings for a copy of the document scaled down by `k`.
+    pub fn scaled(&self, k: f32) -> Self {
+        let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+        Self { line_width: self.line_width / k, dots: self.dots / k, ..self.clone() }
+    }
+}
+
 /// Chromatic Aberration: PhotoCraft's lens-fringe adjustment layer (user request, 2026-11-21).
 /// The red and blue channels of the composite beneath are shifted against green, which stays
 /// put: radially (scaled from `center`, like a lens whose magnification differs per colour, so
@@ -559,6 +900,20 @@ impl ChromaticAberration {
             ..self.clone()
         }
     }
+}
+
+/// Blur's amount curve kept usable: points in 0..=1 sorted by distance, at least 1/512 apart, at
+/// most 16. The straight line, or fewer than two, is no curve (empty).
+pub fn sanitized_amount_curve(points: &[CurvePoint]) -> Vec<CurvePoint> {
+    let mut p: Vec<CurvePoint> = points
+        .iter()
+        .filter(|q| q.input.is_finite() && q.output.is_finite())
+        .map(|q| CurvePoint { input: q.input.clamp(0.0, 1.0), output: q.output.clamp(0.0, 1.0) })
+        .collect();
+    p.sort_by(|a, b| a.input.total_cmp(&b.input));
+    p.dedup_by(|b, a| b.input - a.input < 1.0 / 512.0);
+    p.truncate(16);
+    if is_identity_curve(&p) { Vec::new() } else { p }
 }
 
 /// Shading's and Lighting's Advanced Curve kept usable: a path in the order drawn, from the base
@@ -741,6 +1096,12 @@ pub enum Adjustment {
     /// PhotoCraft's Chromatic Aberration (see [`ChromaticAberration`]): the one adjustment that
     /// reads neighbouring pixels; saved in `.pcraft`, flattened in PSD.
     ChromaticAberration(ChromaticAberration),
+    /// PhotoCraft's Blur (see [`Blur`]): reads neighbouring pixels and the layer's mask; saved in
+    /// `.pcraft`, flattened in PSD.
+    Blur(Blur),
+    /// PhotoCraft's Clean Greys (see [`CleanGreys`]): reads neighbouring pixels; saved in
+    /// `.pcraft`, flattened in PSD.
+    CleanGreys(CleanGreys),
     /// A PSD adjustment we can't evaluate yet; preserved raw for round-trip, shared between
     /// document snapshots (#4535).
     Unsupported {
@@ -787,6 +1148,8 @@ impl Adjustment {
             Adjustment::Shading(_) => "Shading",
             Adjustment::Lighting(_) => "Lighting",
             Adjustment::ChromaticAberration(_) => "Chromatic Aberration",
+            Adjustment::Blur(_) => "Blur",
+            Adjustment::CleanGreys(_) => "Clean Greys",
             Adjustment::Unsupported { .. } => "Adjustment",
         }
     }

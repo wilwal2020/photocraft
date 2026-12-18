@@ -18,6 +18,8 @@ pub enum Kernel {
     LayerBatchNormal,
     Atop,
     Adjust,
+    /// One pass of a Blur adjustment layer (`compose::adjust::blur`).
+    Blur,
     AdjMix,
     Lerp,
     /// Effect chain start: the layer at fill opacity, or an opaque copy of a clipping base.
@@ -31,6 +33,9 @@ pub enum Kernel {
     FxStroke,
     /// Outside strokes: resolve the accumulated strokes over the exterior result.
     FxStrokeEnd,
+    /// The cached stack above a boundary applied to its backdrop (never planned: the executor
+    /// draws it in place of those passes, see `suffix`).
+    Suffix,
     /// Copy slot A into `dst` (an existing slot) over the pass clip (no draw).
     CopyRect,
     /// Copy all of slot A into the fresh slot `dst` (no draw).
@@ -60,6 +65,7 @@ impl Kernel {
             Kernel::LayerBatchNormal => "fs_layerbatch_normal",
             Kernel::Atop => "fs_atop",
             Kernel::Adjust => "fs_adjust",
+            Kernel::Blur => "fs_blur",
             Kernel::AdjMix => "fs_adjmix",
             Kernel::Lerp => "fs_lerp",
             Kernel::FxInit => "fs_fxinit",
@@ -67,6 +73,7 @@ impl Kernel {
             Kernel::FxMerge => "fs_fxmerge",
             Kernel::FxStroke => "fs_fxstroke",
             Kernel::FxStrokeEnd => "fs_fxstrokeend",
+            Kernel::Suffix => "fs_suffix",
             Kernel::MShift => "fs_mshift",
             Kernel::MDilate => "fs_mdilate",
             Kernel::MBlur => "fs_mblur",
@@ -96,7 +103,7 @@ impl Kernel {
     }
 
     /// Every kernel with a pipeline.
-    pub const DRAWN: [Kernel; 24] = [
+    pub const DRAWN: [Kernel; 26] = [
         Kernel::Content,
         Kernel::Mask,
         Kernel::Blend,
@@ -105,6 +112,7 @@ impl Kernel {
         Kernel::LayerBatchNormal,
         Kernel::Atop,
         Kernel::Adjust,
+        Kernel::Blur,
         Kernel::AdjMix,
         Kernel::Lerp,
         Kernel::FxInit,
@@ -112,6 +120,7 @@ impl Kernel {
         Kernel::FxMerge,
         Kernel::FxStroke,
         Kernel::FxStrokeEnd,
+        Kernel::Suffix,
         Kernel::MShift,
         Kernel::MDilate,
         Kernel::MBlur,
@@ -131,6 +140,8 @@ pub enum Role {
     Mask,
     /// The own mask of the layer's effect at that index (`FxCommon::mask`).
     FxMask(u32),
+    /// The second mask a Blur layer reads its strength from.
+    Amount,
     /// A stroked shape's stroke alone (its fill uses `Content`).
     Stroke,
 }
@@ -188,6 +199,8 @@ pub struct Pass<'a> {
     /// Only pixels inside this rect (document coordinates) are computed; the pass is skipped for
     /// chunks it misses. Consumers of the slot must be clipped alike.
     pub clip: Option<Rect>,
+    /// How many ordinary passes it costs, for splitting a refresh into submits.
+    pub cost: u32,
 }
 
 /// Pixels a pass samples: a surface of the document, or one derived from it on the CPU (a
@@ -241,6 +254,7 @@ impl<'a> Pass<'a> {
             map: None,
             pattern: None,
             clip: None,
+            cost: 1,
         }
     }
 }

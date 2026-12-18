@@ -336,7 +336,34 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_adjustment(&self, adj: &photocraft_doc::Adjustment, buf: &mut Buffer) {
+        self.apply_adjustment_masked(adj, buf, None, None);
+    }
+
+    /// [`Self::apply_adjustment`] for adjustment layer `layer`, whose mask over `buf` is `mask`
+    /// (one value per pixel): Blur leaves out what the mask hides and can read its strength from
+    /// the second mask ([`adjust::blur`]), Clean Greys how much its Complete Clean does; the others
+    /// read neither.
+    pub(crate) fn apply_adjustment_masked(&self, adj: &photocraft_doc::Adjustment, buf: &mut Buffer, layer: Option<&Layer>, mask: Option<&[f32]>) {
+        let amount = |rect: Rect| {
+            layer.and_then(|l| crate::masks::second_amount(l, self.canvas)).map(|m| {
+                let mut v = Vec::new();
+                m.values_into(rect, &mut v);
+                v
+            })
+        };
+        if let photocraft_doc::Adjustment::Blur(b) = adj {
+            let amount = amount(buf.rect);
+            let masks = adjust::blur::Masks { mask, amount: amount.as_deref() };
+            adjust::blur::apply_blur(b, buf, masks, self.canvas, self.transfer, self.depth == photocraft_color::SampleType::F32);
+            return;
+        }
+        if let photocraft_doc::Adjustment::CleanGreys(g) = adj {
+            let complete = amount(buf.rect);
+            adjust::greys::apply_greys(g, buf, complete.as_deref(), self.canvas, self.transfer);
+            return;
+        }
         // Chromatic Aberration samples around each pixel, on the document's canvas; a document
         // without colour channels has no fringes to show.
         if let photocraft_doc::Adjustment::ChromaticAberration(c) = adj {

@@ -317,16 +317,16 @@ fn remove_params(o: &crate::state::ToolOptions, composite: bool) -> Value {
 /// The settings the Remove tool's `model` keeps for itself ([`crate::state::RemoveModelOptions`]).
 pub(crate) fn remove_options<'a>(o: &'a crate::state::ToolOptions, model: &str) -> &'a crate::state::RemoveModelOptions {
     match model {
-        "diffusion" => &o.remove_diffusion,
-        "nanoBanana" => &o.remove_nano,
+        "osor" => &o.remove_osor,
+        "nanoBanana" | "nanoBanana3" => &o.remove_nano,
         _ => &o.remove_lama,
     }
 }
 
 fn remove_options_mut<'a>(o: &'a mut crate::state::ToolOptions, model: &str) -> &'a mut crate::state::RemoveModelOptions {
     match model {
-        "diffusion" => &mut o.remove_diffusion,
-        "nanoBanana" => &mut o.remove_nano,
+        "osor" => &mut o.remove_osor,
+        "nanoBanana" | "nanoBanana3" => &mut o.remove_nano,
         _ => &mut o.remove_lama,
     }
 }
@@ -335,28 +335,29 @@ fn remove_options_mut<'a>(o: &'a mut crate::state::ToolOptions, model: &str) -> 
 fn model_params(o: &crate::state::ToolOptions, model: &str, generative: &str) -> Value {
     let own = remove_options(o, model);
     let mut p = json!({"sampleAllLayers": o.sample_all.remove, "newLayer": own.new_layer, "generative": generative, "model": model});
-    if model == "lama"
+    let lama = matches!(model, "lama" | "mangaLama");
+    if lama
         && o.remove_quality == "high"
         && let Some(m) = p.as_object_mut()
     {
         m.insert("quality".into(), json!("high"));
     }
-    if model == "lama"
+    if lama
         && !o.remove_texture
         && let Some(m) = p.as_object_mut()
     {
         m.insert("texture".into(), json!(false));
     }
-    if matches!(model, "diffusion" | "nanoBanana")
+    if is_nano(model)
         && !own.prompt.trim().is_empty()
         && let Some(m) = p.as_object_mut()
     {
         m.insert("prompt".into(), json!(own.prompt.trim()));
     }
-    if model == "nanoBanana"
+    if is_nano(model)
         && let Some(m) = p.as_object_mut()
     {
-        m.insert("mark".into(), json!(if o.remove_nano_mark == "mask" { "mask" } else { "paint" }));
+        m.insert("mark".into(), json!(if nano_mark(o, model) == "mask" { "mask" } else { "paint" }));
         m.insert("area".into(), json!(if o.remove_area == "page" { "page" } else { "near" }));
         m.insert("creative".into(), json!(o.remove_creative));
         if !o.remove_creative {
@@ -365,6 +366,28 @@ fn model_params(o: &crate::state::ToolOptions, model: &str, generative: &str) ->
         }
     }
     p
+}
+
+/// Whether `model` is one of Google's, which share their settings.
+fn is_nano(model: &str) -> bool {
+    matches!(model, "nanoBanana" | "nanoBanana3")
+}
+
+/// How Nano Banana `model` is shown the area: each version keeps its own choice.
+fn nano_mark<'a>(o: &'a crate::state::ToolOptions, model: &str) -> &'a str {
+    if model == "nanoBanana3" { &o.remove_nano3_mark } else { &o.remove_nano_mark }
+}
+
+/// The Nano Banana AI Remove and AI Outpaint use: the Model menu's, or the one last picked there.
+fn nano_model(o: &crate::state::ToolOptions) -> &'static str {
+    let picked = remove_model(o);
+    if is_nano(picked) {
+        picked
+    } else if o.remove_nano_model == "nanoBanana3" {
+        "nanoBanana3"
+    } else {
+        "nanoBanana"
+    }
 }
 
 /// Most the Nano Banana mask settings take, in pixels (the engine's limit).
@@ -403,20 +426,25 @@ pub(crate) fn remove_ai_on(app: &PhotocraftApp) -> bool {
     photocraft_engine::retouch_cmds::remove_uses_ai(&model_params(o, remove_model(o), &o.remove_generative))
 }
 
-/// The Remove tool's model as `paint.remove` takes it (an unknown saved value is LaMa).
+/// The Remove tool's model as `paint.remove` takes it (an unknown saved value is LaMa; the
+/// diffusion model OSOR replaced is OSOR).
 fn remove_model(o: &crate::state::ToolOptions) -> &'static str {
     match o.remove_model.as_str() {
-        "diffusion" => "diffusion",
+        "mangaLama" => "mangaLama",
+        "osor" | "diffusion" => "osor",
         "nanoBanana" => "nanoBanana",
+        "nanoBanana3" => "nanoBanana3",
         _ => "lama",
     }
 }
 
 /// The Remove tool's model choices (`paint.remove` `model`). Nano Banana is online only.
 fn generative_models() -> Vec<(String, &'static str)> {
-    let mut v = vec![("lama".into(), tl!("LaMa (fast)")), ("diffusion".into(), tl!("Diffusion (detailed)"))];
+    let mut v =
+        vec![("lama".into(), tl!("LaMa (fast)")), ("mangaLama".into(), tl!("Manga LaMa (fast, line art)")), ("osor".into(), tl!("OSOR (removes objects)"))];
     if !cfg!(target_arch = "wasm32") {
         v.push(("nanoBanana".into(), tl!("Nano Banana 2.1 (Google, paid)")));
+        v.push(("nanoBanana3".into(), tl!("Nano Banana 3 (Google, paid)")));
     }
     v
 }
@@ -424,7 +452,7 @@ fn generative_models() -> Vec<(String, &'static str)> {
 /// AI Remove's `paint.remove` params: what is selected, always with Nano Banana and its own
 /// settings, whatever model the strokes use (user request).
 fn ai_remove_params(app: &PhotocraftApp) -> Value {
-    let mut p = model_params(&app.ui.tool_options, "nanoBanana", "on");
+    let mut p = model_params(&app.ui.tool_options, nano_model(&app.ui.tool_options), "on");
     p["selection"] = json!(true);
     p["target"] = crate::canvas::paint_target(app);
     p
@@ -513,9 +541,9 @@ fn key_window(ctx: &egui::Context) {
     let mut close = false;
     egui::Window::new(tl!("Nano Banana API Key")).id(key_window_id().with("window")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
         ui.set_max_width(420.0);
-        let price = |v: f64| format!("${v:.2}");
+        let price = crate::ai_funds_ui::price;
         ui.label(crate::i18n::fmt(
-            tl!("Nano Banana 2.1 runs on Google's servers and is billed to your Google account: about {small} per removal, {large} for large ones."),
+            tl!("Nano Banana runs on Google's servers and is billed to your Google account: about {small} per removal, {large} for large ones."),
             &[("small", &price(nano_banana::PRICE_1K)), ("large", &price(nano_banana::PRICE_2K))],
         ));
         ui.label(tl!("The area around what you remove is sent to Google, which is asked not to keep it."));
@@ -592,14 +620,22 @@ pub(crate) fn generative_state(app: &mut PhotocraftApp, now: f64) -> photocraft_
         return state.clone();
     }
     // Nano Banana loads nothing here (its key shows beside the model instead).
-    if remove_model(&app.ui.tool_options) == "nanoBanana" {
+    if is_nano(remove_model(&app.ui.tool_options)) {
         return photocraft_engine::generative::State::Idle;
     }
-    let diffusion = remove_model(&app.ui.tool_options) == "diffusion";
+    let model = remove_model(&app.ui.tool_options);
     if app.ui.tool_options.remove_generative != "off" {
-        if diffusion { generative::preload_diffusion() } else { generative::preload() }
+        match model {
+            "osor" => generative::preload_osor(),
+            "mangaLama" => generative::preload_manga(),
+            _ => generative::preload(),
+        }
     }
-    let state = if diffusion { generative::diffusion_state() } else { generative::state() };
+    let state = match model {
+        "osor" => generative::osor_state(),
+        "mangaLama" => generative::manga_state(),
+        _ => generative::state(),
+    };
     app.generative_probe = Some((now, state.clone()));
     state
 }
@@ -624,9 +660,16 @@ fn generative_status(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         State::Missing => {
             let dirs: Vec<String> = photocraft_engine::generative::search_dirs().iter().map(|d| d.display().to_string()).collect();
-            let tip = if remove_model(&app.ui.tool_options) == "diffusion" {
+            let tip = if remove_model(&app.ui.tool_options) == "osor" {
                 crate::i18n::fmt(
-                    tl!("Put the diffusion model's folder and ONNX Runtime in one of: {folders}. Until then Auto uses LaMa."),
+                    tl!(
+                        "Put the osor-sdxl folder (osor8.onnx, model.json and the VAE) and ONNX Runtime in one of: {folders}. OSOR needs a DirectML GPU. Until then Auto uses LaMa."
+                    ),
+                    &[("folders", &dirs.join(", "))],
+                )
+            } else if remove_model(&app.ui.tool_options) == "mangaLama" {
+                crate::i18n::fmt(
+                    tl!("Put lama-manga.onnx and ONNX Runtime (onnxruntime.dll, DirectML.dll) in one of: {folders}. Until then Auto uses LaMa."),
                     &[("folders", &dirs.join(", "))],
                 )
             } else {
@@ -1302,29 +1345,41 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             opt(ui, tl!("Mode:"));
             crate::widgets::dropdown(ui, "remove-generative", tl!("Mode:"), &mut o.remove_generative, &generative_modes(), 130.0);
             if o.remove_generative != "off" {
-                // Which model: LaMa (fast) or diffusion (slower, draws what was behind), and
-                // for diffusion what should be there.
+                // Which model: LaMa (fast), Manga LaMa, OSOR (sees the object and removes it) or
+                // Nano Banana, and for Nano Banana what should be there. The diffusion model OSOR
+                // replaced shows as OSOR.
+                if o.remove_model == "diffusion" {
+                    o.remove_model = "osor".into();
+                }
                 opt(ui, tl!("Model:"));
                 crate::widgets::dropdown(ui, "remove-model", tl!("Model:"), &mut o.remove_model, &generative_models(), 140.0);
-                if matches!(o.remove_model.as_str(), "diffusion" | "nanoBanana") {
+                if is_nano(&o.remove_model) {
                     let model = remove_model(o);
+                    o.remove_nano_model = model.into();
                     let prompt = &mut remove_options_mut(o, model).prompt;
                     // It widens with a long prompt, and ▾ offers the prompts last used (user request).
                     use crate::widgets::prompt_field::{Grow, prompt_field};
                     let max = (ui.available_width() - 320.0).clamp(180.0, 560.0);
-                    prompt_field(ui, egui::Id::unique(("remove-prompt", model)), prompt, tl!("Prompt (optional)"), 180.0, Grow::Wide { max }, &mut recent)
+                    prompt_field(ui, egui::Id::unique("remove-prompt-nano"), prompt, tl!("Prompt (optional)"), 180.0, Grow::Wide { max }, &mut recent)
                         .on_hover_text(tl!("What should be there. Empty: the model's own guess."));
-                    if o.remove_model == "nanoBanana" {
-                        // How the model is shown the area: a mask image, or painted red.
+                    {
+                        // How the model is shown the area: a mask, or painted red.
+                        let v3 = model == "nanoBanana3";
+                        let mask = if v3 {
+                            (tl!("Real mask"), tl!("Nano Banana 3 changes only the masked area and leaves the rest of the picture as it is"))
+                        } else {
+                            (tl!("Mask image"), tl!("Nano Banana gets the picture as it is and a separate mask of the area to remove"))
+                        };
                         let marks = [
                             (
                                 "paint".to_string(),
                                 tl!("Painted red"),
                                 tl!("Nano Banana gets the picture with the area to remove painted red, as in the Photoshop routine"),
                             ),
-                            ("mask".to_string(), tl!("Mask image"), tl!("Nano Banana gets the picture as it is and a separate mask of the area to remove")),
+                            ("mask".to_string(), mask.0, mask.1),
                         ];
-                        crate::widgets::dropdown_with_tooltips(ui, "remove-mark", "Mark", &mut o.remove_nano_mark, &marks, 110.0);
+                        let mark = if v3 { &mut o.remove_nano3_mark } else { &mut o.remove_nano_mark };
+                        crate::widgets::dropdown_with_tooltips(ui, "remove-mark", "Mark", mark, &marks, 110.0);
                         // What it is sent: the area near the selection (sharper) or the page.
                         let areas = [
                             (
@@ -1345,9 +1400,8 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
                     // LaMa at 1024 instead of 512: sharper large removals.
                     opt(ui, tl!("Quality:"));
                     crate::widgets::dropdown(ui, "remove-quality", tl!("Quality:"), &mut o.remove_quality, &lama_qualities(), 120.0);
-                    crate::widgets::checkbox(ui, &mut o.remove_texture, tl!("Match Texture")).on_hover_text(tl!(
-                        "Give the fill the grain or screentone around it. Turn it off if a pattern is copied in that doesn't belong there"
-                    ));
+                    crate::widgets::checkbox(ui, &mut o.remove_texture, tl!("Match Texture"))
+                        .on_hover_text(tl!("Give the fill the grain or screentone around it. Turn it off if a pattern is copied in that doesn't belong there"));
                 }
             }
             generative_status(app, ui);
@@ -1362,14 +1416,18 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             if app.remove_pending.is_empty() && selected && !cfg!(target_arch = "wasm32") {
                 // Inline after the checkboxes: right-aligned, a narrow bar put it over them.
                 crate::widgets::vline(ui, 22.0);
+                let nano = if nano_model(&app.ui.tool_options) == "nanoBanana3" { "Nano Banana 3" } else { "Nano Banana 2.1" };
                 if crate::widgets::primary_button(ui, tl!("AI Remove"), 0.0)
-                    .on_hover_text(crate::i18n::fmt(tl!("Remove what is selected with Nano Banana ({key})"), &[("key", &crate::shortcuts::pretty("Enter"))]))
+                    .on_hover_text(crate::i18n::fmt(
+                        tl!("Remove what is selected with {model} ({key})"),
+                        &[("model", nano), ("key", &crate::shortcuts::pretty("Enter"))],
+                    ))
                     .clicked()
                 {
                     remove_selection(app);
                 }
                 if crate::widgets::secondary_button(ui, tl!("AI Outpaint"), 0.0)
-                    .on_hover_text(tl!("Continue the picture into what is selected with Nano Banana, past a panel's border"))
+                    .on_hover_text(crate::i18n::fmt(tl!("Continue the picture into what is selected with {model}, past a panel's border"), &[("model", nano)]))
                     .clicked()
                 {
                     outpaint_selection(app);

@@ -87,7 +87,6 @@ pub fn layer_editor(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj
     layer_editor_in(app, ui, id, adj, false);
 }
 
-
 /// Whether layer `id` of the active document is a Gradient Map adjustment layer.
 pub fn is_gradient_map(app: &PhotocraftApp, id: LayerId) -> bool {
     app.session
@@ -192,7 +191,10 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
             (ok, cancel) = (out.ok, out.cancel);
             if let Some(p) = out.new_preset {
                 match app.run("gradient.presets.new", p) {
-                    Ok(r) => app.ui.status = crate::i18n::fmt(tl!("Saved the gradient as \"{name}\""), &[("name", r.get("name").and_then(Value::as_str).unwrap_or(""))]),
+                    Ok(r) => {
+                        app.ui.status =
+                            crate::i18n::fmt(tl!("Saved the gradient as \"{name}\""), &[("name", r.get("name").and_then(Value::as_str).unwrap_or(""))])
+                    }
                     Err(err) => {
                         app.ui.status = err;
                         app.ui.status_error = true;
@@ -204,6 +206,13 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
         }
         _ => editor(ui, kind, &mut values, &cx),
     };
+    if kind == "blur" {
+        super::blur::second_mask_row(app, ui, id, &values);
+    }
+    if kind == "cleanGreys" {
+        super::greys::complete_row(app, ui, id, &values);
+        super::greys::auto_row(app, ui, id);
+    }
     if e.open_gradient_editor {
         crate::gradient_ui::toggle_editor(app, ui.ctx(), crate::gradient_ui::EditorMode::Map(id));
     }
@@ -229,8 +238,14 @@ fn layer_editor_in(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: LayerId, adj:
                 p["coalesce"] = json!(properties_coalesce(id));
                 set_edited(ui.ctx(), id, true);
             }
+            let second = |app: &PhotocraftApp| app.session.active().and_then(|s| s.doc.layer(id)).is_some_and(|l| l.second_mask.is_some());
+            let had = second(app);
             if let Err(err) = app.run("layer.setAdjustment", p) {
                 app.ui.status = err;
+            }
+            if !had && second(app) {
+                // Complete Clean's new mask: the brush paints on it.
+                super::greys::target_second_mask(app, id);
             }
             tone::keep_after_commit(app, id, rev);
         }

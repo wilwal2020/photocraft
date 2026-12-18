@@ -142,3 +142,28 @@ fn solid_black_is_left_alone() {
     let cut = p.thin(&LineThinOptions { amount: 6.0, ..LineThinOptions::default() });
     assert!(cut.iter().all(|v| *v == 0));
 }
+
+/// The left edge of what is left on row `y`, px (the first pixel half covered or more).
+fn left_edge(v: &[f32], w: usize, y: usize) -> Option<usize> {
+    (0..w).find(|&x| v[y * w + x] >= 0.5)
+}
+
+#[test]
+fn a_point_past_a_join_tapers_without_a_step() {
+    // Two strokes meeting in a V whose point goes on past the join (user report 2026-12-12:
+    // with a long taper the point was cut off with a notch where it met the strokes).
+    let mut p = Page::new(120, 140);
+    p.line((40.0, 10.0), (60.0, 90.0), 7.0);
+    p.line((90.0, 10.0), (60.0, 90.0), 7.0);
+    p.line((60.0, 90.0), (56.0, 120.0), 7.0);
+    let o = LineThinOptions { amount: 2.0, end_taper: 60.0, end_thin: 0.75, keep_joins: 0.7, join_reach: 50.0, full_width: 20.0, ..LineThinOptions::default() };
+    let left = p.left(&p.thin(&o));
+    let edges: Vec<(usize, usize)> = (60..118).filter_map(|y| left_edge(&left, p.w, y).map(|x| (y, x))).collect();
+    for pair in edges.windows(2) {
+        let ((y0, x0), (y1, x1)) = (pair[0], pair[1]);
+        assert!(x0.abs_diff(x1) <= 1, "the edge steps from x {x0} (row {y0}) to {x1} (row {y1}): {edges:?}");
+    }
+    // The point still narrows toward its tip.
+    let width = |y: usize| (0..p.w).map(|x| left[y * p.w + x]).sum::<f32>();
+    assert!(width(112) < width(96) * 0.6, "{} vs {}", width(112), width(96));
+}

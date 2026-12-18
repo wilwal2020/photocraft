@@ -1,8 +1,11 @@
 //! Local machine-learning models.
 //!
-//! One model so far: LaMa (Suvorov et al., *Resolution-robust Large Mask Inpainting with Fourier
-//! Convolutions*, WACV 2022; Apache-2.0), the inpainting network behind the Remove tool's
-//! Generative AI mode ([`lama`]). It runs on ONNX Runtime, which is loaded at run time from next
+//! LaMa (Suvorov et al., *Resolution-robust Large Mask Inpainting with Fourier Convolutions*, WACV
+//! 2022; Apache-2.0), the inpainting network behind the Remove tool's Generative AI mode, and its
+//! manga-trained weights ([`lama`]); OSOR (One-Step Object Removal, ECCV 2026; on SDXL inpainting,
+//! CreativeML Open RAIL++-M), which removes the object it sees in one diffusion step ([`osor`]);
+//! Depth Anything 3 (Apache-2.0), which guesses how near each part of a picture is ([`depth`]).
+//! They run on ONNX Runtime, which is loaded at run time from next
 //! to the executable (on Windows `onnxruntime.dll` with `DirectML.dll`), so a build or an install
 //! without it works and just reports the model as missing. Nothing links at build time and no
 //! weights are committed: `packaging/models/README.md` says what goes where.
@@ -11,7 +14,7 @@
 //! the CPU. LaMa's Fourier units multiply a 2-D matrix with 5-D tensors, which DirectML refuses;
 //! [`onnx_edit`] rewrites those products in 4-D when the model loads, on the protobuf bytes.
 //!
-//! [`gemini`] is the one online model: Google's Nano Banana 2.1 over its API, paid with the user's
+//! [`gemini`] is the one online model: Google's Nano Banana (2.1 and 3) over its API, paid with the user's
 //! own key, for removals the local models can't guess (what lies behind something).
 //!
 //! [`inpaint`] takes a document region and a hole to the model's fixed 512 × 512 input and back:
@@ -23,12 +26,10 @@
 
 /// Most characters of a generative prompt (Generative Fill, the Remove tool) that are used: room
 /// for a detailed description (user request, 2026-12-01: 500 cut prompts off mid-sentence), still
-/// a bound on what a request carries. The diffusion model reads only its first 77 tokens anyway;
-/// Nano Banana reads it all.
+/// a bound on what a request carries. Nano Banana reads it all.
 pub const PROMPT_MAX_CHARS: usize = 4000;
 
-pub mod clip_tokenizer;
-pub mod diffusion;
+pub mod depth;
 pub mod exchange_rate;
 pub mod gemini;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +37,7 @@ mod idle;
 pub mod inpaint;
 pub mod lama;
 pub mod onnx_edit;
+pub mod osor;
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime;
 

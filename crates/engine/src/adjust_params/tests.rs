@@ -1,8 +1,10 @@
 use super::*;
 
-const KINDS: [&str; 20] = [
+const KINDS: [&str; 22] = [
     "grain",
     "chromaticAberration",
+    "blur",
+    "cleanGreys",
     "shading",
     "shading2",
     "lighting",
@@ -53,6 +55,13 @@ pub(crate) fn sample(kind: &str) -> Value {
         "chromaticAberration" => {
             json!({"redShift": 6.5, "blueShift": -2, "offsetX": 1.5, "offsetY": -3, "centerX": 40, "centerY": 65, "falloff": 30, "softness": 2})
         }
+        "blur" => json!({
+            "type": "lens", "radius": 3.5, "radiusY": 8, "linked": false, "excludeMasked": false, "edgeThreshold": 40, "fillReach": 6, "linear": true,
+            "noise": 12, "noiseGaussian": false, "noiseMono": false, "secondMaskAmount": true, "focalDistance": 25, "amountCurve": [[20, 0], [128, 40], [255, 230]], "blades": 5, "bladeRotation": 15,
+            "bladeCurvature": 20, "highlightThreshold": 70, "highlightBoost": 35, "angle": -30, "distance": 77, "centerX": 10, "centerY": 80,
+            "surfaceThreshold": 33, "blurAlpha": true
+        }),
+        "cleanGreys" => json!({"darkest": 22, "lineWidth": 17, "faint": 35, "complete": true, "intensity": 70, "dots": 6, "strength": -20, "keepColors": false}),
         _ => json!({}),
     }
 }
@@ -626,6 +635,43 @@ fn chromatic_aberration_is_an_adjustment_layer_only() {
     assert_eq!(ca(&s), c);
 }
 
+/// Blur (user request, 2026-12-08) is a layer-only adjustment: radius in pixels (clamped to
+/// 0..=100), Exclude Masked Areas on by default; `layer.setAdjustment` edits it in one undoable
+/// step and the composite shows it.
+#[test]
+fn blur_is_an_adjustment_layer_only() {
+    use photocraft_doc::adjust::Blur;
+    let mut s = colourful("rgb", 8);
+    let get = |s: &crate::Session| {
+        let d = s.active().unwrap();
+        match &d.doc.layer(d.active_layer.unwrap()).unwrap().content {
+            photocraft_doc::LayerContent::Adjustment(Adjustment::Blur(b)) => b.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let before = s.active().unwrap().doc.clone();
+    s.execute("layer.newAdjustmentLayer.blur", json!({})).unwrap();
+    assert_eq!(get(&s), Blur::default());
+    assert!(get(&s).exclude_masked);
+    let d = s.active().unwrap();
+    assert_eq!(d.doc.layer(d.active_layer.unwrap()).unwrap().name, "Blur 1");
+    assert_ne!(photocraft_compose::flatten(&d.doc).px, photocraft_compose::flatten(&before).px, "the composite shows it");
+    s.execute("layer.newAdjustmentLayer.blur", json!({"radius": 999, "excludeMasked": false})).unwrap();
+    assert_eq!(get(&s), Blur { radius: 100.0, exclude_masked: false, ..Blur::default() });
+    for bad in [json!({"radius": "big"}), json!({"excludeMasked": 3}), json!({"type": "box"}), json!({"noise": []}), json!("not an object")] {
+        assert!(s.execute("layer.newAdjustmentLayer.blur", bad.clone()).is_err(), "{bad}");
+    }
+    assert!(crate::commands::find("image.adjustments.blur").is_none(), "no Image › Adjustments entry");
+    assert_eq!(crate::commands::adjustment_kind(&Adjustment::Blur(get(&s))), "blur");
+    let b = get(&s);
+    let steps = s.active().unwrap().history.past_len();
+    s.execute("layer.setAdjustment", json!({"radius": 2.5})).unwrap();
+    assert_eq!(get(&s), Blur { radius: 2.5, ..b.clone() });
+    assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(get(&s), b);
+}
+
 fn pixels(s: &crate::Session) -> Vec<Vec<f32>> {
     let d = s.active().unwrap();
     let bg = d.doc.layers[0].surface().unwrap();
@@ -635,7 +681,7 @@ fn pixels(s: &crate::Session) -> Vec<Vec<f32>> {
 #[test]
 fn destructive_commands_apply_their_params_at_every_depth() {
     for depth in [8, 16, 32] {
-        for kind in KINDS.iter().filter(|k| !matches!(**k, "invert" | "grain" | "shading" | "shading2" | "lighting" | "chromaticAberration")) {
+        for kind in KINDS.iter().filter(|k| !matches!(**k, "invert" | "grain" | "shading" | "shading2" | "lighting" | "chromaticAberration" | "blur" | "cleanGreys")) {
             let mut s = colourful("rgb", depth);
             let before = pixels(&s);
             let steps = s.active().unwrap().history.past_len();

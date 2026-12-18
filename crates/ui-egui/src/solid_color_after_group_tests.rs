@@ -33,7 +33,10 @@ fn harness() -> (Harness<'static, PhotocraftApp>, LayerId, LayerId) {
 fn row(h: &Harness<'_, PhotocraftApp>, id: LayerId) -> crate::layer_row_ui::RowRects {
     let rows = crate::layer_row_ui::recorded(&h.ctx);
     let names: Vec<_> = h.state().session.active().unwrap().doc.layers.iter().map(|l| (l.id.0, l.name.clone())).collect();
-    rows.iter().find(|r| r.layer == id.0).cloned().unwrap_or_else(|| panic!("no row for {}: rows {:?}, top layers {names:?}", id.0, rows.iter().map(|r| r.layer).collect::<Vec<_>>()))
+    rows.iter()
+        .find(|r| r.layer == id.0)
+        .cloned()
+        .unwrap_or_else(|| panic!("no row for {}: rows {:?}, top layers {names:?}", id.0, rows.iter().map(|r| r.layer).collect::<Vec<_>>()))
 }
 
 fn click(h: &mut Harness<'_, PhotocraftApp>, at: Pos2, modifiers: Modifiers) {
@@ -106,7 +109,11 @@ fn the_solid_color_picker_opens_after_handling_a_group() {
         double_click(&mut h, thumb);
         h.run_steps(10);
         if !picker_open(&h, fill) {
-            failed.push(format!("{name}: status {:?}, dialogs {:?}", h.state().ui.status, h.state().ui.dialogs.iter().map(|d| format!("{:?}", d.kind)).collect::<Vec<_>>()));
+            failed.push(format!(
+                "{name}: status {:?}, dialogs {:?}",
+                h.state().ui.status,
+                h.state().ui.dialogs.iter().map(|d| format!("{:?}", d.kind)).collect::<Vec<_>>()
+            ));
         }
     }
     assert!(failed.is_empty(), "no picker after:\n{}", failed.join("\n"));

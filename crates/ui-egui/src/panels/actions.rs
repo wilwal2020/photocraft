@@ -325,6 +325,8 @@ fn play_steps(app: &mut PhotocraftApp, params: &Value, suspended: Option<Value>)
     let mut skipped = Vec::new();
     let mut paused = None;
     let mut stopped = None;
+    let started = crate::canvas::gpu_canvas::now_ms();
+    let mut step_ms: Vec<(usize, String, f64)> = Vec::new();
     for (i, (id, p)) in action.enabled_steps().skip_while(|(i, _)| *i < from).take(limit.unwrap_or(usize::MAX)) {
         if !actions_cmds::consume_playback_step(&mut app.session) {
             failed = Some(json!({"step": i, "id": id, "error": format!("action playback exceeded the {}-step limit", actions_cmds::MAX_PLAYBACK_STEPS)}));
@@ -370,6 +372,7 @@ fn play_steps(app: &mut PhotocraftApp, params: &Value, suspended: Option<Value>)
             break;
         }
         let target = app.session.active().map(|d| d.doc.id);
+        let step_start = crate::canvas::gpu_canvas::now_ms();
         let result = if id == "actions.play" {
             play(app, p)
         } else if actions_cmds::saves_smart_contents(&app.session, id) {
@@ -390,6 +393,7 @@ fn play_steps(app: &mut PhotocraftApp, params: &Value, suspended: Option<Value>)
         } else {
             app.session.execute(id, p.clone()).map_err(|e| e.to_string())
         };
+        step_ms.push((i, id.to_string(), crate::canvas::gpu_canvas::now_ms() - step_start));
         match result {
             Ok(value) => {
                 if let Some(error) = actions_cmds::nested_failure(id, &value).or_else(|| actions_cmds::save_target_closed(&app.session, id, target)) {
@@ -420,6 +424,7 @@ fn play_steps(app: &mut PhotocraftApp, params: &Value, suspended: Option<Value>)
         }
     }
     actions_cmds::finish_playback(&mut app.session, None, &action, from, limit);
+    log_slow_play(&action.name, crate::canvas::gpu_canvas::now_ms() - started, &mut step_ms);
     match paused.as_ref().and_then(|p| p.get("dialog")).and_then(Value::as_u64).and_then(|d| app.ui.dialog_mut(d)) {
         // Paused for a dialog: the call goes on after it, so recording stays suspended.
         Some(d) if failed.is_none() => {
@@ -445,6 +450,27 @@ fn play_steps(app: &mut PhotocraftApp, params: &Value, suspended: Option<Value>)
         out["stopped"] = json!(step);
     }
     Ok(out)
+}
+
+/// An action that took [`SLOW_PLAY_MS`] or more: its name, time and slowest steps go in the app
+/// log, as a slow frame names only `actions.play` (user request, 2026-12-16: which action took
+/// 1.5 s a play couldn't be told).
+const SLOW_PLAY_MS: f64 = 250.0;
+
+fn log_slow_play(name: &str, ms: f64, steps: &mut [(usize, String, f64)]) {
+    if let Some(line) = slow_play_line(name, ms, steps) {
+        log::info!("{line}");
+    }
+}
+
+fn slow_play_line(name: &str, ms: f64, steps: &mut [(usize, String, f64)]) -> Option<String> {
+    if ms < SLOW_PLAY_MS {
+        return None;
+    }
+    let count = steps.len();
+    steps.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let slowest = steps.iter().take(5).map(|(i, id, ms)| format!("step {} {id} {ms:.0}", i + 1)).collect::<Vec<_>>().join(", ");
+    Some(format!("action \"{name}\" played in {ms:.0} ms, {count} steps; slowest: {slowest}"))
 }
 
 /// The action that just played is selected (its set opened and the row scrolled to), so the
@@ -3629,5 +3655,18 @@ pub(crate) mod tests {
             assert_eq!(app.session.actions.playing, 0);
             assert!(app.session.actions.playback_stack.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod slow_play_tests {
+    #[test]
+    fn a_slow_play_names_the_action_and_its_slowest_steps() {
+        let mut steps = vec![(0, "select.all".to_string(), 2.0), (1, "filter.blur.gaussianBlur".to_string(), 900.0), (2, "layer.new.layer".to_string(), 30.0)];
+        assert_eq!(
+            super::slow_play_line("f7 clean noise", 950.0, &mut steps).as_deref(),
+            Some("action \"f7 clean noise\" played in 950 ms, 3 steps; slowest: step 2 filter.blur.gaussianBlur 900, step 3 layer.new.layer 30, step 1 select.all 2")
+        );
+        assert_eq!(super::slow_play_line("quick", 40.0, &mut steps), None);
     }
 }

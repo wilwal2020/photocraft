@@ -31,6 +31,8 @@ pub fn for_kind(kind: &str) -> &'static str {
         "shading" | "shading2" => "adj-shading",
         "lighting" => "adj-lighting",
         "chromaticAberration" => "adj-chromatic-aberration",
+        "blur" => "adj-blur",
+        "cleanGreys" => "adj-clean-greys",
         "clarityAndDehaze" => "adj-clarity-dehaze",
         "colorAndVibrance" => "adj-color-vibrance",
         "light" => "adj-light",
@@ -57,7 +59,7 @@ pub fn paint(ui: &egui::Ui, cell: Rect, adj: &Adjustment, tint: Color32) {
 mod tests {
     use super::*;
 
-    const KINDS: [&str; 23] = [
+    const KINDS: [&str; 25] = [
         "brightnessContrast",
         "levels",
         "curves",
@@ -81,6 +83,8 @@ mod tests {
         "colorAndVibrance",
         "light",
         "chromaticAberration",
+        "blur",
+        "cleanGreys",
     ];
 
     /// Every type has its own embedded glyph: no two share one, none falls back.
@@ -99,7 +103,7 @@ mod tests {
     #[test]
     fn adjustment_layers_map_to_their_kind_icon() {
         let mode = photocraft_color::ColorMode::Rgb;
-        for kind in KINDS.iter().take(17).chain(["shading", "lighting", "chromaticAberration"].iter()) {
+        for kind in KINDS.iter().take(17).chain(["shading", "lighting", "chromaticAberration", "blur", "cleanGreys"].iter()) {
             let adj = photocraft_engine::adjust_params::default_for(kind, mode).unwrap();
             assert_eq!(for_adjustment(&adj), for_kind(kind), "{kind}");
         }

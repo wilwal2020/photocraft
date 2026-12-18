@@ -16,13 +16,20 @@ pub struct ToolOptions {
     /// Remove tool: Photoshop's Mode, whether the local generative model fills the stroke
     /// (`paint.remove` `generative`): auto | on | off.
     pub remove_generative: String,
-    /// Remove tool: the generative model (`paint.remove` `model`): lama (fast) | diffusion
-    /// (Stable Diffusion inpainting: slower, draws what was most likely behind).
+    /// Remove tool: the generative model (`paint.remove` `model`): lama (fast) | mangaLama (LaMa
+    /// trained on manga) | osor (sees the object and removes it) | nanoBanana (Google's 2.1,
+    /// online) | nanoBanana3 (Google's 3).
+    /// A saved "diffusion" (the model OSOR replaced) is OSOR.
     pub remove_model: String,
     /// How Nano Banana is shown the area to remove (`paint.remove` `mark`): "paint" or "mask".
     /// Renamed from `remove_mark` when the default became "paint", so a saved "mask" (the old
     /// default) doesn't keep the weaker choice.
     pub remove_nano_mark: String,
+    /// The same for Nano Banana 3, which takes a real mask: "mask" or "paint".
+    pub remove_nano3_mark: String,
+    /// The Nano Banana last picked as the model, for AI Remove and AI Outpaint while the strokes
+    /// use another model.
+    pub remove_nano_model: String,
     /// What Nano Banana is sent (`paint.remove` `area`): "near" (sharper) or "page".
     pub remove_area: String,
     /// Nano Banana's layer shows everything it drew, its changes around the area too
@@ -39,9 +46,11 @@ pub struct ToolOptions {
     /// screentone around it. Off when it copies in a pattern that isn't there (user report).
     pub remove_texture: bool,
     /// Remove tool: each model's own prompt, Create a new layer and Remove after each stroke
-    /// (user request), LaMa's (also used with the Mode Off), Diffusion's and Nano Banana's.
+    /// (user request), LaMa's (also used with the Mode Off and by Manga LaMa), OSOR's (kept as the
+    /// diffusion model's, which it replaced) and Nano Banana's.
     pub remove_lama: RemoveModelOptions,
-    pub remove_diffusion: RemoveModelOptions,
+    #[serde(alias = "remove_diffusion")]
+    pub remove_osor: RemoveModelOptions,
     /// Nano Banana's, which AI Remove always uses.
     pub remove_nano: RemoveModelOptions,
     pub feather: f32,
@@ -299,8 +308,8 @@ pub struct ToolOptions {
     pub pencil_auto_erase: bool,
     /// Brush › Turn Tip with View (a PhotoCraft addition, user request): on, as in Photoshop, the
     /// tip's angle is the document's and a rotated view turns it on screen; off, the cursor shows
-    /// the tip at its angle on screen (`brush_cursor::upright_angle`), and strokes still paint
-    /// with the document's angle (user request: the option only changes the preview).
+    /// the tip at its angle on screen (`brush_cursor::upright_angle`), and strokes paint with that
+    /// angle too, so the dab matches the cursor (user report, 2026-12-08).
     #[serde(default = "yes")]
     pub brush_tip_turns_with_view: bool,
     /// Brush › Mode: Clear, which erases with the Brush (Photoshop's painting-only mode, #3439).
@@ -437,7 +446,7 @@ fn default_eyedropper_sample() -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoveModelOptions {
-    /// What should be there (`paint.remove` `prompt`; Diffusion and Nano Banana).
+    /// What should be there (`paint.remove` `prompt`; Nano Banana).
     pub prompt: String,
     /// The fill goes to a new layer above the target (Photoshop's Create a new layer).
     pub new_layer: bool,
@@ -529,6 +538,8 @@ impl Default for ToolOptions {
             remove_generative: "auto".into(),
             remove_model: "lama".into(),
             remove_nano_mark: "paint".into(),
+            remove_nano3_mark: "mask".into(),
+            remove_nano_model: "nanoBanana".into(),
             remove_area: "near".into(),
             remove_creative: false,
             remove_mask_expand: 4.0,
@@ -536,7 +547,7 @@ impl Default for ToolOptions {
             remove_quality: "standard".into(),
             remove_texture: true,
             remove_lama: RemoveModelOptions::default(),
-            remove_diffusion: RemoveModelOptions::default(),
+            remove_osor: RemoveModelOptions::default(),
             remove_nano: RemoveModelOptions::default(),
             feather: 0.0,
             gradient_style: "linear".into(),

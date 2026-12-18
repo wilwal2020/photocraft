@@ -2,7 +2,7 @@ use super::*;
 use base64::Engine as _;
 
 /// The red marker and the whole page: what the tests below were written for.
-const PAINT: Options = Options { mark: Mark::Paint, area: Area::Page, intent: Intent::Remove };
+const PAINT: Options = Options { version: Version::V2_1, mark: Mark::Paint, area: Area::Page, intent: Intent::Remove };
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -137,9 +137,9 @@ fn dilation_grows_by_the_radius() {
 
 #[test]
 fn the_body_asks_for_an_unstored_png_of_the_frame() {
-    let b: Value = serde_json::from_str(&body(&["QUJD".to_string()], "remove", "4:3", (1200, 900))).unwrap();
+    let b: Value = serde_json::from_str(&body(Version::V2_1, &["QUJD".to_string()], false, "remove", "4:3", (1200, 900))).unwrap();
     // No response mime type: Google's examples for the model ask for JPEG or nothing.
-    assert_eq!(b["model"], MODEL);
+    assert_eq!(b["model"], "gemini-nano-banana-2.1");
     assert_eq!(b["store"], false);
     assert_eq!(b["input"][0], json!({"type": "text", "text": "remove"}));
     assert_eq!(b["input"][1], json!({"type": "image", "mime_type": "image/png", "data": "QUJD"}));
@@ -474,6 +474,56 @@ fn generative_fills_prompt_goes_alone_with_the_unmarked_picture() {
     assert_eq!(mask_prompt(" a cat ", Intent::Prompt), "a cat");
 }
 
+/// Nano Banana 3 is sent the picture unmarked and a black and white mask of the same size, both
+/// labelled, at least 512 px on the short side; Generative Fill's prompt still goes as typed.
+#[test]
+fn nano_banana_3_gets_a_real_mask() {
+    let (win, px, hole) = scene();
+    let req = request(win, &px, &hole, 3, None);
+    let mut read = |r: Rect| {
+        let mut out = Vec::new();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let k = (y as usize * 200 + x as usize) * 3;
+                out.extend_from_slice(&px[k..k + 3]);
+            }
+        }
+        out
+    };
+    for intent in [Intent::Remove, Intent::Extend, Intent::Prompt] {
+        let opts = Options { version: Version::V3, mark: Mark::Mask, intent, ..PAINT };
+        let out = fill_via(&req, &mut read, "a cat", opts, &Interrupt::NONE, &mut |body, _| {
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["model"], "gemini-nano-banana-3");
+            let text = v["input"][0]["text"].as_str().unwrap();
+            assert_eq!(text == "a cat", intent == Intent::Prompt, "{text}");
+            let images = [1, 2].map(|i| {
+                let role = ["base_image", "mask"][i - 1];
+                assert_eq!(v["input"][i]["annotations"], json!([{"type": "image_metadata", "reference_type": role}]));
+                let data = base64::engine::general_purpose::STANDARD.decode(v["input"][i]["data"].as_str().unwrap()).unwrap();
+                let img = photocraft_codecs::decode(&data).unwrap();
+                let rgb: Vec<f32> = img.to_rgba_f32().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                (rgb, img.width(), img.height())
+            });
+            let [(rgb, w, h), (mask, mw, mh)] = images;
+            assert!((w, h) == (mw, mh) && w.min(h) >= 512, "{w} x {h}");
+            assert!(mask.iter().all(|m| *m == 0.0 || *m == 1.0) && mask.contains(&1.0) && mask.contains(&0.0));
+            Ok(answer_with(&png(&rgb, w, h)))
+        })
+        .unwrap();
+        assert!(hole.iter().enumerate().all(|(k, h)| *h || out[k * 3..k * 3 + 3] == px[k * 3..k * 3 + 3]), "outside the hole untouched");
+    }
+    assert_eq!(masked_size((2048, 256)), (4096, 512));
+    // Enlarged twice where that stays within 2048 px, not at all where it doesn't.
+    assert_eq!(masked_size((768, 900)), (1536, 1800));
+    assert_eq!(masked_size((1280, 800)), (1280, 800));
+    assert_eq!(masked_size((2048, 1500)), (2048, 1500));
+    assert_eq!(image_size(1536, 1800), "2K");
+    assert_eq!(masked_size((300, 260)), (600, 520));
+    assert_eq!(masked_size((300, 200)), (768, 512));
+    assert_eq!(masked_size((1100, 200)), (2816, 512));
+}
+
 #[test]
 fn answers_cost_their_usage_at_the_list_prices() {
     // A 2K image (1680 image tokens) asked with 600 input tokens and 40 thinking tokens.
@@ -509,8 +559,8 @@ fn answers_without_usage_cost_the_image_they_hold() {
 
 #[test]
 fn the_size_asked_comes_from_the_request() {
-    assert_eq!(asked_size(&body(&[], "p", "1:1", (500, 500))), "1K");
-    assert_eq!(asked_size(&body(&[], "p", "1:1", (1500, 1500))), "2K");
+    assert_eq!(asked_size(&body(Version::V2_1, &[], false, "p", "1:1", (500, 500))), "1K");
+    assert_eq!(asked_size(&body(Version::V2_1, &[], false, "p", "1:1", (1500, 1500))), "2K");
     assert_eq!(asked_size("{}"), "2K");
 }
 
@@ -521,4 +571,76 @@ fn billing_adds_up_and_ignores_nonsense() {
     bill(f64::NAN);
     bill(-1.0);
     assert!(billed() - before >= 0.05 - 1e-12);
+}
+
+/// A new object on its own layer: Nano Banana 3 gets the hole painted the key colour (green
+/// here) as well as the mask, with words asking for the object on that colour; the answer's
+/// green comes out again. 2.1 or a painted mark can't do it.
+#[test]
+fn a_new_object_is_asked_on_a_key_colour_and_cut_out() {
+    let (win, px, hole) = scene();
+    let req = request(win, &px, &hole, 3, None);
+    let mut read = |r: Rect| {
+        let mut out = Vec::new();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let k = (y as usize * 200 + x as usize) * 3;
+                out.extend_from_slice(&px[k..k + 3]);
+            }
+        }
+        out
+    };
+    let opts = Options { version: Version::V3, mark: Mark::Mask, intent: Intent::Object, ..PAINT };
+    let pieces = pieces_via(&req, &mut read, "a crate", opts, &Interrupt::NONE, &mut |body, _| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        let text = v["input"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Draw a crate inside the masked area, which is painted solid pure green"), "{text}");
+        let data = base64::engine::general_purpose::STANDARD.decode(v["input"][1]["data"].as_str().unwrap()).unwrap();
+        let img = photocraft_codecs::decode(&data).unwrap();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let rgb: Vec<f32> = img.to_rgba_f32().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        assert!(rgb.as_chunks::<3>().0.contains(&[0.0, 1.0, 0.0]), "the hole is sent green");
+        // The model draws a brown box in the middle of the green.
+        let drawn: Vec<f32> = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+            .flat_map(|(k, p)| {
+                let (x, y) = (k % w, k / w);
+                if *p == [0.0, 1.0, 0.0] && (x * 200 / w).abs_diff(100) < 8 && (y * 112 / h).abs_diff(56) < 8 { [0.5, 0.3, 0.1] } else { *p }
+            })
+            .collect();
+        Ok(answer_with(&png(&drawn, w as u32, h as u32)))
+    })
+    .unwrap();
+    let (_, alpha, share) = object::cut_out(&pieces[0]);
+    let at = |x: usize, y: usize| alpha[y * pieces[0].rect.width() as usize + x];
+    assert!(at(100, 60) > 0.99 && at(85, 45) == 0.0 && at(10, 10) == 0.0, "{} {}", at(100, 60), at(85, 45));
+    assert!((0.05..0.3).contains(&share), "{share}");
+    for o in [Options { version: Version::V2_1, ..opts }, Options { mark: Mark::Paint, ..opts }] {
+        let e = pieces_via(&req, &mut read, "a crate", o, &Interrupt::NONE, &mut |_, _| panic!("nothing is sent")).unwrap_err();
+        assert!(matches!(e, MlError::BadInput(_)), "{e}");
+    }
+}
+
+/// Sent enlarged, each pixel is doubled; an answer that hands the picture back as sent is halved
+/// to exactly the page's pixels, hatching and all (a smooth enlargement softened it, 2026-12-09).
+#[test]
+fn a_doubled_picture_handed_back_comes_back_exactly() {
+    let (w, h) = (40usize, 30usize);
+    let rgb: Vec<f32> = (0..w * h).flat_map(|k| if (k % w + k / w) % 3 == 0 { [0.0; 3] } else { [1.0; 3] }).collect();
+    let c = Crop {
+        rect: Rect::new(0, 0, w as i32, h as i32),
+        frame: Rect::new(0, 0, w as i32, h as i32),
+        ratio: "4:3",
+        send: (80, 60),
+        rgb: rgb.clone(),
+        hole: vec![false; w * h],
+        marker: 0,
+    };
+    let sent = c.picture();
+    assert_eq!(sent.len(), 80 * 60 * 3);
+    assert!(sent.iter().all(|v| *v == 0.0 || *v == 1.0), "no grey from smoothing");
+    assert_eq!(resize(&sent, 80, 60, 40, 30), rgb);
 }

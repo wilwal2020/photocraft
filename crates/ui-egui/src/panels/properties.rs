@@ -223,6 +223,9 @@ fn properties_body_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if layer.line_thin.is_some() {
         crate::line_thin_ui::properties(app, ui, layer);
     }
+    if layer.lighting.is_some() {
+        crate::lighting_ui::properties(app, ui, layer);
+    }
     if let LayerContent::Adjustment(adj) = &layer.content {
         adjustment_controls(app, ui, layer, adj);
     } else if layer.artboard().is_some() {
@@ -253,7 +256,7 @@ pub(super) fn adjustments_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(tl!("Add an adjustment")).color(t.text_dim));
     ui.add_space(4.0);
-    let items: [(&str, &str); 20] = [
+    let items: [(&str, &str); 22] = [
         ("brightnessContrast", tl!("Brightness/Contrast")),
         ("levels", tl!("Levels")),
         ("curves", tl!("Curves")),
@@ -274,6 +277,8 @@ pub(super) fn adjustments_grid(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         ("shading2", tl!("Shading 2")),
         ("lighting", tl!("Lighting")),
         ("chromaticAberration", tl!("Chromatic Aberration")),
+        ("blur", tl!("Blur")),
+        ("cleanGreys", tl!("Clean Greys")),
     ];
     let mut run = None;
     ui.horizontal_wrapped(|ui| {

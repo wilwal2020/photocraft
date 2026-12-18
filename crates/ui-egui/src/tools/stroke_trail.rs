@@ -621,7 +621,10 @@ mod tests {
             t.draw(ui.painter(), quad, Color32::RED);
             first_id = t.tex.as_ref().map(TextureHandle::id);
         });
-        assert!(out.textures_delta.set.values().flat_map(|ds| ds.iter()).any(|d| d.pos.is_none() && d.image.size() == [3000, 4000]), "the first one uploads its blank page");
+        assert!(
+            out.textures_delta.set.values().flat_map(|ds| ds.iter()).any(|d| d.pos.is_none() && d.image.size() == [3000, 4000]),
+            "the first one uploads its blank page"
+        );
         out.textures_delta.clear();
         let mut second_id = None;
         let mut out = ctx.run_ui(input(), |ui| {

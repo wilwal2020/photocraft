@@ -225,6 +225,7 @@ const PARAMS: &[(&str, Build)] = &[
         output: choice(p, "rowOrder", "hsb", HSB_MODELS, HsbModel::Rgb),
     }),
     (crate::color_to_alpha_cmds::ID, crate::color_to_alpha_cmds::params),
+    (crate::bleed_cmds::ID, crate::bleed_cmds::params),
     // Video
     ("filter.video.deInterlace", |p| FilterParams::DeInterlace {
         eliminate_even: s(p, "eliminate", "oddFields") == "evenFields",
@@ -490,6 +491,9 @@ pub(crate) fn prepare(s: &Session, id: &str, p: &Value) -> Value {
     {
         m.entry("foreground").or_insert_with(|| json!(s.tools.foreground));
         m.entry("background").or_insert_with(|| json!(s.tools.background));
+    }
+    if id == crate::bleed_cmds::ID {
+        crate::bleed_cmds::keep_resolution(s, &mut out);
     }
     out
 }

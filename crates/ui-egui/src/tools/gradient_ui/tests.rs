@@ -482,9 +482,8 @@ fn the_picker_keeps_its_size_while_open() {
     h.run_steps(2);
     h.get_by_label("Gradient picker").click();
     h.run_steps(4);
-    let size = |h: &Harness<'_, PhotocraftApp>| {
-        h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor"))).map(|r| r.size()).expect("the picker is open")
-    };
+    let size =
+        |h: &Harness<'_, PhotocraftApp>| h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor"))).map(|r| r.size()).expect("the picker is open");
     let opened = size(&h);
     h.run_steps(120);
     let later = size(&h);

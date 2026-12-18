@@ -1521,6 +1521,9 @@ pub struct Preferences {
     /// Banana cost since (USD, from each answer's token usage) and in all, and the last USD → NOK
     /// rate fetched from Norges Bank. JSON owned by the shell (`ai_funds_ui`).
     pub ai_funds: Value,
+    /// How long the steps of earlier generations took, with their model and size, for the
+    /// progress of later ones (`timings`). Oldest first.
+    pub generation_times: Value,
     /// Recently Used Colors (`"#rrggbb"`, newest first), shown by the shape Fill and Stroke
     /// popovers and kept between sessions as in Photoshop. Owned by the shell.
     pub recent_colors: Vec<String>,

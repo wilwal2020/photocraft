@@ -984,3 +984,17 @@ fn a_path_box_snaps_to_a_stationary_selection_edge() {
     crate::canvas::tool_event(&mut app, ToolEvent::Up { x: 143.0, y: 110.0 }, m);
     assert_eq!(app.ui.transform.as_ref().unwrap().quad[0][0], 123.0);
 }
+
+/// The slow-frame log names what a press spent its time on: the press, its release and the snap
+/// targets it built (user log, 2026-12-15: a 1 s marquee press showed only as "ui: document").
+#[test]
+fn a_press_and_its_snap_targets_are_timed_for_the_slow_frame_log() {
+    let mut app = app_with_box();
+    app.ui.tool = Tool::Move;
+    crate::canvas::tool_event(&mut app, ToolEvent::Down { x: 60.0, y: 60.0, pressure: 1.0 }, egui::Modifiers::NONE);
+    crate::canvas::tool_event(&mut app, ToolEvent::Move { x: 70.0, y: 60.0, pressure: 1.0 }, egui::Modifiers::NONE);
+    crate::canvas::tool_event(&mut app, ToolEvent::Up { x: 70.0, y: 60.0 }, egui::Modifiers::NONE);
+    for span in ["canvas press", "canvas drag", "canvas release", "snap targets"] {
+        assert!(app.perf.frame_spans.contains_key(span), "{span}: {:?}", app.perf.frame_spans);
+    }
+}

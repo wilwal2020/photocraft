@@ -15,12 +15,16 @@ pub enum ToolEvent {
     Up { x: f64, y: f64 },
 }
 
+/// How far back (screen pixels of path) a zoomed-out stroke's points are averaged over. 3 left
+/// a slanted line's steps in (user report, 2026-12-08: at the same zoom Photoshop drew smooth
+/// strokes where PhotoCraft's were jagged): a line at 1 in 8 runs flat for 8 pixels, then steps.
+/// 8 takes out about half the jaggedness 3 left, for a brush trailing about 3 pixels further
+/// (wider windows gained little and trailed more; see `Drag::dequantize`).
+const DEQUANTIZE_PIXELS: f32 = 8.0;
+
 /// The body of a `Move` for every tool: tracked position, ⇧ constraint, the moving layer, and so
 /// on. It does not feed the live stroke, so the canvas can push a whole frame's recovered samples
 /// and update the live stroke once (see `canvas_view`).
-/// How far back (screen points of path) a zoomed-out stroke's points are averaged over.
-const DEQUANTIZE_POINTS: f32 = 3.0;
-
 fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui::Modifiers) {
     let tool = app.active_tool();
     if tool.is_type() && app.drag.is_none() {
@@ -35,6 +39,7 @@ fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui:
         crate::vector_ui::curvature_move(app, x, y);
     }
     let zoom = app.point_zoom();
+    let pixel_zoom = app.current_zoom();
     if let Some(d) = app.drag.as_mut().filter(|d| d.reposition) {
         d.track(mods);
         d.shift_to([x, y]);
@@ -48,7 +53,7 @@ fn tool_move(app: &mut PhotocraftApp, x: f64, y: f64, pressure: f32, mods: egui:
         let [x, y] = crate::move_mods::selection_drag_to(d, [x, y], mods.shift && tool != Tool::Move);
         // Zoomed out, a stroke's points lose the screen pixel grid's steps (`Drag::dequantize`).
         let [x, y] = if zoom < 1.0 && d.constrain.is_none() && !d.line && super::strokes_on_press(d.tool) {
-            d.dequantize([x, y], f64::from(DEQUANTIZE_POINTS / zoom.max(1e-3)))
+            d.dequantize([x, y], f64::from(DEQUANTIZE_PIXELS / pixel_zoom.max(1e-3)))
         } else {
             [x, y]
         };
@@ -253,6 +258,10 @@ fn filter_event_before_tool(
     }
     // Gradient tool, live mode: draw and edit Gradient Fill layers.
     if crate::gradient_ui::pointer(app, ev, mods) {
+        return None;
+    }
+    // The Move tool on a Lighting group: the lighting ring's dots, lamps and edge.
+    if crate::light_ring::pointer(app, ev, mods) {
         return None;
     }
     // ⌘ over a guide takes the guide (#2690, #6288); the guide drag below moves it.
@@ -521,6 +530,20 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
 /// Dispatches a tool event through preflight, pre-tool overlays, and tool handlers within an explicit view context.
 #[allow(clippy::cognitive_complexity)]
 pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
+    // Timed for the slow-frame log: a slow press showed only as an unexplained "ui: document"
+    // (user log, 2026-12-15: 0.3 to 1.1 s marquee presses and Ctrl-clicks).
+    let t0 = crate::canvas::gpu_canvas::now_ms();
+    dispatch_tool_event(app, ev, mods, view);
+    let name = match ev {
+        ToolEvent::Down { .. } => "canvas press",
+        ToolEvent::Move { .. } => "canvas drag",
+        ToolEvent::Up { .. } => "canvas release",
+    };
+    app.perf.span(name, crate::canvas::gpu_canvas::now_ms() - t0);
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn dispatch_tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
     if consumes_cancelled_vector_event(app, ev) {
         return;
     }
@@ -644,7 +667,8 @@ pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods:
                     crate::retouch_ui::set_source(app, x, y);
                     return;
                 }
-                Tool::MagicWand => {
+                // Smart Select paints a stroke, as the Fill tool's brushes do (below).
+                Tool::MagicWand if !crate::fill_tool_ui::smart_select(app, tool) => {
                     let mode = selection_mode(app, mods);
                     if wand_pasteboard_click(app, x, y, mode) {
                         return;
@@ -970,7 +994,8 @@ pub fn selection_drag_kind(app: &PhotocraftApp, tool: Tool, p: [f64; 2], mods: e
     }
     // The Magic Wand in New mode drags the outline like a marquee: a click deselects, a drag
     // moves the outline (#11782).
-    let outline = !clicky || tool == Tool::MagicWand;
+    // Smart Select paints over the selection to add to or replace it: only ⌘ drags it.
+    let outline = !clicky || (tool == Tool::MagicWand && !crate::fill_tool_ui::smart_select(app, tool));
     (outline && !mods.command && selection_mode(app, mods) == "replace").then_some(false)
 }
 

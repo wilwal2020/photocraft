@@ -1,4 +1,4 @@
-//! Nano Banana 2.1 (`gemini-nano-banana-2.1`, Google's Gemini image model) as a removal model:
+//! Nano Banana 2.1 and 3 ([`Version`], Google's Gemini image models) as removal models:
 //! paid, online, and much better than the local models at knowing what lies behind something.
 //!
 //! The hole goes to Google the way people use the model in Photoshop, but without the manual
@@ -26,8 +26,12 @@
 //! logged or put in an error. Cancelling stops waiting for the answer at once; a request already
 //! sent may still be billed.
 //!
+//! Nano Banana 3 costs the same and takes a real mask ([`Mark::Mask`]): the picture and the mask are
+//! labelled as such in the request, and what the mask leaves out stays as it is, where 2.1 only
+//! reads a second image and a prompt about it.
+//!
 //! Endpoint, fields and prices from ai.google.dev (image generation, Interactions API, pricing),
-//! read 2026-10-22.
+//! read 2026-10-22; Nano Banana 3's 2026-12-08.
 
 use photocraft_geom::Rect;
 use photocraft_raster::Interrupt;
@@ -36,10 +40,35 @@ use serde_json::{Value, json};
 use crate::MlError;
 use crate::inpaint::{Colours, Request, encode, groups, mirror, put, window_index};
 
-/// The model id.
-pub const MODEL: &str = "gemini-nano-banana-2.1";
-/// What the options bar and messages call it.
-pub const NAME: &str = "Nano Banana 2.1";
+/// What messages call either version.
+pub const NAME: &str = "Nano Banana";
+
+/// Which Nano Banana.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Version {
+    #[default]
+    V2_1,
+    /// Released 2026-12-08: real masks.
+    V3,
+}
+
+impl Version {
+    /// Google's id of the model.
+    pub fn id(self) -> &'static str {
+        match self {
+            Version::V2_1 => "gemini-nano-banana-2.1",
+            Version::V3 => "gemini-nano-banana-3",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Version::V2_1 => "Nano Banana 2.1",
+            Version::V3 => "Nano Banana 3",
+        }
+    }
+}
+
 /// The environment variable read when no key is saved (Google's own name for it).
 pub const ENV_KEY: &str = "GEMINI_API_KEY";
 /// Google's standard price of one 1K output image (USD).
@@ -51,6 +80,8 @@ pub const PRICE_2K: f64 = 0.0504;
 pub const MAX_1K: u32 = 640;
 /// Longest side sent: larger crops are scaled down to it (the 2K output's side).
 pub const MAX_SEND: u32 = 2048;
+/// The shortest side Nano Banana 3 takes of a picture with a mask.
+const MIN_MASKED: u32 = 512;
 
 #[cfg(not(target_arch = "wasm32"))]
 const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -88,7 +119,7 @@ const MAX_GAIN: f64 = 1.6;
 /// Largest answer image accepted, in pixels.
 const MAX_ANSWER_PIXELS: u64 = 64 << 20;
 
-/// The aspect ratios Nano Banana 2.1 makes (its 1K/2K/4K size table).
+/// The aspect ratios Nano Banana makes (its 1K/2K/4K size table).
 const RATIOS: [(&str, u32, u32); 14] = [
     ("1:1", 1, 1),
     ("2:3", 2, 3),
@@ -157,6 +188,7 @@ same framing, and leave none of the marker colour.{}",
             asked(extra, "What to draw there:")
         ),
         Intent::Prompt => typed(extra),
+        Intent::Object => object::words(extra, marker),
     }
 }
 
@@ -179,6 +211,7 @@ pub enum Area {
 /// How a removal asks the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
+    pub version: Version,
     pub mark: Mark,
     pub area: Area,
     pub intent: Intent,
@@ -194,9 +227,14 @@ pub enum Intent {
     /// AI Outpaint: the picture carried on into the hole, past a panel's frame ([`EXTEND`]).
     Extend,
     /// Generative Fill: the picture as it is and the user's words alone, nothing added and no
-    /// marker painted (user request: Nano Banana as a plain editor). Only the hole's pixels are
+    /// marker painted (user request: Nano Banana as a plain editor). Nano Banana 3 also gets the
+    /// hole as its mask with [`Mark::Mask`], the words still alone. Only the hole's pixels are
     /// taken from the answer, even when it doesn't line up with the page ([`MIN_MATCH`]).
     Prompt,
+    /// Generative Fill's new object on its own layer (Nano Banana 3 with a real mask only): the
+    /// hole painted a key colour, the user's words asked to be drawn in it in the picture's style
+    /// with the rest of the hole left that colour, so [`object::cut_out`] can take it out.
+    Object,
 }
 
 /// How the hole is shown to the model. Painted, it keeps the picture's framing and what is around
@@ -209,7 +247,8 @@ pub enum Mark {
     /// Painted in a marker colour in the one image sent ([`MARKERS`]): the Photoshop routine.
     #[default]
     Paint,
-    /// The picture as it is, and a second image, the mask: white where the hole is.
+    /// The picture as it is, and a second image, the mask: white where the hole is. Nano Banana 3
+    /// takes it as a real mask.
     Mask,
 }
 
@@ -228,6 +267,20 @@ only the edited first image, at the same framing, with every pixel outside the w
             asked(extra, "What to draw there:")
         ),
         Intent::Prompt => typed(extra),
+        Intent::Object => object::words(extra, MARKERS[1].1),
+    }
+}
+
+/// The prompt for one Nano Banana 3 request with the hole as its real mask.
+pub(crate) fn real_mask_prompt(extra: &str, intent: Intent) -> String {
+    match intent {
+        Intent::Remove => format!(
+            "Remove everything inside the masked area and fill the area with what would naturally be behind it. {RESTRAINT}{}",
+            asked(extra, "What should be there instead:")
+        ),
+        Intent::Extend => format!("Fill the masked area. {EXTEND}{}", asked(extra, "What to draw there:")),
+        Intent::Prompt => typed(extra),
+        Intent::Object => object::words(extra, MARKERS[1].1),
     }
 }
 
@@ -535,6 +588,33 @@ pub(crate) fn send_size(w: u32, h: u32) -> (u32, u32) {
     ((f64::from(w) * s).round().max(1.0) as u32, (f64::from(h) * s).round().max(1.0) as u32)
 }
 
+/// How many times a picture sent with a real mask is enlarged, where it then fits in
+/// [`MAX_SEND`].
+const MASKED_ENLARGE: u32 = 2;
+
+/// `size` for a picture sent with a real mask: twice as large where that fits in [`MAX_SEND`]
+/// (each pixel doubled, [`Crop::framed`], so what the model leaves as it was comes back exactly
+/// when the answer is halved again, [`resize`]), and at least [`MIN_MASKED`] on its short side.
+/// Nano Banana 3 answers a masked picture at the size sent and draws it at that resolution, so
+/// sent as it is its fill of fine hatching was as coarse as the page's pixels; drawn larger and
+/// shrunk back (as 2.1's 2K answers are) it is finer (user request, 2026-12-09: "sharper fills").
+/// A first try enlarged smoothly (bilinear): the model handed the hatching back as sent, and the
+/// round trip softened its lines.
+fn masked_size((w, h): (u32, u32)) -> (u32, u32) {
+    let (short, long) = (w.min(h).max(1), w.max(h).max(1));
+    if long.saturating_mul(MASKED_ENLARGE) <= MAX_SEND {
+        let (w2, h2) = (w * MASKED_ENLARGE, h * MASKED_ENLARGE);
+        if w2.min(h2) >= MIN_MASKED {
+            return (w2, h2);
+        }
+    }
+    if short >= MIN_MASKED {
+        return (w, h);
+    }
+    let s = f64::from(MIN_MASKED) / f64::from(short);
+    ((f64::from(w) * s).round() as u32, (f64::from(h) * s).round() as u32)
+}
+
 /// The output size asked for an image sent `w` × `h`.
 pub(crate) fn image_size(w: u32, h: u32) -> &'static str {
     if w.max(h) <= MAX_1K { "1K" } else { "2K" }
@@ -548,6 +628,22 @@ pub(crate) fn resize(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) ->
     }
     if (sw, sh) == (dw, dh) {
         return src[..sw * sh * 3].to_vec();
+    }
+    // Shrinking by a whole factor: each output pixel the average of its block (so a picture
+    // enlarged by doubling its pixels comes back exactly).
+    if sw > dw && sw.is_multiple_of(dw) && sh.is_multiple_of(dh) && sw / dw == sh / dh {
+        let k = sw / dw;
+        let mut out = vec![0.0f32; dw * dh * 3];
+        for y in 0..sh {
+            for x in 0..sw {
+                for c in 0..3 {
+                    out[((y / k) * dw + x / k) * 3 + c] += src[(y * sw + x) * 3 + c];
+                }
+            }
+        }
+        let n = (k * k) as f32;
+        out.iter_mut().for_each(|v| *v /= n);
+        return out;
     }
     // Per output index: the source indices and weights along one axis.
     let taps = |from: usize, to: usize| -> Vec<Vec<(usize, f32)>> {
@@ -741,7 +837,20 @@ impl Crop {
             }
         }
         let (sw, sh) = self.send;
-        resize(&out, fw, fh, sw as usize, sh as usize)
+        let (sw, sh) = (sw as usize, sh as usize);
+        // Enlarged by a whole factor: each pixel repeated, sharp as it is.
+        if sw > fw && sw % fw.max(1) == 0 && sh % fh.max(1) == 0 && sw / fw.max(1) == sh / fh.max(1) {
+            let k = sw / fw;
+            let mut big = Vec::with_capacity(sw * sh * 3);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = ((y / k) * fw + x / k) * 3;
+                    big.extend_from_slice(out.get(i..i + 3).unwrap_or(&[0.0; 3]));
+                }
+            }
+            return big;
+        }
+        resize(&out, fw, fh, sw, sh)
     }
 
     /// The answer (`aw` × `ah`, interleaved sRGB) for the crop's pixels: placed over the frame,
@@ -971,12 +1080,19 @@ fn blur(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     pass(&rows, w, h, &|x, y| y * w + x)
 }
 
-/// The request's JSON body for images (PNG, base64) of ratio `ratio` sent `send` large.
-pub(crate) fn body(pngs_base64: &[String], prompt: &str, ratio: &str, send: (u32, u32)) -> String {
+/// The request's JSON body for images (PNG, base64) of ratio `ratio` sent `send` large;
+/// `real_mask`: the second is the first's mask (Nano Banana 3).
+pub(crate) fn body(version: Version, pngs_base64: &[String], real_mask: bool, prompt: &str, ratio: &str, send: (u32, u32)) -> String {
     let mut input = vec![json!({"type": "text", "text": prompt})];
-    input.extend(pngs_base64.iter().map(|data| json!({"type": "image", "mime_type": "image/png", "data": data})));
+    input.extend(pngs_base64.iter().zip(["base_image", "mask"]).map(|(data, role)| {
+        let mut image = json!({"type": "image", "mime_type": "image/png", "data": data});
+        if real_mask {
+            image["annotations"] = json!([{"type": "image_metadata", "reference_type": role}]);
+        }
+        image
+    }));
     json!({
-        "model": MODEL,
+        "model": version.id(),
         // Google keeps stored interactions for 55 days; a removal has nothing to come back to.
         "store": false,
         "input": input,
@@ -1036,6 +1152,44 @@ pub(crate) fn answer_image(text: &str) -> Result<Vec<u8>, MlError> {
     base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| MlError::Inference(format!("Google's image isn't base64 ({e})")))
 }
 
+/// Every image of an answer, in the order the model output them (file bytes), or why there is none.
+pub(crate) fn answer_images(text: &str) -> Result<Vec<Vec<u8>>, MlError> {
+    use base64::Engine as _;
+    // The same checks and message as for one image.
+    answer_image(text)?;
+    let v: Value = serde_json::from_str(text).map_err(|e| MlError::Inference(format!("Google's answer isn't JSON ({e})")))?;
+    let mut out = Vec::new();
+    for step in v.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        if step.get("type").and_then(Value::as_str) != Some("model_output") {
+            continue;
+        }
+        for block in step.get("content").and_then(Value::as_array).into_iter().flatten() {
+            if block.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(data) = block.get("data").and_then(Value::as_str)
+            {
+                out.push(
+                    base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| MlError::Inference(format!("Google's image isn't base64 ({e})")))?,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An answer image's bytes decoded to interleaved straight RGBA (sRGB), with its size.
+pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(Vec<f32>, usize, usize), MlError> {
+    let img = photocraft_codecs::decode(bytes).map_err(|e| MlError::Inference(format!("Google's image didn't decode ({e})")))?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_ANSWER_PIXELS {
+        return Err(MlError::Inference(format!("Google's image has an unusable size ({w} × {h})")));
+    }
+    let rgba = img.to_rgba_f32();
+    if rgba.len() != w * h * 4 {
+        return Err(MlError::Inference("Google's image didn't decode whole".into()));
+    }
+    Ok((rgba, w, h))
+}
+
 /// An answer image's bytes decoded to interleaved sRGB, with its size.
 fn decode_answer(bytes: &[u8]) -> Result<(Vec<f32>, usize, usize), MlError> {
     let img = photocraft_codecs::decode(bytes).map_err(|e| MlError::Inference(format!("Google's image didn't decode ({e})")))?;
@@ -1073,6 +1227,8 @@ pub fn eval_fill(req: &Request, read: &mut dyn FnMut(Rect) -> Vec<f32>, extra: &
         return Err(availability().err().unwrap_or(MlError::Unsupported));
     };
     // `PHOTOCRAFT_EVAL_MARK=mask` sends the picture and a mask instead of painting the hole.
+    // `PHOTOCRAFT_EVAL_VERSION=3` asks Nano Banana 3.
+    let version = if std::env::var("PHOTOCRAFT_EVAL_VERSION").is_ok_and(|v| v == "3") { Version::V3 } else { Version::V2_1 };
     let mark = if std::env::var("PHOTOCRAFT_EVAL_MARK").is_ok_and(|m| m == "mask") { Mark::Mask } else { Mark::Paint };
     // `PHOTOCRAFT_EVAL_AREA=page` sends the whole page instead of the area near the hole.
     let area = if std::env::var("PHOTOCRAFT_EVAL_AREA").is_ok_and(|a| a == "page") { Area::Page } else { Area::Near };
@@ -1082,7 +1238,7 @@ pub fn eval_fill(req: &Request, read: &mut dyn FnMut(Rect) -> Vec<f32>, extra: &
         Ok("prompt") => Intent::Prompt,
         _ => Intent::Remove,
     };
-    pieces_via(req, read, extra, Options { mark, area, intent }, ctl, &mut |body, ctl| {
+    pieces_via(req, read, extra, Options { version, mark, area, intent }, ctl, &mut |body, ctl| {
         let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if let Some(Ok(png)) = v.pointer("/input/1/data").and_then(Value::as_str).map(|d| base64::engine::general_purpose::STANDARD.decode(d)) {
             let _ = std::fs::write(sent, png);
@@ -1128,6 +1284,21 @@ pub fn generate(req: &Request, read: &mut dyn FnMut(Rect) -> Vec<f32>, extra: &s
         return Err(availability().err().unwrap_or(MlError::Unsupported));
     };
     pieces_via(req, read, extra, opts, ctl, &mut |body, ctl| post(&key, body, ctl))
+}
+
+/// The size of each picture [`fill`] or [`generate`] sends for this hole, one request each: for
+/// telling how long they will take.
+pub fn sends(canvas: Rect, window: Rect, hole: &[bool], opts: Options) -> Vec<(u32, u32)> {
+    let real_mask = opts.version == Version::V3 && opts.mark == Mark::Mask;
+    merged(groups(window, hole), canvas, opts.area)
+        .into_iter()
+        .map(|part| {
+            let r = context(part, canvas, opts.area);
+            let (_, w, h) = frame(r.width(), r.height());
+            let sent = send_size(w, h);
+            if real_mask { masked_size(sent) } else { sent }
+        })
+        .collect()
 }
 
 /// A piece's pixels as the request's samples (`req.ch` per pixel: its colours, linear light in a
@@ -1179,16 +1350,26 @@ pub(crate) fn pieces_via(
     if req.hole.len() != w * h || req.pixels.len() != w * h * req.ch {
         return Err(MlError::BadInput("the hole or pixels don't match the window".into()));
     }
-    if opts.intent == Intent::Prompt && typed(extra).is_empty() {
+    if matches!(opts.intent, Intent::Prompt | Intent::Object) && typed(extra).is_empty() {
         return Err(MlError::BadInput("type what Nano Banana should do".into()));
+    }
+    if opts.intent == Intent::Object && (opts.version != Version::V3 || opts.mark != Mark::Mask) {
+        return Err(MlError::BadInput("a new object on its own layer needs Nano Banana 3 with its mask".into()));
     }
     let parts = merged(groups(req.window, req.hole), req.canvas, opts.area);
     let mark = opts.mark;
+    let (name, real_mask) = (opts.version.name(), opts.version == Version::V3 && mark == Mark::Mask);
     let mut pieces = Vec::with_capacity(parts.len());
     let count = parts.len().max(1) as f32;
     for (g, part) in parts.iter().enumerate() {
         ctl.check()?;
-        let c = crop(req, *part, opts.area, read)?;
+        let mut c = crop(req, *part, opts.area, read)?;
+        if real_mask {
+            c.send = masked_size(c.send);
+        }
+        if opts.intent == Intent::Object {
+            c.marker = object::key(&c.rgb, &c.hole);
+        }
         let (sw, sh) = c.send;
         let png = |rgb: &[f32]| -> Result<String, MlError> {
             use base64::Engine as _;
@@ -1200,6 +1381,13 @@ pub(crate) fn pieces_via(
         };
         let marker = MARKERS.get(c.marker).map_or("solid pure red (#FF0000)", |m| m.1);
         let (images, text, shown) = match mark {
+            _ if real_mask => {
+                // Black or white only: scaling greys the hole's edge.
+                let mask: Vec<f32> = c.mask().iter().map(|v| if *v > 0.01 { 1.0 } else { 0.0 }).collect();
+                let (picture, words) =
+                    if opts.intent == Intent::Object { (c.image(), object::words(extra, marker)) } else { (c.picture(), real_mask_prompt(extra, opts.intent)) };
+                (vec![png(&picture)?, png(&mask)?], words, "a real mask")
+            }
             // The picture and the user's words, nothing else.
             _ if opts.intent == Intent::Prompt => (vec![png(&c.picture())?], typed(extra), "the prompt alone"),
             Mark::Paint => (vec![png(&c.image())?], prompt(extra, marker, opts.intent), marker),
@@ -1210,25 +1398,27 @@ pub(crate) fn pieces_via(
         let cancelled = || ctl.cancelled();
         let span = Interrupt::new(&cancelled, &report);
         let started = std::time::Instant::now();
-        let answered = send(&body(&images, &text, c.ratio, c.send), &span).and_then(|answer| decode_answer(&answer_image(&answer)?)).inspect_err(|e| {
-            if *e != MlError::Cancelled {
-                log::warn!("[ml] {NAME}: {e}")
-            }
-        });
+        let answered = send(&body(opts.version, &images, real_mask, &text, c.ratio, c.send), &span)
+            .and_then(|answer| decode_answer(&answer_image(&answer)?))
+            .inspect_err(|e| {
+                if *e != MlError::Cancelled {
+                    log::warn!("[ml] {name}: {e}")
+                }
+            });
         let (rgb, aw, ah) = answered?;
         let elapsed = started.elapsed().as_secs_f32();
         ctl.check()?;
         let (fitted, placed, matched) = c.fitted_placed(&rgb, aw, ah);
         log::info!(
-            "[ml] {NAME}: sent {sw} x {sh} ({}, {}, {shown}), answered {aw} x {ah} in {elapsed:.1} s, placed at scale {:.4}, shift {:.2}, {:.2}, match {matched:.2}",
+            "[ml] {name}: sent {sw} x {sh} ({}, {}, {shown}), answered {aw} x {ah} in {elapsed:.1} s, placed at scale {:.4}, shift {:.2}, {:.2}, match {matched:.2}",
             c.ratio,
             image_size(sw, sh),
             placed.scale,
             placed.dx,
             placed.dy
         );
-        if matched < MIN_MATCH && opts.intent == Intent::Prompt {
-            log::warn!("[ml] {NAME}: the answer doesn't line up with the page ({:.0} % match); Generative Fill takes it anyway", matched.max(0.0) * 100.0);
+        if matched < MIN_MATCH && matches!(opts.intent, Intent::Prompt | Intent::Object) {
+            log::warn!("[ml] {name}: the answer doesn't line up with the page ({:.0} % match); Generative Fill takes it anyway", matched.max(0.0) * 100.0);
         } else if matched < MIN_MATCH {
             return Err(MlError::Inference(format!(
                 "Google's picture doesn't line up with the page (it changed the framing; {:.0} % match), so its fill wouldn't fit: try again (each try is billed)",
@@ -1270,13 +1460,19 @@ pub(crate) fn merged(mut parts: Vec<Rect>, canvas: Rect, area: Area) -> Vec<Rect
 /// the time waited (an answer takes ten to thirty seconds).
 #[cfg(not(target_arch = "wasm32"))]
 fn post(key: &str, body: &str, ctl: &Interrupt) -> Result<String, MlError> {
+    post_for(key, body, ctl, TIMEOUT)
+}
+
+/// [`post`] waiting up to `timeout` (a layer split can take minutes).
+#[cfg(not(target_arch = "wasm32"))]
+fn post_for(key: &str, body: &str, ctl: &Interrupt, timeout: std::time::Duration) -> Result<String, MlError> {
     use std::sync::mpsc::RecvTimeoutError;
     let (tx, rx) = std::sync::mpsc::channel();
     let (key, body) = (key.to_string(), body.to_string());
     std::thread::Builder::new()
         .name("nano-banana".into())
         .spawn(move || {
-            let answer = request(&key, &body);
+            let answer = request(&key, &body, timeout);
             // Billed here, so an answer that arrives after a cancel counts too.
             if let Ok(text) = &answer {
                 bill(answer_cost(text, asked_size(&body)));
@@ -1291,7 +1487,8 @@ fn post(key: &str, body: &str, ctl: &Interrupt) -> Result<String, MlError> {
             Err(RecvTimeoutError::Timeout) => {
                 ctl.check()?;
                 let t = start.elapsed().as_secs_f32();
-                ctl.progress(0.95 * (1.0 - (-t / 15.0).exp()));
+                // About a tenth of the longest wait to come most of the way.
+                ctl.progress(0.95 * (1.0 - (-t / (timeout.as_secs_f32() / 12.0).max(15.0)).exp()));
             }
             Err(RecvTimeoutError::Disconnected) => return Err(MlError::Inference("the request stopped without an answer".into())),
         }
@@ -1303,13 +1500,18 @@ fn post(_: &str, _: &str, _: &Interrupt) -> Result<String, MlError> {
     Err(MlError::Unsupported)
 }
 
-/// Ask Google about the model with the key in use (free: nothing is generated): its answer's
+#[cfg(target_arch = "wasm32")]
+fn post_for(_: &str, _: &str, _: &Interrupt, _: std::time::Duration) -> Result<String, MlError> {
+    Err(MlError::Unsupported)
+}
+
+/// Ask Google about `version` with the key in use (free: nothing is generated): its answer's
 /// status and the start of its body, or why it couldn't be asked. For checking a setup.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn check() -> Result<String, MlError> {
+pub fn check(version: Version) -> Result<String, MlError> {
     let key = key().ok_or_else(|| availability().err().unwrap_or(MlError::Unsupported))?;
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{MODEL}");
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}", version.id());
     let mut answer = agent.get(&url).header("x-goog-api-key", &key).call().map_err(|e| MlError::Inference(format!("couldn't reach Google ({e})")))?;
     let status = answer.status().as_u16();
     let text = answer.body_mut().with_config().limit(1 << 20).read_to_string().unwrap_or_default();
@@ -1318,8 +1520,8 @@ pub fn check() -> Result<String, MlError> {
 
 /// One HTTPS request to the Interactions API; the answer's body, or the error it describes.
 #[cfg(not(target_arch = "wasm32"))]
-fn request(key: &str, body: &str) -> Result<String, MlError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
+fn request(key: &str, body: &str, timeout: std::time::Duration) -> Result<String, MlError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
     let mut answer = agent
         .post(ENDPOINT)
         .header("x-goog-api-key", key)
@@ -1338,6 +1540,11 @@ fn request(key: &str, body: &str) -> Result<String, MlError> {
     }
     Ok(text)
 }
+
+pub mod flats;
+pub mod maps;
+pub mod object;
+pub mod split;
 
 #[cfg(test)]
 mod tests;

@@ -55,7 +55,8 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
         (cmd.clone(), app.with_mask_target(&cmd, crate::filter_dialog::params_of(&d.fields)))
     };
     // Select and Mask previews in its view mode; holding X shows the image without one.
-    if crate::select_mask_view::owns(&d.fields) {
+    let select_mask = crate::select_mask_view::owns(&d.fields);
+    if select_mask {
         if crate::select_mask_view::hides_view(&d.fields) {
             return None;
         }
@@ -105,7 +106,7 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
                 // Errors stay on the exact request: a value the pointer has already dragged past
                 // must not raise a notice, and a still one will raise it when it is recomputed.
                 Err(error) if finished == request => {
-                    app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: finished, result: None, committing: false });
+                    app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: finished, result: None, gpu: false, committing: false });
                     crate::notices::error(app, error);
                 }
                 Err(_) => {}
@@ -118,6 +119,8 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
             let color = app.session.color.settings.clone();
             let task = request.clone();
             let fade = fade_job(app, &task);
+            let on_gpu = gpu_shows(app, idx, &task, select_mask);
+            let (size, id) = (doc.size, doc.id);
             if let Err(error) = app.filter_preview_worker.start(request.clone(), ctx.clone(), move |cancel| {
                 let t0 = crate::gpu_canvas::now_ms();
                 let result = match fade {
@@ -136,12 +139,14 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
                     ),
                 }
                 .map(|doc| {
-                    let buffer = photocraft_compose::flatten(&doc);
+                    // A result the size of the document the GPU canvas composites as it does the
+                    // document; others are flattened here.
+                    let buffer = (!(on_gpu && doc.size == size && doc.id == id)).then(|| photocraft_compose::flatten(&doc));
                     (std::sync::Arc::new(doc), buffer)
                 });
                 crate::dialogs::filter_preview_worker::Computed { result, ms: crate::gpu_canvas::now_ms() - t0 }
             }) {
-                app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: request.clone(), result: None, committing: false });
+                app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: request.clone(), result: None, gpu: false, committing: false });
                 crate::notices::error(app, error);
             }
         }
@@ -155,6 +160,10 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
             return None;
         }
         let result = preview.result.as_ref()?;
+        // Drawn by the GPU canvas from `display_doc`.
+        if preview.gpu {
+            return None;
+        }
         return Some((preview.key.k, key, [result.size.width, result.size.height]));
     }
     // Web and explicitly inline sessions keep the deterministic synchronous path (#1676):
@@ -182,7 +191,7 @@ pub(crate) fn ensure_filter_preview(app: &mut PhotocraftApp, idx: usize, ctx: &e
         }
         .map(|doc| {
             let buffer = photocraft_compose::flatten(&doc);
-            (std::sync::Arc::new(doc), buffer)
+            (std::sync::Arc::new(doc), Some(buffer))
         });
         publish_filter_preview(app, idx, request, computed, crate::gpu_canvas::now_ms() - t0);
     }
@@ -216,10 +225,15 @@ fn publish_filter_preview(
     app: &mut PhotocraftApp,
     idx: usize,
     request: crate::filter_dialog::FilterPreviewKey,
-    computed: Option<(std::sync::Arc<photocraft_doc::Document>, photocraft_compose::Buffer)>,
+    computed: Option<(std::sync::Arc<photocraft_doc::Document>, Option<photocraft_compose::Buffer>)>,
     ms: f64,
 ) {
+    let gpu = computed.as_ref().is_some_and(|(_, b)| b.is_none());
     let result = computed.and_then(|(result, buffer)| {
+        let Some(buffer) = buffer else {
+            app.perf.record("filter-preview-gpu", result.size.area(), ms, 0.0);
+            return Some(result);
+        };
         let t0 = crate::gpu_canvas::now_ms();
         let doc = app.session.documents().get(idx)?.doc.clone();
         // Shown through the preview's own colour management, as the result will be: Assign and
@@ -232,7 +246,45 @@ fn publish_filter_preview(
         app.perf.record("filter-preview", result.size.area(), ms, crate::gpu_canvas::now_ms() - t0);
         Some(result)
     });
-    app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: request, result, committing: false });
+    app.filter_preview = Some(crate::filter_dialog::FilterPreview { key: request, result, gpu, committing: false });
+}
+
+/// Whether a filter preview for `request` on document `idx` can be shown by the GPU canvas
+/// compositing the preview document, as it does the document itself: full size, the composite
+/// (or a layer mask) in view, no Quick Mask or Select and Mask view, and a document the GPU
+/// compositor draws whole. Otherwise the worker flattens it on the CPU as before.
+fn gpu_shows(app: &PhotocraftApp, idx: usize, request: &crate::filter_dialog::FilterPreviewKey, select_mask: bool) -> bool {
+    use photocraft_engine::channel_cmds::ChannelTarget;
+    let Some(st) = app.session.documents().get(idx) else { return false };
+    request.k == 1
+        && !select_mask
+        && matches!(st.channel_view.target, ChannelTarget::Composite | ChannelTarget::LayerMask)
+        && st.doc.quick_mask.is_none()
+        && app.gpu.as_ref().is_some_and(|g| g.composites_full(&st.doc))
+}
+
+/// The document the canvas composites for document `idx` while a filter dialog's preview is shown
+/// on the GPU ([`gpu_shows`]): the preview's result, while its dialog is open with Preview on and
+/// the document, its active layer and target are as they were, or while OK's job runs.
+pub(crate) fn display_doc(app: &PhotocraftApp, idx: usize) -> Option<(std::sync::Arc<Document>, u64)> {
+    use std::hash::{Hash, Hasher};
+    let st = app.session.documents().get(idx)?;
+    let p = app.filter_preview.as_ref().filter(|p| p.gpu)?;
+    let result = p.result.as_ref().filter(|r| r.id == st.doc.id && r.size == st.doc.size && p.key.doc == st.doc.id && p.key.revision == st.revision)?;
+    let shown = if p.committing {
+        app.session.job_on(p.key.doc).is_some()
+    } else {
+        app.session.active_index() == Some(idx)
+            && st.active_layer == p.key.active
+            && st.channel_view.target == p.key.target
+            && app.ui.dialogs.iter().any(|d| d.id == p.key.dialog && d.fields.get("__preview").and_then(serde_json::Value::as_bool) == Some(true))
+    };
+    if !shown {
+        return None;
+    }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", p.key).hash(&mut key);
+    Some((std::sync::Arc::clone(result), key.finish() | (1 << 59)))
 }
 
 /// The document whose colour management the canvas texture under `key` is shown through: a filter
@@ -260,6 +312,10 @@ pub(crate) fn committed_filter_preview(app: &mut PhotocraftApp, idx: usize) -> O
         && st.revision == p.key.revision
         && app.session.job_on(p.key.doc).is_some()
     {
+        // Composited from the result by the GPU canvas (`display_doc`).
+        if p.gpu {
+            return Some(None);
+        }
         return Some(Some((p.key.k, p.key.doc.0 ^ (1u64 << 61), size)));
     }
     app.filter_preview = None;

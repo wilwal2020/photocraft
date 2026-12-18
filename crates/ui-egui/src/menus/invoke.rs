@@ -463,6 +463,9 @@ pub(crate) fn invoke_unguarded(app: &mut PhotocraftApp, ctx: &egui::Context, id:
         // Solid Color fills and solid-colour shapes use the Color Picker, Pattern fills the Pattern
         // Fill dialog; other adjustment / fill / shape controls use Properties.
         "layer.layerContentOptions" => {
+            // Logged for the user's sometimes-missed Solid Color double-clicks (`layer_row_ui::log_click`).
+            let active = app.session.active().map(|st| (st.active_layer.map(|l| l.0), st.selected_layers.len()));
+            log::info!("layer content options: active layer and selection count {active:?}");
             if let Some(dialog) = crate::solid_fill_ui::open(app).or_else(|| crate::shape_fill_ui::open(app)) {
                 return Ok(json!({"dialog": dialog}));
             }

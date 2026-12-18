@@ -1284,3 +1284,46 @@ fn open_identity_keeps_same_poll_results_in_the_profile_queue() {
     assert!(app.held_opens.is_empty());
     control.assert_untouched(&app);
 }
+
+/// User's log, 2026-12-13: hiding a layer clipped to weighted line art stopped the app for up to
+/// a second. The weight follows over the next frames, and a click or key waits for it.
+#[test]
+fn line_weight_follows_an_edit_over_the_next_frames_and_a_key_waits_for_it() {
+    use photocraft_geom::Rect;
+    let mut h = app_harness();
+    let app = h.state_mut();
+    app.session.execute("file.new", json!({"width": 900, "height": 900, "background": "white"})).unwrap();
+    let mut layer = |name: &str, clipped: bool, color: [f32; 4], rects: &[Rect]| {
+        app.session.execute("layer.new.layer", json!({"name": name})).unwrap();
+        let id = app.session.active().unwrap().active_layer.unwrap();
+        app.session
+            .edit("paint", |doc, _| {
+                let l = doc.layer_mut(id).unwrap();
+                l.clipped = clipped;
+                rects.iter().for_each(|r| l.surface_mut().unwrap().fill_rect(*r, &color));
+                Ok(())
+            })
+            .unwrap();
+        id
+    };
+    let lines = layer("Lines", false, [0.0, 0.0, 0.0, 1.0], &[Rect::new(20, 448, 880, 452), Rect::new(448, 20, 452, 880)]);
+    let paint = layer("Paint", true, [1.0, 0.0, 0.0, 1.0], &[Rect::new(0, 0, 900, 900)]);
+    app.session.execute("layer.new.lineWeight", json!({"layer": lines.0})).unwrap();
+    app.session.settle_line_work();
+    h.run_steps(2);
+
+    h.state_mut().run("layer.setProps", json!({"layer": paint.0, "visible": false})).unwrap();
+    assert!(h.state().session.line_work_pending(), "the edit doesn't wait");
+    let end = Instant::now() + Duration::from_secs(20);
+    while h.state().session.line_work_pending() && Instant::now() < end {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().session.line_work_pending(), "put in by a frame");
+
+    h.state_mut().run("layer.setProps", json!({"layer": paint.0, "visible": true})).unwrap();
+    assert!(h.state().session.line_work_pending());
+    h.key_press(egui::Key::F20);
+    h.step();
+    assert!(!h.state().session.line_work_pending(), "the key has the whole edit to work from");
+}

@@ -16,6 +16,8 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("adj-shading", include_bytes!("../../../assets/icons/adj-shading.svg")),
     ("adj-lighting", include_bytes!("../../../assets/icons/adj-lighting.svg")),
     ("adj-chromatic-aberration", include_bytes!("../../../assets/icons/adj-chromatic-aberration.svg")),
+    ("adj-blur", include_bytes!("../../../assets/icons/adj-blur.svg")),
+    ("adj-clean-greys", include_bytes!("../../../assets/icons/adj-clean-greys.svg")),
     ("adj-hue-saturation", include_bytes!("../../../assets/icons/adj-hue-saturation.svg")),
     ("adj-invert", include_bytes!("../../../assets/icons/adj-invert.svg")),
     ("adj-levels", include_bytes!("../../../assets/icons/adj-levels.svg")),

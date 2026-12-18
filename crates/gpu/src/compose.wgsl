@@ -63,6 +63,7 @@ const F_REPLACE: u32 = 8388608u; // effect paint: Normal inside/center stroke re
 const F_TEXT_GAMMA: u32 = 8192u; // blend / atop / fx merge: type layer, mix coverage at gamma p4.w
 const F_AMOUNT_COVER: u32 = 4194304u; // adjmix: B (Shading/Lighting with its clipped layers) at full coverage where opacity × mask > 0
 const F_FX_MASK: u32 = 2097152u;   // lerp: B (A with an effect painted) back towards A by the pass mask (the effect's own mask); p0.x linear, p0.y A reads as zero
+const F_ALPHA: u32 = 16777216u;   // adjmix: B is a Blur whose alpha is blurred too
 const F_LAYER_SHAPE: u32 = 1048576u; // fx merge: B is the shape; layer = its colour at fill p0.x inside it × its alpha
 
 @group(0) @binding(0) var<uniform> chunk: Chunk;
@@ -1501,6 +1502,366 @@ fn ca_px(p: vec2<i32>) -> vec4<f32> {
     return out;
 }
 
+// ---- Blur (compose::adjust::blur) -------------------------------------------------------------
+//
+// Weighted pixels, [colour x weight, weight], go through the passes of `blur::kernel::passes`;
+// every pixel weighs in by its alpha and, with Exclude Masked Areas, the layer's mask. Pixels
+// outside the canvas (p2) or the chunk are left out. p1 of the passes that read the second mask
+// (the pass's mask): 1 when it sets the strength, the focal distance, its scale, the full size.
+
+const BLUR_PREPARE: i32 = 0;
+const BLUR_FILL: i32 = 1;
+const BLUR_TAPS: i32 = 2;
+const BLUR_STREAK: i32 = 3;
+
+fn blur_inside(d: vec2<i32>) -> bool {
+    return d.x >= i32(op.p2.x) && d.y >= i32(op.p2.y) && d.x < i32(op.p2.z) && d.y < i32(op.p2.w);
+}
+
+// `blur::mask_weight` of the layer's mask.
+fn blur_mask(d: vec2<i32>, t: f32) -> f32 {
+    let m = clamp(mask_value(d), 0.0, 1.0);
+    if (t <= 0.0) { return m; }
+    return max(clamp((m - t) / max(1.0 - t, 1e-3), 0.0, 1.0), 1e-3 * m);
+}
+
+// The strength at a document pixel (off the canvas, its nearest pixel's).
+fn blur_amount(d: vec2<i32>) -> f32 {
+    if (op.p1.x < 0.5) { return 1.0; }
+    let q = clamp(d, vec2<i32>(op.p2.xy), vec2<i32>(op.p2.zw) - vec2<i32>(1, 1));
+    let v = min(abs(mask_value(q) - op.p1.y) * op.p1.z, 1.0);
+    // p1.x 2: through the amount curve, the LUT's last row.
+    if (op.p1.x > 1.5) { return lut(i32(textureDimensions(lut_tex).y) - 1, v); }
+    return v;
+}
+
+fn blur_load(d: vec2<i32>) -> vec4<f32> {
+    let l = d - chunk.origin;
+    if (!inside(l, chunk.size)) { return vec4<f32>(0.0); }
+    return textureLoad(tex_a, l, 0);
+}
+
+fn blur_tap(i: i32) -> vec3<f32> {
+    let row = i / 1365;
+    let x = (i - row * 1365) * 3;
+    return vec3(textureLoad(lut_tex, vec2(x, row), 0).r, textureLoad(lut_tex, vec2(x + 1, row), 0).r, textureLoad(lut_tex, vec2(x + 2, row), 0).r);
+}
+
+// p0: edge threshold, highlight threshold, boost, 1 for the alpha's own run; p1: linear, transfer.
+fn blur_prepare(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    if (!blur_inside(d)) { return vec4<f32>(0.0); }
+    let c = textureLoad(tex_a, p, 0);
+    let m = blur_mask(d, op.p0.x);
+    let k = clamp(c.a, 0.0, 1.0) * m;
+    if (op.p0.w > 0.5) { return vec4(k, 0.0, 0.0, m); }
+    var gain = k;
+    if (op.p0.z > 0.0) {
+        gain = k * (1.0 + op.p0.z * clamp((gray(c.rgb) - op.p0.y) / max(1.0 - op.p0.y, 1e-3), 0.0, 1.0));
+    }
+    var rgb = c.rgb;
+    if (op.p1.x > 0.5) { rgb = vec3(t_decode(c.r, op.p1.y), t_decode(c.g, op.p1.y), t_decode(c.b, op.p1.y)); }
+    return vec4(rgb * gain, k);
+}
+
+// Fill Reach: A plus what the mask hides there, in the visible colours near it (B). C: backdrop.
+fn blur_fill(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let s = textureLoad(tex_a, p, 0);
+    let f = textureLoad(tex_b, p, 0);
+    if (!blur_inside(d) || f.a <= 1e-6) { return s; }
+    let add = clamp(textureLoad(tex_c, p, 0).a, 0.0, 1.0) * (1.0 - blur_mask(d, op.p0.x)) * min(f.a * 20.0, 1.0);
+    return s + vec4(f.rgb * (add / f.a), add);
+}
+
+// p0: how many taps, Surface's range (0: none; B is then the backdrop).
+fn blur_taps(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let k = blur_amount(d);
+    if (k <= 0.0) { return textureLoad(tex_a, p, 0); }
+    let range = op.p0.y;
+    var own = vec3<f32>(0.0);
+    if (range > 0.0 && blur_inside(d)) { own = textureLoad(tex_b, p, 0).rgb; }
+    var acc = vec4<f32>(0.0);
+    let n = i32(op.p0.x);
+    for (var i = 0; i < n; i++) {
+        let t = blur_tap(i);
+        // Between pixels under a strength mask, as in `blur::gather_at`.
+        let o = t.xy * k;
+        let between = op.p1.x > 0.5 && range <= 0.0;
+        let b = select(floor(o + 0.5), floor(o), between);
+        let u = select(vec2<f32>(0.0), o - b, between);
+        for (var j = 0; j < 4; j++) {
+            let c = vec2<i32>(j & 1, j >> 1u);
+            var g = t.z * select(1.0 - u.x, u.x, c.x == 1) * select(1.0 - u.y, u.y, c.y == 1);
+            if (g <= 0.0) { continue; }
+            let q = d + vec2<i32>(b) + c;
+            let s = blur_load(q);
+            if (s.a <= 0.0) { continue; }
+            if (op.p1.x > 0.5) { g = g * min(2.0 * blur_amount(q) / k, 1.0); }
+            if (range > 0.0) {
+                let v = abs(s.rgb / s.a - own);
+                g = g * max(1.0 - max(max(v.r, v.g), v.b) * range, 0.0);
+            }
+            acc += g * s;
+        }
+    }
+    return acc;
+}
+
+// p0: 0 straight, 1 around, 2 outward; length, step, corner distance. p3: centre, direction.
+fn blur_streak(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let k = blur_amount(d);
+    if (k <= 0.0) { return textureLoad(tex_a, p, 0); }
+    let kind = i32(op.p0.x);
+    let f = vec2<f32>(d) - op.p3.xy;
+    var len = op.p0.y * k;
+    if (kind > 0) { len = len * (sqrt(f.x * f.x + f.y * f.y) / op.p0.w); }
+    let n = max(ceil(len / op.p0.z), 1.0);
+    let turn = op.p0.y * k / op.p0.w;
+    var acc = vec4<f32>(0.0);
+    for (var j = 0; j <= i32(n); j++) {
+        let t = f32(j) / n - 0.5;
+        var o = op.p3.zw * (op.p0.y * k * t);
+        if (kind == 1) {
+            let a = turn * t;
+            let s = sin(a);
+            let h = sin(a * 0.5);
+            let c = -2.0 * h * h;
+            o = vec2(f.x * c - f.y * s, f.x * s + f.y * c);
+        } else if (kind == 2) {
+            o = f * (turn * t);
+        }
+        let b = floor(o);
+        let u = o - b;
+        for (var q = 0; q < 4; q++) {
+            let c = vec2<i32>(q & 1, q >> 1u);
+            var g = select(1.0 - u.x, u.x, c.x == 1) * select(1.0 - u.y, u.y, c.y == 1);
+            let at = d + vec2<i32>(b) + c;
+            if (op.p1.x > 0.5) { g = g * min(2.0 * blur_amount(at) / k, 1.0); }
+            acc += g * blur_load(at);
+        }
+    }
+    return acc / (n + 1.0);
+}
+
+// `blur::noise`
+fn blur_noise(d: vec2<i32>, c: u32) -> f32 {
+    let h = grain_hash(d.x, d.y, 101u + select(c, 0u, op.p0.z > 0.5));
+    if (op.p0.y > 0.5) {
+        return (f32((h & 255u) + ((h >> 8u) & 255u) + ((h >> 16u) & 255u) + (h >> 24u)) - 510.0) * (0.25 / 147.8);
+    }
+    return f32(h & 0xffffu) / 65536.0 - 0.5;
+}
+
+// `blur::mix_alpha`
+fn mix_alpha(a: vec4<f32>, b: vec4<f32>, k: f32) -> vec4<f32> {
+    let j = 1.0 - k;
+    if (a.a == b.a) { return vec4(a.rgb * j + b.rgb * k, a.a); }
+    let wa = a.a * j;
+    let wb = b.a * k;
+    if (wa + wb <= 0.0) { return vec4<f32>(0.0); }
+    return vec4((a.rgb * wa + b.rgb * wb) / (wa + wb), wa + wb);
+}
+
+// The backdrop A with the blurred colours B and, with p3.z, the blurred alpha C. p0: noise,
+// Gaussian, one channel, whether values can pass white; p3: linear, transfer.
+fn blur_resolve(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let c = textureLoad(tex_a, p, 0);
+    let soft = op.p3.z > 0.5;
+    if (!blur_inside(d) || (c.a <= 0.0 && !soft)) { return c; }
+    var ease = 1.0;
+    if (op.p1.x > 0.5) { ease = min(blur_amount(d) * op.p1.w, 1.0); }
+    let acc = textureLoad(tex_b, p, 0);
+    if (ease <= 0.0 || acc.a <= 1e-6) { return c; }
+    var v = acc.rgb / acc.a;
+    if (op.p3.x > 0.5) { v = vec3(t_encode(v.r, op.p3.y), t_encode(v.g, op.p3.y), t_encode(v.b, op.p3.y)); }
+    if (op.p0.x > 0.0) { v = max(v + vec3(blur_noise(d, 0u), blur_noise(d, 1u), blur_noise(d, 2u)) * op.p0.x, vec3(0.0)); }
+    if (op.p0.w > 0.5 && (op.flags & F_HDR) == 0u) { v = min(v, vec3(1.0)); }
+    var a = c.a;
+    if (soft) {
+        let s = textureLoad(tex_c, p, 0);
+        if (s.a > 1e-6) { a = clamp(s.r / s.a, 0.0, 1.0); }
+    }
+    if (ease < 1.0) { return mix_alpha(c, vec4(v, a), ease); }
+    return vec4(v, a);
+}
+
+// ---- Clean Greys (compose::adjust::greys) -----------------------------------------------------
+//
+// The steps of `greys::steps`, in this kernel because they read around a pixel as Blur's do. Past
+// the canvas (p2) or the chunk the last pixel goes on. p0.x of most: the darkest grey.
+
+const GREYS_PREPARE: i32 = 5;
+const GREYS_LINE: i32 = 6;
+const GREYS_TONE: i32 = 7;
+const GREYS_RIM: i32 = 8;
+const GREYS_DIVIDE: i32 = 9;
+const GREYS_STROKE: i32 = 11;
+const GREYS_NONE: f32 = 1.0;
+
+fn greys_px(d: vec2<i32>) -> vec2<i32> {
+    let q = clamp(d, vec2<i32>(op.p2.xy), vec2<i32>(op.p2.zw) - vec2<i32>(1, 1)) - chunk.origin;
+    return clamp(q, vec2<i32>(0, 0), chunk.size - vec2<i32>(1, 1));
+}
+
+fn greys_encode(c: vec3<f32>) -> vec3<f32> {
+    if (op.p0.y > 0.5) { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)); }
+    return c;
+}
+
+fn greys_light(d: vec2<i32>) -> f32 {
+    let c = textureLoad(tex_a, greys_px(d), 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    return clamp(clamp(gray(greys_encode(c.rgb)), 0.0, 1.0) * a + 1.0 - a, 0.0, 1.0);
+}
+
+fn greys_step(x: f32, a: f32, b: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn greys_prepare(d: vec2<i32>) -> vec4<f32> {
+    return vec4(greys_light(d));
+}
+
+// p0: how far per channel, p1: -1 the least, 1 the most, 0 keep; p3: the direction.
+fn greys_line(d: vec2<i32>) -> vec4<f32> {
+    let own = textureLoad(tex_a, greys_px(d), 0);
+    var lo = own;
+    var hi = own;
+    let dir = vec2<i32>(op.p3.xy);
+    let most = i32(max(max(op.p0.x, op.p0.y), max(op.p0.z, op.p0.w)));
+    for (var i = 1; i <= most; i++) {
+        let s = textureLoad(tex_a, greys_px(d + dir * i), 0);
+        let t = textureLoad(tex_a, greys_px(d - dir * i), 0);
+        let on = op.p0 >= vec4<f32>(f32(i));
+        lo = select(lo, min(lo, min(s, t)), on);
+        hi = select(hi, max(hi, max(s, t)), on);
+    }
+    return select(select(own, lo, op.p1 < vec4<f32>(0.0)), hi, op.p1 > vec4<f32>(0.0));
+}
+
+// A: [grey, the closing without light specks, ink, the closing]. The flat spot is measured here.
+fn greys_tone(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let s = textureLoad(tex_a, p, 0);
+    var lo = s.x;
+    var hi = s.x;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = textureLoad(tex_a, greys_px(d + vec2<i32>(x, y)), 0).x;
+            lo = min(lo, q);
+            hi = max(hi, q);
+        }
+    }
+    let f = op.p0.x;
+    let flat_spot = (1.0 - greys_step(hi - lo, 0.03, 0.075)) * greys_step(s.x, f * 0.8, f);
+    let paper = s.y + (s.w - s.y) * max(greys_step(s.y, f * 0.7, f), greys_step(s.w, 0.45, 0.6));
+    let own = paper + (min(paper, s.x) - paper) * flat_spot;
+    return vec4(own, GREYS_NONE + (own - GREYS_NONE) * greys_step(flat_spot, 0.35, 0.65), greys_step(paper, f * 0.7, f), s.z);
+}
+
+fn greys_rim(p: vec2<i32>) -> vec4<f32> {
+    let s = textureLoad(tex_a, p, 0);
+    let v = textureLoad(tex_b, p, 0).x;
+    let near = min(s.x, s.y);
+    let t = near + (s.x - near) * greys_step(v - s.y, 0.012, 0.03);
+    return vec4(t, t, s.zw);
+}
+
+fn greys_divide(p: vec2<i32>) -> vec4<f32> {
+    let s = textureLoad(tex_a, p, 0);
+    let v = textureLoad(tex_b, p, 0).x;
+    let f = op.p0.x;
+    let up = 1.0 + (s.y - 1.0) * greys_step(s.y, f * 0.7, f);
+    let paper = up + (s.x - up) * s.z;
+    let ink = s.w * (1.0 - greys_step(s.w, f * 0.6, f));
+    let k = clamp((v - ink) / max(paper - ink, 0.02), 0.0, 1.0);
+    let out = clamp((k - 0.03) / (0.95 - 0.03), 0.0, 1.0);
+    return vec4(out, out, 0.0, 0.0);
+}
+
+// The line art a stroke reads: white past the canvas with p3.y.
+fn greys_art(d: vec2<i32>) -> f32 {
+    if (op.p3.y > 0.5 && !blur_inside(d)) { return 1.0; }
+    return textureLoad(tex_a, greys_px(d), 0).x;
+}
+
+// Complete Clean: how light the darkest stroke through the pixel is. p0, p1: the pixels of a stroke
+// along each direction, p3.x: how many steps apart.
+fn greys_stroke(d: vec2<i32>) -> vec4<f32> {
+    var dirs = array<vec2<i32>, 8>(
+        vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(1, -1),
+        vec2<i32>(2, 1), vec2<i32>(1, 2), vec2<i32>(2, -1), vec2<i32>(1, -2));
+    let k = textureLoad(tex_a, greys_px(d), 0).x;
+    var best = 1.0;
+    var back: array<f32, 20>;
+    for (var s = 0; s < 8; s++) {
+        var count = op.p0[s & 3];
+        if (s > 3) { count = op.p1[s & 3]; }
+        let n = min(i32(count), 20);
+        let dir = dirs[s] * i32(op.p3.x);
+        back[0] = k;
+        for (var i = 1; i < n; i++) { back[i] = max(back[i - 1], greys_art(d - dir * i)); }
+        var on = k;
+        best = min(best, back[n - 1]);
+        for (var i = 1; i < n; i++) {
+            on = max(on, greys_art(d + dir * i));
+            best = min(best, max(on, back[n - 1 - i]));
+        }
+    }
+    return vec4(k, k, best, k);
+}
+
+// The picture A and its line art B. p0: 1 to fade faint marks, plus 2 for all but strokes (p3.xy)
+// and dark marks (p3.zw) as far as the mask says, linear light, where faint marks are gone and
+// whole; p1: the lines' exponent, 1 to keep colours, 1 when the exponent is the darkness', how
+// far a pixel's own darkness counts in a Complete Clean.
+fn greys_resolve(p: vec2<i32>, d: vec2<i32>) -> vec4<f32> {
+    let c = textureLoad(tex_a, p, 0);
+    if (!blur_inside(d) || c.a <= 0.0) { return c; }
+    let s = textureLoad(tex_b, p, 0);
+    var k = s.x;
+    var keep = 1.0;
+    var most = 1.0;
+    if (op.p0.x == 1.0 || op.p0.x == 3.0) {
+        keep = greys_step(1.0 - s.y, op.p0.z, op.p0.w);
+        most = greys_step(1.0 - min(s.y, s.z), op.p0.z, op.p0.w);
+    }
+    if (op.p0.x > 1.5) {
+        var strict = max(greys_step(1.0 - s.z, op.p3.x, op.p3.y), greys_step(1.0 - s.w, op.p3.z, op.p3.w));
+        if (op.p1.w > 0.0) { strict *= greys_step(1.0 - k, 0.3 * op.p1.w, 0.7 * op.p1.w); }
+        keep = keep + (min(strict, most) - keep) * clamp(mask_value(d), 0.0, 1.0);
+    }
+    k = 1.0 - (1.0 - k) * keep;
+    if (op.p1.z > 0.5 && k < 1.0) { k = 1.0 - pow(1.0 - k, op.p1.x); }
+    else if (op.p1.x != 1.0 && k > 0.0 && op.p1.z < 0.5) { k = pow(k, op.p1.x); }
+    let a = min(c.a, 1.0);
+    var v = clamp((k - (1.0 - a)) / a, 0.0, 1.0);
+    let e = greys_encode(c.rgb);
+    if (op.p0.y > 0.5) { v = pow(v, 2.2); }
+    var color = 0.0;
+    if (op.p1.y > 0.5) { color = greys_step(max(max(e.r, e.g), e.b) - min(min(e.r, e.g), e.b), 0.06, 0.16); }
+    return vec4(v * (1.0 - color) + c.rgb * color, c.a);
+}
+
+@fragment
+fn fs_blur(in: VOut) -> @location(0) vec4<f32> {
+    let p = local(in.pos);
+    let d = doc_px(p);
+    var out = vec4<f32>(0.0);
+    if (op.kind == BLUR_PREPARE) { out = blur_prepare(p, d); }
+    else if (op.kind == BLUR_FILL) { out = blur_fill(p, d); }
+    else if (op.kind == BLUR_TAPS) { out = blur_taps(p, d); }
+    else if (op.kind == BLUR_STREAK) { out = blur_streak(p, d); }
+    else if (op.kind == GREYS_PREPARE) { out = greys_prepare(d); }
+    else if (op.kind == GREYS_LINE) { out = greys_line(d); }
+    else if (op.kind == GREYS_TONE) { out = greys_tone(p, d); }
+    else if (op.kind == GREYS_RIM) { out = greys_rim(p); }
+    else if (op.kind == GREYS_DIVIDE) { out = greys_divide(p); }
+    else if (op.kind == GREYS_STROKE) { out = greys_stroke(d); }
+    else if (op.kind > GREYS_DIVIDE) { out = greys_resolve(p, d); }
+    else { out = blur_resolve(p, d); }
+    return out;
+}
+
 @fragment
 fn fs_adjust(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
@@ -1534,6 +1895,12 @@ fn fs_adjmix(in: VOut) -> @location(0) vec4<f32> {
         k = 1.0;
     } else if ((op.flags & F_AMOUNT_COVER) != 0u) {
         k = 1.0;
+    }
+    if ((op.flags & F_ALPHA) != 0u) {
+        // compose::blend_back_alpha: Blur with Blur Transparency.
+        if (op.mode == M_DISSOLVE) { k = select(0.0, 1.0, dissolve_noise(doc_px(p)) < k); }
+        if (k <= 0.0) { return b; }
+        return mix_alpha(b, vec4(a.rgb + (blend_rgb(op.mode, b.rgb, a.rgb) - a.rgb) * b.a, a.a), k);
     }
     if (op.mode == M_DISSOLVE) {
         return select(b, vec4(a.rgb, b.a), dissolve_noise(doc_px(p)) < k);
@@ -1946,6 +2313,24 @@ fn fs_fxmerge(in: VOut) -> @location(0) vec4<f32> {
         return c;
     }
     return o;
+}
+
+// The cached stack above a boundary (`suffix.rs`) applied to its backdrop A. That stack is
+// affine in the premultiplied backdrop x: with F0, F1 and F2 (B, C, layer_tex) the stack rendered
+// over transparent, opaque black and opaque white, it gives F0 + (F1 - F0) x.a + (F2 - F1) x.rgb.
+@fragment
+fn fs_suffix(in: VOut) -> @location(0) vec4<f32> {
+    let p = local(in.pos);
+    let x = textureLoad(tex_a, p, 0);
+    let f0 = textureLoad(tex_b, p, 0);
+    let f1 = textureLoad(tex_c, p, 0);
+    let f2 = textureLoad(layer_tex, p, 0);
+    let c0 = f0.rgb * f0.a;
+    let c1 = f1.rgb * f1.a;
+    let c2 = f2.rgb * f2.a;
+    let a = f0.a + (f1.a - f0.a) * x.a;
+    if (a <= 0.0) { return vec4(0.0); }
+    return vec4((c0 + (c1 - c0) * x.a + (c2 - c1) * (x.rgb * x.a)) / a, a);
 }
 
 // ---- effect maps (compose::effects::build_maps) ----------------------------------------------

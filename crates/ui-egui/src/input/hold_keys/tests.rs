@@ -1250,7 +1250,13 @@ fn the_wheel_does_not_zoom_or_scroll_during_a_brush_stroke() {
         move_to(&mut h, 202.0, 151.0);
         assert!(crate::brush_key_repeat::painting(h.state()), "a stroke is being painted");
         for _ in 0..4 {
-            h.event(Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 3.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move });
+            h.event(Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 3.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            });
             h.run_steps(1);
         }
         let during = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
@@ -1261,7 +1267,13 @@ fn the_wheel_does_not_zoom_or_scroll_during_a_brush_stroke() {
     // Between strokes the wheel zooms as before.
     let before = h.state().ui.views[0].zoom;
     h.state_mut().run("prefs.set", json!({"path": "general.zoomWithScrollWheel", "value": true})).unwrap();
-    h.event(Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 3.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move });
+    h.event(Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 3.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
     h.run_steps(3);
     assert_ne!(h.state().ui.views[0].zoom, before, "the wheel zooms when not painting");
 }

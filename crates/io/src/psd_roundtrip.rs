@@ -398,7 +398,7 @@ fn restore_second(target: &mut Layer, h: &Layer, canvas: Rect, warnings: &mut Ve
     }
     let (Some(xmp), Some(second), Some(file)) = (h.xmp.as_deref(), h.mask.as_ref(), target.mask.as_ref()) else { return };
     let first = first_from_helper(h, xmp, file, canvas);
-    let expected = if second.enabled { crate::second_mask_psd::multiplied(&first, second, canvas) } else { first.clone() };
+    let expected = if second.enabled && !target.second_mask_is_amount() { crate::second_mask_psd::multiplied(&first, second, canvas) } else { first.clone() };
     if same_values(&expected, file, canvas) {
         target.mask = Some(first);
         target.second_mask = Some(second.clone());

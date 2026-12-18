@@ -1,5 +1,5 @@
 //! The title bar's generative AI funds button (user request), next to the timelapse buttons: what
-//! is left of the user's Google AI Studio balance for Nano Banana 2.1, and what each generation
+//! is left of the user's Google AI Studio balance for Nano Banana, and what each generation
 //! cost, in Norwegian kroner.
 //!
 //! Google gives an API key no way to read the balance, and bills in USD. So the box keeps a
@@ -8,7 +8,8 @@
 //! at Google's list prices, `photocraft_ml::gemini::answer_cost`), converted at Norges Bank's
 //! latest USD → NOK rate. The rate is fetched at most once a day, when the box opens or a
 //! generation was billed; offline the last one fetched is used, and before any was fetched costs
-//! show in $. When a generation ends, the status bar says what it cost.
+//! show in $. The dialogs' "about …" prices are in kroner too ([`price`], user request
+//! 2026-12-09). When a generation ends, the status bar says what it cost.
 
 use std::sync::mpsc;
 
@@ -53,7 +54,11 @@ pub struct Ledger {
 impl Ledger {
     /// The ledger saved in the preferences (an empty one when there is none or it doesn't read).
     pub fn of(app: &PhotocraftApp) -> Self {
-        serde_json::from_value(app.session.prefs().ai_funds.clone()).unwrap_or_default()
+        let l: Self = serde_json::from_value(app.session.prefs().ai_funds.clone()).unwrap_or_default();
+        if let Some(r) = l.rate.filter(|r| r.is_finite() && *r > 0.0) {
+            RATE.store(r.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+        l
     }
 
     /// Save it in the preferences when it changed.
@@ -148,6 +153,17 @@ fn decimal(v: f64, places: usize) -> String {
         Some(',') => s.replace('.', ","),
         _ => s,
     }
+}
+
+/// The last rate a ledger was read with (f64 bits; 0 = none yet), for prices shown where the
+/// ledger isn't at hand.
+static RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A price Google bills in dollars, as the dialogs show it: kroner at the last rate known ($
+/// before any was fetched, as the box does).
+pub fn price(usd: f64) -> String {
+    let r = f64::from_bits(RATE.load(std::sync::atomic::Ordering::Relaxed));
+    if r > 0.0 { kr_text(usd * r) } else { format!("${}", decimal(usd, 2)) }
 }
 
 /// An amount in kroner (`12.34 kr`).

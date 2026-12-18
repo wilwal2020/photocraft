@@ -641,8 +641,14 @@ impl Ex<'_> {
     /// The layer's Line Weight (Line Thinning) settings as a `pcLw` (`pcLt`) block, the line art
     /// named by its PSD id (ids are assigned to every layer before emitting).
     fn line_weight_block(&mut self, l: &Layer, raw: &mut Vec<([u8; 4], Vec<u8>)>) {
-        use crate::line_weight_psd::{KEY, THIN_KEY, encode};
-        raw.retain(|(k, _)| *k != KEY && *k != THIN_KEY);
+        use crate::line_weight_psd::{KEY, LIGHTING_KEY, THIN_KEY, encode};
+        raw.retain(|(k, _)| *k != KEY && *k != THIN_KEY && *k != LIGHTING_KEY);
+        if let Some(r) = l.lighting.as_deref() {
+            match serde_json::to_vec(r) {
+                Ok(data) => raw.push((LIGHTING_KEY, data)),
+                Err(_) => self.warnings.push(format!("group \"{}\": its Lighting settings could not be written", l.name)),
+            }
+        }
         if let Some(s) = l.line_weight.as_deref() {
             match self.layer_ids.get(&s.source).and_then(|&src| encode(s, src)) {
                 Some(data) => raw.push((KEY, data)),

@@ -231,6 +231,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         reference: l.reference,
         line_weight: l.line_weight.as_deref().cloned(),
         line_thin: l.line_thin.as_deref().cloned(),
+        lighting: l.lighting.as_deref().cloned(),
         xmp: l.xmp.as_deref().map(str::to_string),
     }
 }
@@ -609,6 +610,7 @@ impl Loader<'_> {
             reference: m.reference,
             line_weight: m.line_weight.clone().map(Box::new),
             line_thin: m.line_thin.clone().map(Box::new),
+            lighting: m.lighting.clone().map(|r| Box::new(r.sanitized())),
             xmp: m.xmp.as_deref().map(Arc::from),
         })
     }

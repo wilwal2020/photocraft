@@ -16,6 +16,7 @@ pub mod comps;
 pub mod effects;
 pub mod frame;
 pub mod import_conversion;
+pub mod lighting;
 pub mod line_weight;
 pub mod mode;
 pub mod pattern;
@@ -39,6 +40,7 @@ pub use effects::{
     Gradient, GradientStyle, Satin, Shadow, StrokeFx, StrokePosition,
 };
 pub use frame::Frame;
+pub use lighting::LightRig;
 pub use line_weight::{LineThin, LineWeight, WeightSide};
 pub use mode::{ColorTable, Duotone, DuotoneInk, StackMode};
 pub use pattern::Pattern;
@@ -746,6 +748,10 @@ pub struct Layer {
     /// name, erasing what its mask holds of it). Saved in `.pcraft`; a PSD keeps the fill and its
     /// mask in the line art's colour, which shows the lines unthinned. Boxed like `line_weight`.
     pub line_thin: Option<Box<LineThin>>,
+    /// A Lighting group's settings (Layer › New Lighting): its lights, the maps it is made from
+    /// and the layers they make, which it makes again when they change. Saved in `.pcraft` and in
+    /// a private PSD block; Make Layers removes it and keeps the layers. Boxed like `line_weight`.
+    pub lighting: Option<Box<LightRig>>,
     /// The layer's own XMP packet (Photoshop's `layer.xmpMetadata.rawData`), where scripts and
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
@@ -770,11 +776,34 @@ impl Layer {
         self.line_weight.as_ref().map(|s| s.source).or_else(|| self.line_thin.as_ref().map(|s| s.source))
     }
 
-    /// The second pixel mask where it is drawn as a mask: switched on, and not on a Line Weight
-    /// or Line Thinning layer (there it says how much is added or taken, which the layer's own
-    /// mask already holds, so soft masking eases the effect off instead of fading it).
+    /// The second pixel mask where it is drawn as a mask: switched on, and not on a layer that
+    /// reads it as an amount ([`Self::second_mask_is_amount`]).
     pub fn drawn_second_mask(&self) -> Option<&LayerMask> {
-        self.second_mask.as_ref().filter(|m| m.enabled && !self.is_line_work())
+        self.second_mask.as_ref().filter(|m| m.enabled && !self.second_mask_is_amount())
+    }
+
+    /// Whether the second mask says how much the layer does rather than where it shows: on a Line
+    /// Weight or Line Thinning layer (what is added or taken, which the layer's own mask already
+    /// holds, so soft masking eases the effect off instead of fading it), on a Blur layer with
+    /// Second Mask Sets Blur Amount, and on a Clean Greys layer, where it says how much Complete
+    /// Clean does (nothing while that is off: it never hides the layer).
+    pub fn second_mask_is_amount(&self) -> bool {
+        self.is_line_work()
+            || match &self.content {
+                LayerContent::Adjustment(Adjustment::Blur(b)) => b.second_mask_amount,
+                LayerContent::Adjustment(Adjustment::CleanGreys(_)) => true,
+                _ => false,
+            }
+    }
+
+    /// The second mask an adjustment layer reads an amount from, switched on: a Blur layer its
+    /// strength, a Clean Greys layer where its Complete Clean goes.
+    pub fn amount_mask(&self) -> Option<&LayerMask> {
+        match &self.content {
+            LayerContent::Adjustment(Adjustment::Blur(b)) if b.second_mask_amount => self.second_mask.as_ref().filter(|m| m.enabled),
+            LayerContent::Adjustment(Adjustment::CleanGreys(g)) if g.complete => self.second_mask.as_ref().filter(|m| m.enabled),
+            _ => None,
+        }
     }
 
     /// The layer mask, or with `second` the second pixel mask.
@@ -842,6 +871,7 @@ impl Layer {
             reference: false,
             line_weight: None,
             line_thin: None,
+            lighting: None,
             xmp: None,
         }
     }

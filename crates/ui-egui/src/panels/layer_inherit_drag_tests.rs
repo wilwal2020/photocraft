@@ -61,7 +61,13 @@ fn ctrl_alt_dragging_two_layers_onto_another_gives_it_and_the_one_above_their_pr
     drag(&mut h, from, to, Modifiers::COMMAND | Modifiers::ALT);
     let doc = &h.state().session.active().unwrap().doc;
     let op = |id: LayerId| doc.layer(id).unwrap().opacity;
-    assert!((op(t1) - 0.4).abs() < 1e-3, "t1 takes a's opacity, got {}; status {:?}; selected {:?}", op(t1), h.state().ui.status, h.state().session.active().unwrap().selected_layers());
+    assert!(
+        (op(t1) - 0.4).abs() < 1e-3,
+        "t1 takes a's opacity, got {}; status {:?}; selected {:?}",
+        op(t1),
+        h.state().ui.status,
+        h.state().session.active().unwrap().selected_layers()
+    );
     assert!((op(t2) - 0.7).abs() < 1e-3, "t2 takes b's opacity, got {}", op(t2));
     assert_eq!(doc.layer(t1).unwrap().blend, photocraft_color::BlendMode::Multiply);
     assert!((op(a) - 0.4).abs() < 1e-3 && (op(b) - 0.7).abs() < 1e-3, "a and b keep theirs");

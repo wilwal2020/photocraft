@@ -1196,8 +1196,13 @@ fn hard_stop_gradients_match_the_cpu_on_the_gpu() {
         // 8 px puts the edge on a pixel boundary; 37 inside a pixel, off the LUT's entries.
         for width in [8, 37] {
             let mut d = Document::new("hard stops", Size::new(width, 2), ColorMode::Rgb, depth);
-            let mut fill =
-                Fill::gradient(vec![(0.0, Color::BLACK), (0.5, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false);
+            let mut fill = Fill::gradient(
+                vec![(0.0, Color::BLACK), (0.5, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)],
+                0.0,
+                1.0,
+                GradientStyle::Linear,
+                false,
+            );
             for opacity in [false, true] {
                 if opacity && let Fill::Gradient { stops, opacity_stops, .. } = &mut fill {
                     *stops = vec![(0.0, Color::WHITE), (1.0, Color::WHITE)];
@@ -3674,6 +3679,122 @@ fn soft_shapes_match_the_cpu() {
     }
 }
 
+/// A stack of `n` noise layers over an opaque background, cycling Normal, Multiply and Screen,
+/// every third one with a Multiply drop shadow: affine in its backdrop all the way up.
+fn affine_stack(depth: SampleType, n: u32) -> Document {
+    let mut d = Document::new("suffix", Size::new(320, 180), ColorMode::Rgb, depth);
+    let fmt = d.pixel_format();
+    d.layers.push(noise_layer("bg", fmt, d.bounds(), 1, 1.0));
+    for i in 0..n {
+        let mut l = noise_layer("layer", fmt, Rect::new(10 * i as i32, 0, 320, 180), 10 + i, 0.15);
+        l.blend = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen][i as usize % 3];
+        l.opacity = 0.6 + 0.03 * i as f32;
+        if i % 3 == 2 {
+            l.effects.items = vec![Effect::DropShadow(shadow(BlendMode::Multiply, 0.75, 135.0, 6.0, 8.0, 0.0))];
+        }
+        d.layers.push(l);
+    }
+    d
+}
+
+/// #5973 (P60/P61): the layers above a layer edited twice in a row are cached as three renders
+/// of them and drawn in one pass from then on. Every render stays within the CPU tolerance, the
+/// cache survives hiding and showing the edited layer, and an edit above it drops it.
+#[test]
+fn stack_above_a_repeated_edit_is_cached_and_matches_the_cpu() {
+    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut g) = gpu() else { return };
+    // A translucent background too: there the formula's `x.a` term (F1 − F0) carries weight.
+    for (depth, bg_alpha) in [(SampleType::U8, 1.0), (SampleType::U16, 1.0), (SampleType::U8, 0.3)] {
+        let mut doc = affine_stack(depth, 12);
+        doc.layers[0] = noise_layer("bg", doc.pixel_format(), doc.bounds(), 1, bg_alpha);
+        let mid = 4;
+        check(&mut g, &doc, "first render");
+        // The first edit draws everything; the second in a row builds the cache and applies it.
+        for (i, opacity) in [0.5, 0.8, 0.3, 0.9].into_iter().enumerate() {
+            doc.layers[mid].opacity = opacity;
+            let s = diff_rect(&mut g, &doc, doc.bounds(), "opacity").unwrap_or_else(|e| panic!("{depth:?}: {e}"));
+            assert_eq!((s.suffix_builds > 0, s.suffix_hits > 0), (i == 1, i >= 1), "{depth:?}, edit {i}: {s:?}");
+        }
+        // Hiding the layer removes its passes below the boundary: the cache still applies.
+        for visible in [false, true, false, true] {
+            doc.layers[mid].visible = visible;
+            let s = diff_rect(&mut g, &doc, doc.bounds(), "visibility").unwrap_or_else(|e| panic!("{depth:?}: {e}"));
+            assert!(s.suffix_hits > 0 && s.suffix_builds == 0 && s.suffix_passes_skipped > 0, "{depth:?}: {s:?}");
+        }
+        // A partial refresh never uses it (entries are whole chunks), and stays correct.
+        let part = Rect::new(40, 30, 200, 120);
+        let s = diff_rect(&mut g, &doc, part, "partial").unwrap_or_else(|e| panic!("{depth:?}: {e}"));
+        assert_eq!(s.suffix_hits, 0, "{depth:?}: {s:?}");
+        // An edit above the boundary invalidates it.
+        doc.layers[mid + 4].opacity = 0.4;
+        let s = diff_rect(&mut g, &doc, doc.bounds(), "edit above").unwrap_or_else(|e| panic!("{depth:?}: {e}"));
+        assert_eq!(s.suffix_hits, 0, "{depth:?}: {s:?}");
+    }
+}
+
+/// Above a layer edited twice in a row, a stack that isn't affine in its backdrop (a blend mode
+/// other than Normal, Multiply or Screen, an adjustment layer, Blend If) is never cached, and
+/// renders as before. Too few passes above aren't worth caching either.
+#[test]
+fn stacks_that_arent_affine_in_their_backdrop_are_never_cached() {
+    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut g) = gpu() else { return };
+    let mut overlay = affine_stack(SampleType::U8, 12);
+    overlay.layers[9].blend = BlendMode::Overlay;
+    let mut adjusted = affine_stack(SampleType::U8, 12);
+    adjusted.layers.insert(8, Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert)));
+    let mut blend_if = affine_stack(SampleType::U8, 12);
+    blend_if.layers[10].blend_if.set(0, [photocraft_doc::BlendRange::FULL, photocraft_doc::BlendRange { black: [30, 140], white: [150, 230] }]);
+    // One layer above the edited one: a single pass, not worth three renders.
+    let short = affine_stack(SampleType::U8, 5);
+    for (what, mut doc) in [("overlay", overlay), ("adjustment", adjusted), ("blend if", blend_if), ("few passes", short)] {
+        check(&mut g, &doc, what);
+        for opacity in [0.5, 0.8, 0.3] {
+            doc.layers[4].opacity = opacity;
+            let s = diff_rect(&mut g, &doc, doc.bounds(), what).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((s.suffix_builds, s.suffix_hits), (0, 0), "{what}: {s:?}");
+        }
+    }
+}
+
+/// With the composite caches switched off nothing above the edit is cached either.
+#[test]
+fn no_composite_cache_budget_caches_nothing_above_the_edit() {
+    let Some(g) = gpu() else { return };
+    let mut comp = Compositor::new(&g.device);
+    comp.set_composite_cache_budget(0);
+    let mut doc = affine_stack(SampleType::U8, 12);
+    for opacity in [0.5, 0.8, 0.3] {
+        doc.layers[4].opacity = opacity;
+        let (_, s) = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
+        assert_eq!((s.suffix_builds, s.suffix_hits), (0, 0), "{s:?}");
+    }
+    assert_eq!(comp.composite_cache_bytes(), 0);
+}
+
+/// A composite-cache allowance too small for what the stack-above cache holds drops it, so
+/// `composite_cache_bytes` never stays above the allowance it was given.
+#[test]
+fn a_smaller_composite_cache_budget_drops_the_cached_stack_above() {
+    let Some(g) = gpu() else { return };
+    let mut comp = Compositor::new(&g.device);
+    let mut doc = affine_stack(SampleType::U8, 12);
+    for opacity in [0.5, 0.8, 0.3] {
+        doc.layers[4].opacity = opacity;
+        photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
+    }
+    let held = comp.composite_cache_bytes();
+    assert!(held > 0);
+    comp.set_composite_cache_budget(held);
+    assert_eq!(comp.composite_cache_bytes(), held, "an allowance that still holds both keeps both");
+    comp.set_composite_cache_budget(held - 1);
+    assert!(comp.composite_cache_bytes() < held, "{} of {}", comp.composite_cache_bytes(), held - 1);
+    doc.layers[4].opacity = 0.9;
+    let (_, s) = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
+    assert_eq!(s.suffix_hits, 0, "nothing cached above is left to apply: {s:?}");
+}
+
 /// An adjustment has no standalone source alpha: its opacity and mask gate binary coverage.
 #[test]
 fn dissolve_adjustment_matches_cpu() {
@@ -3853,5 +3974,185 @@ fn chromatic_aberration_matches_cpu_at_every_depth() {
         d.layers.push(group);
         d.layers.push(layer(ChromaticAberration { red_shift: -4.0, blue_shift: 5.0, softness: 2.0, ..Default::default() }));
         check(&mut g, &d, &format!("stacked chromatic aberration {depth:?}"));
+    }
+}
+
+/// The Blur adjustment layer (`compose::adjust::blur`) on the GPU matches the CPU at 8, 16 and 32
+/// bits: plain, with its mask left out of the blur (Exclude Masked Areas) at part opacity in a
+/// blend mode, without (a plain blur the mask mixes in), clipped, and stacked in a pass-through
+/// group with a Chromatic Aberration; on whole textures and 256-px pages, the document larger
+/// than a page so chunks cross cells. A Grayscale document draws it too.
+#[test]
+fn blur_matches_cpu_at_every_depth() {
+    use photocraft_doc::adjust::{Blur, ChromaticAberration};
+    let layer = |b: Blur| Layer::new("blur", LayerContent::Adjustment(Adjustment::Blur(b)));
+    let mut d = base_doc(40, 30);
+    d.layers.push(layer(Blur { radius: 0.0, ..Blur::default() }));
+    assert_eq!(photocraft_compose::adjust::chromatic::stack_reach(&d.layers), 0);
+    let Some(mut g) = gpu() else { return };
+    check(&mut g, &d, "still blur");
+    for (depth, fmt) in [(SampleType::U8, PixelFormat::RGBA8), (SampleType::U16, PixelFormat::RGBA16), (SampleType::F32, PixelFormat::RGBA32F)] {
+        let (w, h) = (300u32, 280u32);
+        let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, depth);
+        d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, w, h), 1, 0.3));
+        d.layers.push(noise_layer("mid", fmt, Rect::new(30, 20, 270, 250), 3, 0.0));
+        d.layers.push(layer(Blur { radius: 6.0, ..Blur::default() }));
+        check(&mut g, &d, &format!("blur {depth:?}"));
+        // Its mask left out, at part opacity in Screen; then the same mask mixing a plain blur.
+        let last = d.layers.last_mut().unwrap();
+        last.mask = Some(mask(Rect::new(0, 0, w as i32, 200), 4, 0.2));
+        last.opacity = 0.7;
+        last.blend = BlendMode::Screen;
+        check(&mut g, &d, &format!("masked blur {depth:?}"));
+        if let LayerContent::Adjustment(Adjustment::Blur(b)) = &mut d.layers.last_mut().unwrap().content {
+            b.exclude_masked = false;
+        }
+        check(&mut g, &d, &format!("masked plain blur {depth:?}"));
+        // Clipped to the middle layer, with a layer above.
+        let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, depth);
+        d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, w, h), 1, 0.3));
+        d.layers.push(noise_layer("mid", fmt, Rect::new(30, 20, 270, 250), 3, 0.0));
+        let mut clipped = layer(Blur { radius: 2.5, ..Blur::default() });
+        clipped.clipped = true;
+        clipped.mask = Some(mask(Rect::new(40, 30, 200, 240), 7, 0.0));
+        d.layers.push(clipped);
+        d.layers.push(noise_layer("top", fmt, Rect::new(200, 200, 290, 270), 9, 0.4));
+        check(&mut g, &d, &format!("clipped blur {depth:?}"));
+        // Inside a pass-through group, with a Chromatic Aberration and a wide blur over everything.
+        let inner = d.layers.drain(1..).collect::<Vec<_>>();
+        let mut group = Layer::group("group", inner);
+        group.blend = BlendMode::PassThrough;
+        d.layers.push(group);
+        d.layers.push(Layer::new("ca", LayerContent::Adjustment(Adjustment::ChromaticAberration(ChromaticAberration::default()))));
+        d.layers.push(layer(Blur { radius: 20.0, ..Blur::default() }));
+        check(&mut g, &d, &format!("stacked blur {depth:?}"));
+    }
+    let mut d = Document::new("t", Size::new(300, 280), ColorMode::Grayscale, SampleType::U8);
+    d.layers.push(noise_layer("bg", PixelFormat::GRAY8, Rect::from_xywh(0, 0, 300, 280), 1, 0.3));
+    d.layers.push(layer(Blur { radius: 5.0, ..Blur::default() }));
+    check(&mut g, &d, "grayscale blur");
+}
+
+/// Clean Greys (`compose::adjust::greys`) on the GPU matches the CPU at 8, 16 and 32 bits: plain,
+/// masked at part opacity, clipped over transparency, and in a group under a Blur; wide and narrow
+/// lines, colours kept and not, on pages smaller than the document so chunks cross cells.
+#[test]
+fn clean_greys_match_cpu_at_every_depth() {
+    use photocraft_doc::adjust::{Blur, CleanGreys};
+    let layer = |g: CleanGreys| Layer::new("greys", LayerContent::Adjustment(Adjustment::CleanGreys(g)));
+    let Some(mut g) = gpu() else { return };
+    let d0 = CleanGreys::default();
+    for (depth, fmt) in [(SampleType::U8, PixelFormat::RGBA8), (SampleType::U16, PixelFormat::RGBA16), (SampleType::F32, PixelFormat::RGBA32F)] {
+        let (w, h) = (300u32, 280u32);
+        let page = || {
+            let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, depth);
+            d.layers.push(noise_layer("bg", fmt, Rect::from_xywh(0, 0, w, h), 1, 0.3));
+            // Flat greys and lines, not only noise.
+            for (i, (r, v)) in [(Rect::new(10, 10, 140, 200), 0.3), (Rect::new(140, 10, 280, 200), 0.65), (Rect::new(20, 90, 270, 93), 0.0), (Rect::new(60, 20, 62, 190), 0.12), (Rect::new(180, 120, 230, 180), 0.02)].into_iter().enumerate() {
+                let mut l = Layer::raster(format!("flat {i}"), fmt);
+                l.surface_mut().unwrap().fill_rect(r, &[v, v, v, 1.0]);
+                d.layers.push(l);
+            }
+            d
+        };
+        for (i, s) in [d0.clone(), CleanGreys { line_width: 30.0, faint: 0.5, strength: 0.4, ..d0.clone() }, CleanGreys { line_width: 2.0, faint: 0.0, strength: -0.5, keep_colors: false, darkest: 0.4, ..d0.clone() }, CleanGreys { complete: true, ..d0.clone() }, CleanGreys { complete: true, line_width: 44.0, faint: 0.6, ..d0.clone() }, CleanGreys { complete: true, intensity: 0.9, dots: 5.0, ..d0.clone() }, CleanGreys { complete: true, intensity: 0.2, dots: 21.0, ..d0.clone() }].into_iter().enumerate() {
+            let mut d = page();
+            d.layers.push(layer(s.clone()));
+            check(&mut g, &d, &format!("clean greys {i} {depth:?}"));
+            let last = d.layers.last_mut().unwrap();
+            last.mask = Some(mask(Rect::new(0, 0, w as i32, 200), 4, 0.2));
+            last.opacity = 0.7;
+            check(&mut g, &d, &format!("masked clean greys {i} {depth:?}"));
+            // The second mask: how much Complete Clean does, and nothing without it.
+            let second = LayerMask { density: 0.8, ..mask(Rect::new(20, 0, w as i32, 240), 5, 0.4) };
+            for feather in [0.0, 6.0] {
+                d.layers.last_mut().unwrap().second_mask = Some(LayerMask { feather, ..second.clone() });
+                check(&mut g, &d, &format!("clean greys {i} with a second mask feathered {feather} {depth:?}"));
+            }
+        }
+        let mut d = page();
+        d.layers.push(noise_layer("mid", fmt, Rect::new(30, 20, 270, 250), 3, 0.0));
+        let mut clipped = layer(d0.clone());
+        clipped.clipped = true;
+        d.layers.push(clipped);
+        check(&mut g, &d, &format!("clipped clean greys {depth:?}"));
+        let inner = d.layers.drain(1..).collect::<Vec<_>>();
+        let mut group = Layer::group("group", inner);
+        group.blend = BlendMode::PassThrough;
+        d.layers.push(group);
+        // Over it, not under: it sharpens the one step of rounding a layer below may differ by.
+        d.layers.push(Layer::new("blur", LayerContent::Adjustment(Adjustment::Blur(Blur { radius: 3.0, ..Blur::default() }))));
+        check(&mut g, &d, &format!("stacked clean greys {depth:?}"));
+    }
+}
+
+/// Every kind of Blur and all its settings on the GPU match the CPU at 8, 16 and 32 bits: the
+/// edge threshold and fill, linear light, noise, the second mask as the strength (feathered too),
+/// highlights, separate radii and blurred transparency.
+#[test]
+fn blur_kinds_match_cpu_at_every_depth() {
+    use photocraft_doc::adjust::{Blur, BlurKind};
+    let Some(mut g) = gpu() else { return };
+    let d0 = Blur::default();
+    let all = [
+        Blur { radius: 20.0, linear: true, ..d0.clone() },
+        Blur { radius: 3.0, radius_y: 18.0, linked: false, noise: 0.2, noise_mono: false, ..d0.clone() },
+        Blur { kind: BlurKind::Lens, radius: 7.0, blades: 5, blade_curvature: 0.1, blade_rotation: 12.0, highlight_boost: 0.6, linear: true, ..d0.clone() },
+        Blur { kind: BlurKind::Lens, radius: 30.0, noise: 0.1, noise_gaussian: false, ..d0.clone() },
+        Blur { kind: BlurKind::Motion, distance: 33.0, angle: 27.0, ..d0.clone() },
+        Blur { kind: BlurKind::Spin, distance: 25.0, center: [0.2, 0.7], ..d0.clone() },
+        Blur { kind: BlurKind::Zoom, distance: 40.0, linear: true, ..d0.clone() },
+        Blur { kind: BlurKind::Surface, radius: 6.0, surface_threshold: 80.0, ..d0.clone() },
+        Blur { kind: BlurKind::Surface, radius: 22.0, surface_threshold: 60.0, ..d0 },
+    ];
+    let (w, h) = (300u32, 280u32);
+    for (depth, fmt) in [(SampleType::U8, PixelFormat::RGBA8), (SampleType::U16, PixelFormat::RGBA16), (SampleType::F32, PixelFormat::RGBA32F)] {
+        for (i, b) in all.iter().enumerate() {
+            // Boosted highlights aren't clipped at 32 bits: keep them near 1, where the (absolute)
+            // tolerance covers the 16-bit layer textures' rounding.
+            let boost = if depth == SampleType::F32 { b.highlight_boost * 0.1 } else { b.highlight_boost };
+            let b = &Blur { highlight_boost: boost, ..b.clone() };
+            let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, depth);
+            d.layers.push(noise_layer("mid", fmt, Rect::new(30, 20, 270, 250), 3, 0.2));
+            let mut l = Layer::new("blur", LayerContent::Adjustment(Adjustment::Blur(b.clone())));
+            l.mask = Some(mask(Rect::new(0, 0, w as i32, 200), 4, 0.2));
+            d.layers.push(l);
+            check(&mut g, &d, &format!("blur {i} {depth:?}"));
+            let last = d.layers.last_mut().unwrap();
+            last.second_mask = Some(mask(Rect::new(20, 0, 290, 260), 11, 0.5));
+            last.content = LayerContent::Adjustment(Adjustment::Blur(Blur {
+                edge_threshold: 0.3,
+                fill_reach: 9.0,
+                second_mask_amount: true,
+                focal_distance: 0.3,
+                // Every other one through a curve.
+                amount_curve: [(0.1, 0.0), (0.5, 0.7), (0.9, 1.0)]
+                    .into_iter()
+                    .filter(|_| i % 2 == 0)
+                    .map(|(input, output)| photocraft_doc::adjust::CurvePoint { input, output })
+                    .collect(),
+                blur_alpha: true,
+                ..b.clone()
+            }));
+            check(&mut g, &d, &format!("blur {i} with everything {depth:?}"));
+        }
+    }
+    // A feathered strength: its texture is 16-bit, so a tap can round to the next pixel; on a
+    // smooth picture (not noise) that stays within the tolerance.
+    for kind in [BlurKind::Gaussian, BlurKind::Lens, BlurKind::Motion] {
+        let mut d = Document::new("t", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
+        let mut bg = Layer::raster("bg", PixelFormat::RGBA8);
+        let px: Vec<f32> =
+            (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as f32 / 300.0, y as f32 / 280.0, 0.5 + 0.4 * (x as f32 / 20.0).sin(), 1.0])).collect();
+        bg.surface_mut().unwrap().write_region(Rect::from_xywh(0, 0, w, h), &px);
+        d.layers.push(bg);
+        let mut l = Layer::new("blur", LayerContent::Adjustment(Adjustment::Blur(Blur { kind, radius: 18.0, second_mask_amount: true, ..Blur::default() })));
+        let mut m = LayerMask::reveal_all();
+        m.surface.fill_rect(Rect::new(0, 0, 150, 280), &[0.0]);
+        m.feather = 20.0;
+        l.mask = Some(LayerMask::reveal_all());
+        l.second_mask = Some(m);
+        d.layers.push(l);
+        check(&mut g, &d, &format!("feathered strength {kind:?}"));
     }
 }

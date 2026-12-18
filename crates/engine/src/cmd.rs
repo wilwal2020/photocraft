@@ -61,6 +61,7 @@ pub mod automate_cmds;
 pub mod background_cmds;
 pub mod brush_cmds;
 pub mod brush_key_cmds;
+pub mod bleed_cmds;
 pub mod brush_preset_cmds;
 pub mod channel_cmds;
 pub mod color_cmds;
@@ -977,6 +978,7 @@ fn build() -> Vec<CommandSpec> {
                 s.edit("Modify Adjustment", |doc, _| {
                     let mode = doc.mode;
                     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
+                    let was_complete = crate::greys_cmds::is_complete(l);
                     let LayerContent::Adjustment(adj) = &mut l.content else { return Err(EngineError::Other("not an adjustment layer".into())) };
                     if matches!(adj, Adjustment::Unsupported { .. }) {
                         return Err(EngineError::Other("this adjustment can't be edited (kept as imported)".into()));
@@ -990,7 +992,7 @@ fn build() -> Vec<CommandSpec> {
                     } else {
                         crate::adjust_params::from_params(kind, p, Some(adj), mode)?
                     };
-                    Ok(())
+                    crate::greys_cmds::complete_mask(doc, id, was_complete)
                 })?;
                 Ok(Value::Null)
             }
@@ -1089,6 +1091,11 @@ fn build() -> Vec<CommandSpec> {
         ),
         cmd!("tools.swapColors", "Switch Foreground and Background Colors", [], Some("X"), "{}", always, |s, _| {
             std::mem::swap(&mut s.tools.foreground, &mut s.tools.background);
+            // On the layer's own colours, the mask's pair swaps too (user request, 2026-12-10),
+            // so a mask targeted next paints the other way round as well.
+            if !s.tools.mask_targeted {
+                s.tools.other_colors.swap(0, 1);
+            }
             Ok(Value::Null)
         }),
         cmd!("tools.defaultColors", "Default Foreground and Background Colors", [], Some("D"), "{}", always, |s, _| {
@@ -1302,6 +1309,20 @@ fn build() -> Vec<CommandSpec> {
             "Chromatic Aberration…",
             r##"{"redShift":-50..50=3,"blueShift":-50..50=-3,"offsetX":-50..50=0,"offsetY":-50..50=0,"centerX":0..100=50,"centerY":0..100=50,"falloff":0..100=0,"softness":0..10=0} (redShift/blueShift: how far red/blue move outward from the centre at the farthest canvas corner, in pixels, growing from nothing at the centre (below 0 inward); offsetX/offsetY: a fixed shift of red in pixels, blue moving the opposite way; centerX/centerY: the centre in percent of the canvas; falloff: how much of the centre stays clean, in percent of the centre-to-corner distance (it scales the offset too); softness: blur of the shifted fringes in pixels. Samples neighbouring pixels; green and alpha are kept; no effect in Grayscale, Bitmap and Duotone)"##,
         ),
+        // PhotoCraft's own: a blur of what is beneath that leaves what its mask hides out
+        // of the blur (user request, 2026-12-08).
+        (
+            "blur",
+            "Blur…",
+            r##"{"type":"gaussian|lens|motion|spin|zoom|surface"="gaussian","radius":0..100=10,"radiusY":0..100=10,"linked":bool=true,"excludeMasked":bool=true,"edgeThreshold":0..100=0,"fillReach":0..50=0,"linear":bool=false,"noise":0..100=0,"noiseGaussian":bool=true,"noiseMono":bool=true,"secondMaskAmount":bool=false,"focalDistance":0..100=0,"amountCurve":[[0..255,0..255],…]|null=null,"blades":0..9=6,"bladeRotation":-180..180=0,"bladeCurvature":0..100=50,"highlightThreshold":0..100=90,"highlightBoost":0..100=0,"angle":-180..180=0,"distance":0..500=40,"centerX":0..100=50,"centerY":0..100=50,"surfaceThreshold":1..255=15,"blurAlpha":bool=false} (radius: gaussian: the sigma in pixels, as Filter › Blur › Gaussian Blur; lens and surface: the disc's radius; radiusY: the vertical one while linked is off; excludeMasked: pixels the layer mask hides take no part in the blur, so a subject masked out of a blurred background leaves no halo, the visible pixels fill in across its edge instead; off: a plain blur the mask then mixes in; edgeThreshold: mask values up to this percentage count as hidden for it; fillReach: pixels the visible colours are first pulled in behind the mask's edge; linear: blur in linear light; noise: grain added to the blurred pixels; secondMaskAmount: the layer's second mask sets the strength (white full, black sharp) instead of hiding the layer; focalDistance: its value that stays sharp, in percent; amountCurve: how the strength grows away from that value, [distance, strength] points (null: a straight line); blades (0: round), bladeRotation, bladeCurvature, highlightThreshold, highlightBoost: lens; angle: motion; distance: the streak's length in pixels, for spin and zoom at the canvas corner farthest from centerX/centerY (percent of the canvas); surfaceThreshold: surface, in levels; blurAlpha: blur the transparency too. Samples neighbouring pixels; alpha is kept without blurAlpha)"##,
+        ),
+        // PhotoCraft's own: every flat grey and grey gradient white at once, the lines kept (user
+        // request, 2026-12-13).
+        (
+            "cleanGreys",
+            "Clean Greys…",
+            r##"{"darkest":2..90=from the page,"lineWidth":2..60=from the page,"faint":0..100=20,"complete":bool=false,"intensity":0..100=50,"dots":0..30=0,"strength":-100..100=0,"keepColors":bool=true} (darkest: tones darker than this percentage are ink and stay black, the greys above it go white; lineWidth: the widest grey line, dot or gap between lines in pixels that is drawing and not a grey area, black lines stay at any width; faint: marks less dark than this against their paper fade out; complete: grain, speckle and texture go altogether and only strokes and nearly black marks stay, and the layer's second mask says where: made with it, from the selection or white, black leaves the normal cleaning alone there; intensity: how dark those have to be with complete; dots: with complete, black dots up to this many pixels wide go too, as in a screentone; strength: darkens the lines, below 0 lightens them; keepColors: coloured pixels stay as they are. Left out, darkest and lineWidth are fitted to what is beneath. Samples neighbouring pixels; alpha is kept)"##,
+        ),
     ];
     for &(kind, label, params) in ADJ {
         let layer_id: &'static str = Box::leak(format!("layer.newAdjustmentLayer.{kind}").into_boxed_str());
@@ -1318,18 +1339,22 @@ fn build() -> Vec<CommandSpec> {
             run: |s, p| {
                 let kind = p.get("__kind").and_then(Value::as_str).unwrap_or("invert").to_string();
                 let eyedropped = if matches!(kind.as_str(), "levels" | "curves") { crate::adjust_params::eyedropper_from_params(s, &kind, p)? } else { None };
-                let adj = match eyedropped {
+                let mut adj = match eyedropped {
                     Some(adj) => adj,
                     None => crate::adjust_params::from_params(&kind, p, None, doc_mode(s))?,
                 };
+                if let photocraft_doc::Adjustment::CleanGreys(g) = &mut adj {
+                    crate::greys_cmds::for_new(s, p, g);
+                }
                 new_adjustment(s, adj, p, &format!("layer.newAdjustmentLayer.{kind}"))
             },
             journal: true,
         });
         // Grain is an adjustment layer only in Photoshop (no Image › Adjustments entry).
         // Shading and Lighting are adjustment layers only: the mask is what they paint.
-        // Chromatic Aberration too: a PhotoCraft lens look, kept editable on its own layer.
-        if matches!(kind, "grain" | "shading" | "shading2" | "lighting" | "chromaticAberration") {
+        // Chromatic Aberration too: a PhotoCraft lens look, kept editable on its own layer. Blur
+        // as well (Filter › Blur blurs a layer itself).
+        if matches!(kind, "grain" | "shading" | "shading2" | "lighting" | "chromaticAberration" | "blur" | "cleanGreys") {
             continue;
         }
         v.push(CommandSpec {
@@ -1400,6 +1425,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::filters::specs());
     v.extend(crate::filters_ext::specs());
     v.extend(crate::color_to_alpha_cmds::specs());
+    v.extend(crate::bleed_cmds::specs());
     v.extend(crate::gallery_cmds::specs());
     v.extend(crate::gradient_fill_cmds::specs());
     v.extend(crate::solid_fill_cmds::specs());
@@ -1517,6 +1543,11 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::mask_view_cmds::specs());
     v.extend(crate::layer_mask_props_cmds::specs());
     v.extend(crate::second_mask_cmds::specs());
+    v.extend(crate::depth_map_cmds::specs());
+    v.extend(crate::greys_cmds::specs());
+    v.extend(crate::flat_color_cmds::specs());
+    v.extend(crate::split_layers_cmds::specs());
+    v.extend(crate::lighting_cmds::specs());
     v.extend(crate::fx_mask_cmds::specs());
     v.extend(crate::actions_cmds::specs());
     // The dispatch guard's unit test needs a command that panics on purpose (REL-3).

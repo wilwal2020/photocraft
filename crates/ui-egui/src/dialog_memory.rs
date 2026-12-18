@@ -22,6 +22,8 @@ const RECENT_LIMIT: &str = "recentPromptsKept";
 pub const RECENT_PROMPTS_MAX: usize = 50;
 /// Prompts starred as favourites, in the order they were starred (user request, 2026-11-28).
 const FAVORITE_PROMPTS: &str = "favoritePrompts";
+/// The prompt last used, favourite or not (Generative Fill's ↺ button, user request 2026-12-12).
+const LAST_PROMPT: &str = "lastPrompt";
 /// Most favourites kept.
 const FAVORITES_MAX: usize = 50;
 /// Longest prompt kept: what the fields take.
@@ -33,6 +35,18 @@ const HOME_RECENT_VIEW: &str = "homeRecentView";
 const ADJUST_PRESETS: &str = "adjustPresets";
 /// Most presets kept per kind.
 const ADJUST_PRESETS_MAX: usize = 100;
+/// New Lighting's map sources as last made with: `{shapes, shadows, occlusion}`, each "local"
+/// or "nanoBanana" (user request, 2026-12-10).
+const NEW_LIGHTING: &str = "newLighting";
+/// Make Flat Colors' settings as last made with: `{colors, reach, keepLayer, review}` (user report, 2026-12-11: the
+/// reach was back at 50 every time).
+const FLAT_COLORS: &str = "makeFlatColors";
+/// Generative Fill's other settings as last used: `{object, onlyChanged}` (user report,
+/// 2026-12-11: only the model came back).
+const GENERATIVE: &str = "generativeFill";
+/// Make Flat Colors' reach when none is saved, and its largest.
+pub const FLAT_REACH: u64 = 50;
+const FLAT_REACH_MAX: u64 = 1000;
 
 /// Color Range's numeric settings that come back at the next opening.
 const COLOR_RANGE_NUMBERS: &[&str] = &["fuzziness", "range", "toneFuzziness", "shadowsLevel", "highlightsLevel", "midtonesLow", "midtonesHigh"];
@@ -41,20 +55,92 @@ const COLOR_RANGE_FLAGS: &[&str] = &["localized", "invert"];
 
 /// The models Generative Fill's dialog offers here (Nano Banana is online only).
 pub fn generative_models() -> &'static [&'static str] {
-    if cfg!(target_arch = "wasm32") { &["diffusion", "lama"] } else { &["diffusion", "lama", "nanoBanana"] }
+    if cfg!(target_arch = "wasm32") { &["lama", "mangaLama", "osor"] } else { &["lama", "mangaLama", "osor", "nanoBanana", "nanoBanana3"] }
 }
 
-/// Generative Fill's model as last used, else the diffusion one.
+/// Generative Fill's model as last used (the diffusion model OSOR replaced is OSOR), else LaMa.
 pub fn generative_model(app: &PhotocraftApp) -> &'static str {
-    let saved = app.session.prefs().dialog_choices.get(MODEL).and_then(Value::as_str).map(str::to_string);
-    generative_models().iter().copied().find(|m| saved.as_deref() == Some(*m)).unwrap_or("diffusion")
+    let saved = app.session.prefs().dialog_choices.get(MODEL).and_then(Value::as_str).map(|m| if m == "diffusion" { "osor" } else { m }).map(str::to_string);
+    generative_models().iter().copied().find(|m| saved.as_deref() == Some(*m)).unwrap_or("lama")
 }
 
-/// After Generative Fill ran with `params`: remember its model.
+/// New Lighting's sources as last made with (`key`: shapes, shadows or occlusion): Nano Banana or
+/// this computer, else this computer.
+pub fn new_lighting_source(app: &PhotocraftApp, key: &str) -> photocraft_doc::lighting::MapSource {
+    use photocraft_doc::lighting::MapSource;
+    match app.session.prefs().dialog_choices.get(NEW_LIGHTING).and_then(|v| v.get(key)).and_then(Value::as_str) {
+        Some("nanoBanana") => MapSource::NanoBanana,
+        _ => MapSource::Local,
+    }
+}
+
+/// After New Lighting's Make Lighting: remember its sources (`params`'s shapes, shadows and
+/// occlusion).
+pub fn used_new_lighting(app: &mut PhotocraftApp, params: &Value) {
+    let mut keep = Map::new();
+    for key in ["shapes", "shadows", "occlusion"] {
+        let v = if params.get(key).and_then(Value::as_str) == Some("nanoBanana") { "nanoBanana" } else { "local" };
+        keep.insert(key.into(), json!(v));
+    }
+    if app.session.prefs().dialog_choices.get(NEW_LIGHTING) != Some(&Value::Object(keep.clone())) {
+        set(app, NEW_LIGHTING, Value::Object(keep));
+    }
+}
+
+/// Make Flat Colors' colours ("distinct" or "natural"), reach (px) and whether it keeps the one
+/// layer too, as last made with, else distinct, [`FLAT_REACH`] and no.
+pub fn flat_colors(app: &PhotocraftApp) -> (&'static str, u64, bool, bool) {
+    let saved = app.session.prefs().dialog_choices.get(FLAT_COLORS);
+    let colors = if saved.and_then(|v| v.get("colors")).and_then(Value::as_str) == Some("natural") { "natural" } else { "distinct" };
+    let reach = saved
+        .and_then(|v| v.get("reach"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(FLAT_REACH, |v| (v.round() as u64).min(FLAT_REACH_MAX));
+    let keep_layer = saved.and_then(|v| v.get("keepLayer")).and_then(Value::as_bool).unwrap_or(false);
+    let review = saved.and_then(|v| v.get("review")).and_then(Value::as_bool).unwrap_or(false);
+    (colors, reach, keep_layer, review)
+}
+
+/// After Make Flat Colors ran with `params`: remember its colours and reach.
+pub fn used_flat_colors(app: &mut PhotocraftApp, params: &Value) {
+    let colors = if params.get("colors").and_then(Value::as_str) == Some("natural") { "natural" } else { "distinct" };
+    let reach =
+        params.get("reach").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).map_or(FLAT_REACH, |v| (v.round() as u64).min(FLAT_REACH_MAX));
+    let keep_layer = params.get("keepLayer").and_then(Value::as_bool).unwrap_or(false);
+    let review = params.get("review").and_then(Value::as_bool).unwrap_or(false);
+    let keep = json!({"colors": colors, "reach": reach, "keepLayer": keep_layer, "review": review});
+    if app.session.prefs().dialog_choices.get(FLAT_COLORS) != Some(&keep) {
+        set(app, FLAT_COLORS, keep);
+    }
+}
+
+/// Generative Fill's "New object on its own layer" and "Keep unchanged parts sharp" (auto,
+/// always or never) as last used, else off and auto.
+pub fn generative_settings(app: &PhotocraftApp) -> (bool, &'static str) {
+    let saved = app.session.prefs().dialog_choices.get(GENERATIVE);
+    let object = saved.and_then(|v| v.get("object")).and_then(Value::as_bool).unwrap_or(false);
+    let only = match saved.and_then(|v| v.get("onlyChanged")).and_then(Value::as_str) {
+        Some("always") => "always",
+        Some("never") => "never",
+        _ => "auto",
+    };
+    (object, only)
+}
+
+/// After Generative Fill ran with `params`: remember its model and settings.
 pub fn used_generative_fill(app: &mut PhotocraftApp, params: &Value) {
-    let Some(model) = params.get("model").and_then(Value::as_str) else { return };
-    if generative_models().contains(&model) && generative_model(app) != model {
+    if let Some(model) = params.get("model").and_then(Value::as_str)
+        && generative_models().contains(&model)
+        && generative_model(app) != model
+    {
         set(app, MODEL, json!(model));
+    }
+    let object = params.get("object").and_then(Value::as_bool).unwrap_or(false);
+    let only = params.get("onlyChanged").and_then(Value::as_str).unwrap_or("auto");
+    let keep = json!({"object": object, "onlyChanged": only});
+    if app.session.prefs().dialog_choices.get(GENERATIVE) != Some(&keep) {
+        set(app, GENERATIVE, keep);
     }
 }
 
@@ -109,6 +195,15 @@ pub fn recent_prompts(app: &PhotocraftApp) -> Vec<String> {
     out
 }
 
+/// The prompt last used (a favourite too), if one is kept.
+pub fn last_prompt(app: &PhotocraftApp) -> Option<String> {
+    if recent_limit(app) == 0 {
+        return None;
+    }
+    let saved = app.session.prefs().dialog_choices.get(LAST_PROMPT).and_then(Value::as_str).map(clean_prompt).filter(|p| !p.is_empty());
+    saved.or_else(|| recent_prompts(app).into_iter().next())
+}
+
 /// The prompts starred as favourites, in the order they were starred.
 pub fn favorite_prompts(app: &PhotocraftApp) -> Vec<String> {
     let saved = app.session.prefs().dialog_choices.get(FAVORITE_PROMPTS).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -161,7 +256,14 @@ fn clean_prompt(p: &str) -> String {
 /// is listed already.
 pub fn remember_prompt(app: &mut PhotocraftApp, prompt: &str) {
     let p = clean_prompt(prompt);
-    if p.is_empty() || favorite_prompts(app).contains(&p) {
+    if p.is_empty() {
+        return;
+    }
+    // Kept as the last prompt too, a favourite as well, unless no prompts are to be kept.
+    if recent_limit(app) > 0 && last_prompt(app).as_deref() != Some(p.as_str()) {
+        set(app, LAST_PROMPT, json!(p));
+    }
+    if favorite_prompts(app).contains(&p) {
         return;
     }
     let mut list = recent_prompts(app);
@@ -331,7 +433,7 @@ mod tests {
     #[test]
     fn dialog_choices_survive_a_restart() {
         let mut a = app();
-        assert_eq!(generative_model(&a), "diffusion");
+        assert_eq!(generative_model(&a), "lama");
         a.ui.color_range.selection_preview = "blackMatte".into();
         persist(&mut a);
         used_generative_fill(&mut a, &json!({"model": "lama", "prompt": ""}));
@@ -345,9 +447,25 @@ mod tests {
         c.session.prefs.edit(|p| p.dialog_choices = json!({"colorRangePreview": "lava", "generativeFillModel": 3}));
         restore(&mut c);
         assert_eq!(c.ui.color_range.selection_preview, "none");
-        assert_eq!(generative_model(&c), "diffusion");
+        assert_eq!(generative_model(&c), "lama");
         used_generative_fill(&mut c, &json!({"model": "nope"}));
-        assert_eq!(generative_model(&c), "diffusion");
+        assert_eq!(generative_model(&c), "lama");
+        // Generative Fill's other settings (user report, 2026-12-11).
+        assert_eq!(generative_settings(&c), (false, "auto"));
+        used_generative_fill(&mut c, &json!({"model": "nanoBanana3", "object": true, "onlyChanged": "always"}));
+        assert_eq!((generative_model(&c), generative_settings(&c)), ("nanoBanana3", (true, "always")));
+        // Make Flat Colors' reach and colours (user report, 2026-12-11).
+        assert_eq!(flat_colors(&c), ("distinct", FLAT_REACH, false, false));
+        used_flat_colors(&mut c, &json!({"colors": "natural", "reach": 12, "prompt": "", "keepLayer": true, "review": true}));
+        let saved = c.session.prefs().clone();
+        let mut d = app();
+        d.session.prefs.edit(|p| *p = saved);
+        assert_eq!(flat_colors(&d), ("natural", 12, true, true));
+        used_flat_colors(&mut d, &json!({"colors": "distinct", "reach": 0}));
+        assert_eq!(flat_colors(&d), ("distinct", 0, false, false));
+        // The diffusion model was replaced by OSOR (2026-12-08): a saved choice of it is OSOR.
+        c.session.prefs.edit(|p| p.dialog_choices = json!({"generativeFillModel": "diffusion"}));
+        assert_eq!(generative_model(&c), "osor");
     }
 
     /// The prompts last used come back newest first, five at most, each once; empty ones aren't
@@ -425,20 +543,39 @@ mod tests {
     fn recent_prompts_keep_the_last_five_newest_first() {
         let mut a = app();
         assert!(recent_prompts(&a).is_empty());
-        for p in ["a cat", "  ", "a dog", "sky
-blue", "a cat", "grass", "sea", "rocks", "trees"] {
+        for p in [
+            "a cat", "  ", "a dog", "sky
+blue", "a cat", "grass", "sea", "rocks", "trees",
+        ] {
             remember_prompt(&mut a, p);
         }
         assert_eq!(recent_prompts(&a), ["trees", "rocks", "sea", "grass", "a cat"]);
         // A run through the app keeps its prompt too.
         let _ = a.run("edit.generativeFill", json!({"prompt": "a red door", "model": "lama"}));
-        remember_prompt(&mut a, "sky
-blue");
+        remember_prompt(
+            &mut a, "sky
+blue",
+        );
         assert_eq!(recent_prompts(&a)[0], "sky blue");
         let mut b = app();
         b.session.prefs.edit(|p| p.dialog_choices = json!({"recentPrompts": [3, "", "x", "x", "y", null, "z", "w", "v", "u"]}));
         assert_eq!(recent_prompts(&b), ["x", "y", "z", "w", "v"]);
         b.session.prefs.edit(|p| p.dialog_choices = json!({"recentPrompts": "nope"}));
         assert!(recent_prompts(&b).is_empty());
+    }
+
+    /// The last prompt is kept apart from the recent list, so a favourite counts too (user
+    /// request, 2026-12-12: a button enters the last used prompt).
+    #[test]
+    fn the_last_prompt_is_the_newest_used_favourite_or_not() {
+        let mut a = app();
+        assert_eq!(last_prompt(&a), None);
+        remember_prompt(&mut a, "a red door");
+        assert_eq!(last_prompt(&a).as_deref(), Some("a red door"));
+        toggle_favorite_prompt(&mut a, "a stone wall");
+        remember_prompt(&mut a, "a stone wall");
+        assert_eq!(last_prompt(&a).as_deref(), Some("a stone wall"), "a favourite is the last prompt too");
+        set_recent_limit(&mut a, 0);
+        assert_eq!(last_prompt(&a), None, "none kept");
     }
 }

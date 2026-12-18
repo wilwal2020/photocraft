@@ -1236,3 +1236,29 @@ fn showing_a_layer_in_a_hidden_group_shows_the_group() {
         assert!(shown(&s, inner) && shown(&s, group) && shown(&s, outer), "{how}");
     }
 }
+
+/// Rasterizing a solid fill fills the canvas with its one pixel (tiles shared) instead of rendering
+/// every pixel: the pixels are the full render's, at every depth and in CMYK and Grayscale, on a
+/// canvas that ends mid-tile.
+#[test]
+fn a_rasterized_solid_fill_is_the_full_render_of_it() {
+    for (mode, depth) in [("rgb", 8), ("rgb", 16), ("rgb", 32), ("cmyk", 8), ("grayscale", 16), ("lab", 8)] {
+        for color in ["#3a7fd1", "#000000", "#ffffff"] {
+            let mut s = Session::new();
+            s.execute("file.new", json!({"width": 300, "height": 517, "depth": depth})).unwrap();
+            if mode != "rgb" {
+                s.execute(&format!("image.mode.{mode}"), json!({})).unwrap();
+            }
+            s.execute("layer.newFillLayer.solidColor", json!({"color": color})).unwrap();
+            let d = doc(&s);
+            let layer = active(&s).clone();
+            let fast = content_pixels(d, &layer);
+            let full = rendered_pixels(&layer, d.bounds(), d.pixel_format());
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            fast.read_region_into(d.bounds().inflate(40), &mut a);
+            full.read_region_into(d.bounds().inflate(40), &mut b);
+            assert_eq!(a, b, "{mode} {depth} {color}");
+            assert!(fast.tile_count() > 4, "{mode} {depth} {color}: the canvas is covered");
+        }
+    }
+}

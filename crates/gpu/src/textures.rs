@@ -41,6 +41,12 @@ pub struct Stats {
     pub prefix_hits: usize,
     /// Planned prefix passes skipped, summed over the reused chunks.
     pub prefix_passes_skipped: usize,
+    /// Chunks that drew the cached stack above the edit in one pass (`suffix`).
+    pub suffix_hits: usize,
+    /// Planned passes above the edit skipped that way, summed over the chunks.
+    pub suffix_passes_skipped: usize,
+    /// Chunks that rendered the stack above the edit over the three backdrops to cache it.
+    pub suffix_builds: usize,
     /// Plain layers blended inside another layer's pass (`fs_layerbatch`), summed over chunks.
     pub layers_batched: usize,
     /// Batched passes drawn with Normal's code alone (`fs_layerbatch_normal`), summed over chunks.
@@ -69,9 +75,9 @@ impl TexKind {
             Role::Content | Role::Stroke if f == PixelFormat::RGBA8 => TexKind::Rgba8Direct,
             Role::Content | Role::Stroke if f.sample == SampleType::U8 => TexKind::Rgba8,
             Role::Content | Role::Stroke => TexKind::Rgba16F,
-            Role::Mask | Role::FxMask(_) if f == PixelFormat::GRAY8 => TexKind::R8Direct,
-            Role::Mask | Role::FxMask(_) if f.sample == SampleType::F32 => TexKind::R32F,
-            Role::Mask | Role::FxMask(_) => TexKind::R16F,
+            Role::Mask | Role::FxMask(_) | Role::Amount if f == PixelFormat::GRAY8 => TexKind::R8Direct,
+            Role::Mask | Role::FxMask(_) | Role::Amount if f.sample == SampleType::F32 => TexKind::R32F,
+            Role::Mask | Role::FxMask(_) | Role::Amount => TexKind::R16F,
         }
     }
     pub(crate) fn format(self) -> wgpu::TextureFormat {

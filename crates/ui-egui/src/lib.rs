@@ -256,6 +256,8 @@ use panels::layer_transfer;
 pub use panels::layer_tree_ui;
 pub use panels::layers_panel_ui;
 pub use panels::libraries_ui;
+use panels::lighting_layers_ui;
+use panels::lighting_ui;
 use panels::line_thin_ui;
 use panels::line_weight_ui;
 use panels::mask_props_ui;
@@ -319,6 +321,8 @@ pub use tools::eyedropper_ui;
 pub use tools::frame_tool;
 pub use tools::gradient_ui;
 pub use tools::lasso_ui;
+pub use tools::light_ball;
+pub use tools::light_ring;
 pub use tools::magnetic_lasso_ui;
 pub use tools::move_box;
 pub use tools::move_distance;
@@ -460,6 +464,9 @@ pub struct PhotocraftApp {
     /// A live painting stroke started on the press (`canvas_view`): the drag egui recognises later,
     /// or the click, continues or ends it rather than starting another.
     press_stroke: bool,
+    /// The press stroke is the right button's (the Smart Fill brush's Brush with ⇧): it ends when
+    /// that button comes up.
+    press_stroke_right: bool,
     /// Position and pen pressure at the last stroke's endpoint: ⇧-click interpolates from them (#178, #2827).
     last_stroke_end: Option<(DocId, [f64; 3])>,
     /// Control+Alt-drag brush resize in progress (`brush_resize`, #231).

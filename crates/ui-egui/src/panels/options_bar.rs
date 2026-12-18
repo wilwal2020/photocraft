@@ -502,7 +502,16 @@ fn selection_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         Tool::Lasso | Tool::PolygonLasso | Tool::MagneticLasso => {
             lasso_options(app, ui);
         }
+        Tool::MagicWand if crate::fill_tool_ui::smart_select(app, Tool::MagicWand) => {
+            crate::fill_tool_ui::wand_sub_tools(app, ui);
+            widgets::vline(ui, 22.0);
+            selection_mode_buttons(&mut app.ui.selection_mode, ui);
+            widgets::vline(ui, 22.0);
+            crate::fill_tool_ui::smart_select_options(app, ui);
+        }
         Tool::MagicWand => {
+            crate::fill_tool_ui::wand_sub_tools(app, ui);
+            widgets::vline(ui, 22.0);
             selection_mode_buttons(&mut app.ui.selection_mode, ui);
             widgets::vline(ui, 22.0);
             opt_label(ui, tl!("Tolerance"));

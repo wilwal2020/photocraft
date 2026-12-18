@@ -11,9 +11,11 @@ use serde_json::json;
 
 use crate::PhotocraftApp;
 
-const ALL_KINDS: [&str; 21] = [
+const ALL_KINDS: [&str; 23] = [
     "grain",
     "chromaticAberration",
+    "blur",
+    "cleanGreys",
     "shading",
     "shading2",
     "lighting",
@@ -140,6 +142,8 @@ fn every_adjustment_layer_edits_through_properties() {
                 "shading2" => Some("Brightness"),
                 "lighting" => Some("Brightness"),
                 "chromaticAberration" => Some("Red/Cyan"),
+                "blur" => Some("Radius"),
+                "cleanGreys" => Some("Darkest Grey"),
                 _ => None,
             };
             match kind {
@@ -1627,4 +1631,119 @@ fn shading_2_shows_its_controls_alone_with_the_colours_beside_their_bars() {
             .unwrap_or_else(|| panic!("no colour square beside {name}: {wells:?}"));
         assert!((well.center().y - bar.center().y).abs() < 1.5, "{name}: square {well:?} level with the bar {bar:?}");
     }
+}
+
+/// Blur's Properties show each type's own settings, and Second Mask Sets Blur Amount offers the
+/// second mask where there is none, which is then the one being painted.
+#[test]
+fn blur_shows_each_type_s_settings_and_adds_the_second_mask() {
+    let mut h = app_harness("blur", "rgb", 8);
+    let (id, _) = layer(&h);
+    let set = |h: &mut Harness<'_, PhotocraftApp>, p: serde_json::Value| {
+        h.state_mut().run("layer.setAdjustment", p).unwrap();
+        h.run_steps(3);
+    };
+    for (kind, shown, hidden) in [
+        ("gaussian", "Radius", "Angle"),
+        ("lens", "Curvature", "Angle"),
+        ("motion", "Angle", "Radius"),
+        ("spin", "Centre", "Radius"),
+        ("zoom", "Centre", "Angle"),
+        ("surface", "Threshold", "Blur in Linear Light"),
+    ] {
+        set(&mut h, json!({"type": kind}));
+        assert!(label_rect(&h, shown).is_some(), "{kind}: {shown}");
+        assert!(label_rect(&h, hidden).is_none(), "{kind}: no {hidden}");
+    }
+    // Make Depth Map is always there, and without its model says which file is missing.
+    h.get_by_label("Make Depth Map").scroll_to_me();
+    h.run_steps(8);
+    if std::env::var_os("PHOTOCRAFT_MODEL_DIR").is_none() {
+        h.get_by_label("Make Depth Map").click();
+        h.run_steps(4);
+        let status = &h.state().ui.status;
+        assert!(status.contains("da-v3-mono-large"), "{status}");
+    }
+    assert!(label_rect(&h, "Add Second Mask").is_none());
+    set(&mut h, json!({"type": "gaussian", "secondMaskAmount": true}));
+    h.get_by_label("Add Second Mask").scroll_to_me();
+    h.run_steps(8);
+    h.get_by_label("Add Second Mask").click();
+    h.run_steps(4);
+    let app = h.state();
+    let l = app.session.active().unwrap().doc.layer(id).unwrap();
+    assert!(l.second_mask.is_some() && l.amount_mask().is_some() && l.drawn_second_mask().is_none());
+    assert_eq!(crate::canvas::paint_target(app), json!("secondMask"));
+}
+
+/// Clean Greys: a slider drags in one step, and Auto fits the limits to the page again.
+#[test]
+fn clean_greys_sets_its_limits_from_the_page_again_with_auto() {
+    let mut h = app_harness("cleanGreys", "rgb", 8);
+    let get = |h: &Harness<'_, PhotocraftApp>| match layer(h).1 {
+        Adjustment::CleanGreys(g) => g,
+        other => panic!("{other:?}"),
+    };
+    let fitted = get(&h);
+    h.state_mut().run("layer.setAdjustment", json!({"darkest": 70, "lineWidth": 50, "faint": 33})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Auto").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_label("Auto").click();
+    h.run_steps(4);
+    let g = get(&h);
+    assert_eq!((g.darkest, g.line_width, g.faint), (fitted.darkest, fitted.line_width, 0.33), "only the two it fits");
+    h.get_by_label("Keep Colors").click();
+    h.run_steps(4);
+    assert!(!get(&h).keep_colors);
+    // Complete Clean brings a mask of its own, which the brush then paints on.
+    let (id, _) = layer(&h);
+    let second = |h: &Harness<'_, PhotocraftApp>| h.state().session.active().unwrap().doc.layer(id).unwrap().second_mask.clone();
+    assert!(["Invert Complete Clean Mask", "Intensity", "Remove Dots"].iter().all(|l| label_rect(&h, l).is_none()));
+    h.get_by_label("Complete Clean").click();
+    h.run_steps(4);
+    assert!(get(&h).complete);
+    assert!(["Intensity", "Remove Dots"].iter().all(|l| label_rect(&h, l).is_some()), "its settings open under it");
+    assert_eq!(second(&h).unwrap().value(3, 3), 1.0);
+    assert_eq!(crate::canvas::paint_target(h.state()), json!("secondMask"));
+    h.get_by_label("Invert Complete Clean Mask").scroll_to_me();
+    h.run_steps(8);
+    h.get_by_label("Invert Complete Clean Mask").click();
+    h.run_steps(4);
+    assert_eq!(second(&h).unwrap().value(3, 3), 0.0, "black: nowhere");
+    assert!(label_rect(&h, "Line Strength").is_some(), "the settings stay in view");
+    h.state_mut().run("layer.secondMask.delete", json!({})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Add Complete Clean Mask").click();
+    h.run_steps(4);
+    assert!(second(&h).is_some() && crate::canvas::paint_target(h.state()) == json!("secondMask"));
+}
+
+/// Separate Horizontal and Vertical opens its two sliders under itself, and the second mask's
+/// Blur Curve is dragged in its graph.
+#[test]
+fn blur_opens_the_radii_under_their_switch_and_edits_the_amount_curve() {
+    let mut h = app_harness("blur", "rgb", 8);
+    let (id, _) = layer(&h);
+    let top = |h: &Harness<'_, PhotocraftApp>, l: &str| label_rect(h, l).unwrap_or_else(|| panic!("{l}")).top();
+    assert!(top(&h, "Radius") < top(&h, "Separate Horizontal and Vertical"));
+    assert!(label_rect(&h, "Blur Curve").is_none(), "only with a strength mask");
+    h.state_mut().run("layer.setAdjustment", json!({"linked": false, "secondMaskAmount": true})).unwrap();
+    h.run_steps(3);
+    assert!(label_rect(&h, "Radius").is_none());
+    let tops = ["Separate Horizontal and Vertical", "Horizontal", "Vertical", "Mask Edge"].map(|l| top(&h, l));
+    assert!(tops.is_sorted(), "{tops:?}");
+
+    h.get_by_label("Add Second Mask").scroll_to_me();
+    h.run_steps(8);
+    let graph = h.ctx.data(|d| d.get_temp::<Rect>(super::layer_mem(id).with("blur-curve-graph"))).expect("shown");
+    drag(&mut h, graph.center(), graph.center() + vec2(0.0, graph.height() * 0.3));
+    h.run_steps(3);
+    let Adjustment::Blur(b) = layer(&h).1 else { panic!("blur") };
+    assert_eq!(b.amount_curve.len(), 3, "{:?}", b.amount_curve);
+    assert!((b.amount_curve[1].input - 0.5).abs() < 0.02 && (b.amount_curve[1].output - 0.2).abs() < 0.03, "{:?}", b.amount_curve);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let Adjustment::Blur(b) = layer(&h).1 else { panic!("blur") };
+    assert!(b.amount_curve.is_empty() && b.second_mask_amount, "one undo step for the drag");
+    assert_eq!(layer(&h).0, id);
 }

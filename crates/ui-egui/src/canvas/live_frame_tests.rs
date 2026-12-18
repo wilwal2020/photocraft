@@ -148,7 +148,8 @@ fn painting_a_line_weight_layer_s_second_mask_updates_the_weight_while_drawn_and
         h.input_mut().events.push(egui::Event::PointerMoved(a + (b - a) * (k as f32 / 8.0)));
         h.run_steps(1);
     }
-    let near = |m: &photocraft_doc::LayerMask| (40..=60).flat_map(|x| (102..=108).map(move |y| (x, y))).map(|(x, y)| m.surface.sample_channel(x, y, 0)).sum::<f32>();
+    let near =
+        |m: &photocraft_doc::LayerMask| (40..=60).flat_map(|x| (102..=108).map(move |y| (x, y))).map(|(x, y)| m.surface.sample_channel(x, y, 0)).sum::<f32>();
     let full = near(&before);
     // The pen held still: the weight comes in as its thread finishes.
     let start = std::time::Instant::now();
@@ -178,5 +179,78 @@ fn painting_a_line_weight_layer_s_second_mask_updates_the_weight_while_drawn_and
                 assert!(c.relayout.contains(x, y), "weight changed at ({x}, {y}) outside the redraw {:?}", c.relayout);
             }
         }
+    }
+}
+
+/// Painting a Blur layer's mask changes the blur as far as it reads past the stroke: the live
+/// stroke's redraw covers that, for the layer mask and for a second mask that sets the strength. So
+/// does it for Clean Greys, whose second mask says where its Complete Clean goes.
+#[test]
+fn painting_a_blur_layer_s_masks_redraws_what_the_blur_reads() {
+    for (greys, second) in [(false, false), (false, true), (true, true)] {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "background": "white"})).unwrap();
+        app.session
+            .edit("stripes", |doc, _| {
+                let surf = doc.layers[0].surface_mut().unwrap();
+                for x in (0..200).step_by(6) {
+                    if greys {
+                        // Grain: gone with Complete Clean, left without it.
+                        (0..200).step_by(6).for_each(|y| surf.fill_rect(photocraft_geom::Rect::new(x, y, x + 2, y + 2), &[0.5, 0.5, 0.5, 1.0]));
+                        continue;
+                    }
+                    surf.fill_rect(photocraft_geom::Rect::new(x, 0, x + 2, 200), &[0.0, 0.0, 0.0, 1.0]);
+                }
+                Ok(())
+            })
+            .unwrap();
+        if greys {
+            app.run("layer.newAdjustmentLayer.cleanGreys", json!({"darkest": 15, "lineWidth": 10, "complete": true})).unwrap();
+        } else {
+            app.run("layer.newAdjustmentLayer.blur", json!({"radius": 8, "secondMaskAmount": second})).unwrap();
+        }
+        if second && !greys {
+            let id = app.session.active().unwrap().active_layer.unwrap();
+            app.run(photocraft_engine::second_mask_cmds::ADD, json!({"layer": id.0})).unwrap();
+        }
+        app.run("tools.setBrush", json!({"brush": {"size": 12, "hardness": 1.0, "smoothing": {"amount": 0.0}}})).unwrap();
+        app.ui.tool = Tool::Brush;
+        (app.ui.mask_target, app.ui.second_mask_target) = (true, second);
+        app.sync_views();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 640.0)).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                if !ui.ctx().fonts(|fonts| fonts.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    return;
+                }
+                egui::CentralPanel::default().show(ui, |ui| document_area(app, ui));
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, Default::default());
+        h.run_steps(3);
+        h.state_mut().run("tools.setColors", json!({"foreground": "#000000"})).unwrap();
+        h.run_steps(1);
+        let before = h.state().session.active().unwrap().doc.clone();
+        let revision = h.state().session.active().unwrap().revision;
+        let xf = ViewXform::active(h.state()).unwrap();
+        let at = xf.to_screen(100.5, 100.5);
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        let app = h.state();
+        let live = app.live_stroke.as_ref().expect("painting");
+        let redraw = damage_since(app, 0, (revision, 0), (revision, live.display_key()), 0, (revision, None)).expect("only a part is redrawn");
+        let (a, b) = (photocraft_compose::flatten(&before), photocraft_compose::flatten(live.stroke.doc()));
+        let mut changed = 0;
+        for y in 0..200 {
+            for x in 0..200 {
+                if a.get(x, y) != b.get(x, y) {
+                    changed += 1;
+                    assert!(redraw.contains(x, y), "second {second}: ({x}, {y}) changed outside the redraw {redraw:?}");
+                }
+            }
+        }
+        let least = if greys { 10 } else { 100 };
+        assert!(changed > least, "greys {greys}, second {second}: the stroke shows ({changed} px)");
     }
 }

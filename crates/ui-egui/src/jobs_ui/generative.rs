@@ -89,7 +89,7 @@ pub(super) fn show(ctx: &egui::Context, j: &JobInfo, prompt: Option<&str>) -> bo
         ui.add(egui::Label::new(RichText::new(prompt_text).color(t.text_faint).size(11.5)).truncate());
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(super::elapsed(j.elapsed_ms)).color(t.text_faint).size(11.5));
+            ui.label(RichText::new(super::elapsed_and_left(j)).color(t.text_faint).size(11.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel_it = crate::widgets::secondary_button(ui, tl!("Cancel"), 84.0).clicked();
                 ui.label(RichText::new(tl!("Esc to cancel")).color(t.text_faint).size(11.0));
@@ -314,6 +314,7 @@ mod tests {
             progress: 0.0,
             message: String::new(),
             elapsed_ms: 0.0,
+            left_ms: None,
             result: None,
             error: None,
             error_kind: None,
@@ -331,6 +332,19 @@ mod tests {
         assert_eq!(hint(&j), "Sketching the layout");
         j.progress = 0.9;
         assert_eq!(hint(&j), "Blending it into the picture");
+    }
+
+    #[test]
+    fn the_time_left_is_told_in_steps() {
+        let mut j = job();
+        j.elapsed_ms = 7300.0;
+        assert_eq!(super::super::elapsed_and_left(&j), "7.3 s", "not timed: only how long it has taken");
+        for (ms, text) in [(900.0, "A few seconds left"), (31_000.0, "About 35 s left"), (66_000.0, "About 70 s left"), (172_000.0, "About 3 min left")] {
+            j.left_ms = Some(ms);
+            assert_eq!(super::super::elapsed_and_left(&j), format!("7.3 s  ·  {text}"));
+        }
+        j.left_ms = Some(f64::NAN);
+        assert_eq!(super::super::elapsed_and_left(&j), "7.3 s");
     }
 
     /// Run explicitly to look at the window: waiting, part way and nearly done, in Pro (Dark).
@@ -351,6 +365,7 @@ mod tests {
             j.progress = progress;
             j.message = message.into();
             j.elapsed_ms = 7300.0;
+            j.left_ms = (progress > 0.0).then(|| 7300.0 / f64::from(progress) - 7300.0);
             let mut h = egui_kittest::Harness::builder()
                 .with_size(vec2(520.0, 300.0))
                 .with_context_setup(|ctx| crate::PhotocraftApp::setup_context(ctx, crate::theme::ThemeKind::Pro))

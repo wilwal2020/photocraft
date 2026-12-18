@@ -91,6 +91,21 @@ fn blend_back(backdrop: &mut [[f32; 4]], adjusted: &[[f32; 4]], ks: impl Iterato
     }
 }
 
+/// Whether an (unclipped) adjustment changes the transparency beneath it: Blur with Blur
+/// Transparency.
+pub(crate) fn changes_alpha(adj: &photocraft_doc::Adjustment) -> bool {
+    matches!(adj, photocraft_doc::Adjustment::Blur(b) if b.changes_alpha())
+}
+
+/// [`blend_back`] for an adjustment that [`changes_alpha`]: its result `a` blends with the
+/// backdrop `b` as far as that is opaque, then the two mix premultiplied by the coverage `k`.
+fn blend_back_alpha(b: [f32; 4], a: [f32; 4], k: f32, mode: BlendMode) -> [f32; 4] {
+    let s = [a[0], a[1], a[2]];
+    let bl = if mode == BlendMode::Normal { s } else { blend::blend_rgb(mode, [b[0], b[1], b[2]], s) };
+    let c = |i: usize| s[i] + (bl[i] - s[i]) * b[3];
+    crate::adjust::blur::mix_alpha(b, [c(0), c(1), c(2), a[3]], k)
+}
+
 /// Deterministic hash for Dissolve (document-coordinate based, so it is stable under tiling).
 #[inline]
 pub(crate) fn dissolve_noise(x: i32, y: i32) -> f32 {
@@ -219,7 +234,7 @@ fn apply_blend_if(layer: &Layer, before: &Buffer, out: &mut Buffer, cx: &Ctx) {
     let nested = BLEND_IF_GROUPS.with(std::cell::Cell::get);
     let own = if let LayerContent::Adjustment(adj) = &layer.content {
         let mut result = before.clone();
-        cx.apply_adjustment(adj, &mut result);
+        cx.apply_adjustment_masked(adj, &mut result, Some(layer), None);
         Some(result)
     } else if is_group && nested >= MAX_BLEND_IF_GROUP_DEPTH {
         None
@@ -343,6 +358,7 @@ pub(crate) fn composite_pixel_layer(layer: &Layer, surf: &Surface, backdrop: &mu
     recycle_mask(mv);
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: &mut Buffer, cx: &Ctx, scope: advanced::Scope) {
     let rect = backdrop.rect;
     // A TSL-off stroke base that is transparent here can still have visible clipped siblings;
@@ -446,10 +462,22 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
             recycle_mask(mv);
             return;
         }
-        cx.apply_adjustment(adj, &mut adjusted);
+        cx.apply_adjustment_masked(adj, &mut adjusted, Some(layer), mv.as_deref());
         // Clipped layers onto an adjustment are uncommon; they composite atop the adjusted result.
         advanced::composite_clipped(clipped, &mut adjusted, cx);
-        if layer.blend == BlendMode::Dissolve {
+        if changes_alpha(adj) {
+            let keep = layer.blend == BlendMode::Dissolve;
+            for (i, (p, a)) in backdrop.px.iter_mut().zip(&adjusted.px).enumerate() {
+                let mut k = opacity * mask_k(&mv, i);
+                if keep && k > 0.0 {
+                    let (x, y) = (rect.x0 + (i % rect.width() as usize) as i32, rect.y0 + (i / rect.width() as usize) as i32);
+                    k = if dissolve_noise(x, y) < k { 1.0 } else { 0.0 };
+                }
+                if k > 0.0 {
+                    *p = blend_back_alpha(*p, *a, k, layer.blend);
+                }
+            }
+        } else if layer.blend == BlendMode::Dissolve {
             // An adjustment has no standalone source alpha. Its effective coverage comes from its
             // own opacity and mask, not a continuous RGB mix (#3050).
             for y in rect.y0..rect.y1 {
@@ -686,7 +714,7 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
             let amounts: Vec<f32> = (0..adjusted.px.len()).map(|i| layer.opacity * layer.fill_opacity * mask_k(&mv, i)).collect();
             crate::adjust::apply_at_amounts(adj, &mut adjusted, &amounts, cx.transfer);
         } else {
-            cx.apply_adjustment(adj, &mut adjusted);
+            cx.apply_adjustment_masked(adj, &mut adjusted, Some(layer), mv.as_deref());
         }
         for (i, p) in base.px.iter_mut().enumerate() {
             let k = layer.opacity * layer.fill_opacity * mask_k(&mv, i);

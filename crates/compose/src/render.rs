@@ -1,6 +1,7 @@
 use super::composite::composite_stack_at;
 use super::content::RENDER_TILE;
 use super::ctx::{Ctx, RenderVectorMasks, prepare_effects, prepare_tones};
+use super::prefix::{PrefixCache, Prepared};
 use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
 /// Every layer the compositor draws, groups before their children: hidden layers and everything
@@ -38,6 +39,81 @@ pub fn render_tiled(doc: &Document, rect: Rect, tile: i32) -> Buffer {
 }
 
 pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
+    render_tiled_cached(doc, rect, tile, cx, None)
+}
+
+/// [`render`] through a [`PrefixCache`]: the tiles resume from the composite of the lowest root
+/// layers the cache holds for them, unchanged since its last render, and keep it for the next.
+/// The pixels are the ones [`render`] gives.
+pub fn render_cached(doc: &Document, rect: Rect, cache: &PrefixCache) -> Buffer {
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
+    let cx = Ctx::for_doc(doc, &patterns);
+    render_tiled_cached(doc, rect, RENDER_TILE, &cx, Some(cache))
+}
+
+/// `doc` over `r`, what tile `t` draws (`t` and its apron): its backdrop and the root stack,
+/// through `prefix` (the cache and the root layer index this render captures at) when given.
+fn render_tile(doc: &Document, t: Rect, r: Rect, cx: &Ctx, prefix: Option<(&PrefixCache, Prepared)>) -> Buffer {
+    let Some((cache, p)) = prefix else {
+        let mut b = multichannel::backdrop(doc, r);
+        composite_stack_at(&doc.layers, &mut b, cx, advanced::Scope::ROOT);
+        return b;
+    };
+    // The highest composite cached for the tile: the root stack below `from` is unchanged.
+    let at = p.at;
+    let (mut b, from) = match cache.lookup(r, p) {
+        Some((from, buf)) if from <= doc.layers.len() => ((*buf).clone(), from),
+        _ => (multichannel::backdrop(doc, r), 0),
+    };
+    if from < at {
+        composite_stack_at(&doc.layers[from..at], &mut b, cx, advanced::Scope::ROOT);
+        if on_grid(doc, t) {
+            cache.store(r, p, &b);
+        }
+    }
+    composite_stack_at(&doc.layers[from.max(at)..], &mut b, cx, advanced::Scope::ROOT);
+    b
+}
+
+/// Whether `t` is a whole tile of the [`RENDER_TILE`] grid, cut at the document's edge: the
+/// tiles a full refresh or a background redraw block draws. Others (a brush stroke's damage)
+/// would never hit again, and only fill the cache.
+fn on_grid(doc: &Document, t: Rect) -> bool {
+    let (w, h) = (doc.size.width as i32, doc.size.height as i32);
+    let edge = |v: i32, end: i32| v.rem_euclid(RENDER_TILE) == 0 || v == end;
+    t.x0.rem_euclid(RENDER_TILE) == 0 && t.y0.rem_euclid(RENDER_TILE) == 0 && edge(t.x1, w) && edge(t.y1, h)
+}
+
+/// The end of the `tile` grid cell that starts at or holds `v`.
+fn next_cut(v: i32, tile: i32) -> i32 {
+    v.div_euclid(tile).saturating_mul(tile).saturating_add(tile)
+}
+
+/// The tiles of `rect`'s rows `y0..y1`, left to right, cut on the document's `tile` grid.
+fn row_tiles(rect: Rect, tile: i32, y0: i32, y1: i32) -> Vec<Rect> {
+    let mut v = Vec::new();
+    let mut x = rect.x0;
+    while x < rect.x1 {
+        let x1 = next_cut(x, tile).min(rect.x1);
+        v.push(Rect::new(x, y0, x1, y1));
+        x = x1;
+    }
+    v
+}
+
+/// The tiles a render of `rect` draws, row by row.
+fn tile_rects(rect: Rect, tile: i32) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut y = rect.y0;
+    while y < rect.y1 {
+        let y1 = next_cut(y, tile).min(rect.y1);
+        out.extend(row_tiles(rect, tile, y, y1));
+        y = y1;
+    }
+    out
+}
+
+fn render_tiled_cached(doc: &Document, rect: Rect, tile: i32, cx: &Ctx, cache: Option<&PrefixCache>) -> Buffer {
     let tile = tile.max(1);
     // Lab documents mix Normal blending in CIELAB, as Photoshop does (psblend::LAB_MIX); 32-bit
     // documents don't clip Add / Divide or Hue / Saturation / Color / Luminosity at 1 (psblend::HDR).
@@ -65,28 +141,20 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
     // its reach too and keeps its middle, so tiles agree at their seams.
     let apron = adjust::chromatic::stack_reach(&doc.layers);
     cx.set_fx_clip(rect.inflate(apron));
+    let prefix = cache.and_then(|c| c.prepare(doc, apron).map(|p| (c, p)));
+    let run = |t: Rect| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || with_apron(t, apron, |r| in_blend_space(lab, hdr, || render_tile(doc, t, r, cx, prefix))))
+    };
     if i64::from(rect.width()) <= i64::from(tile) && i64::from(rect.height()) <= i64::from(tile) {
-        return photocraft_color::convert::with_cmyk_space(cmyk, || {
-            with_apron(rect, apron, |r| {
-                let mut buf = multichannel::backdrop(doc, r);
-                in_blend_space(lab, hdr, || composite_stack_at(&doc.layers, &mut buf, cx, advanced::Scope::ROOT));
-                buf
-            })
-        });
+        return run(rect);
     }
-    // Effect maps are built once, here, before any tile needs them (#276).
-    prepare_effects(&doc.layers, rect.inflate(apron), cx, |f| {
+    // Effect maps are built once, here, before any tile needs them (#276): only those of the
+    // layers above the cached composite when it covers every tile.
+    let covered = |&(c, p): &(&PrefixCache, Prepared)| c.covers(tile_rects(rect, tile).into_iter().map(|t| t.inflate(apron)), p);
+    let skip = prefix.filter(covered).map_or(0, |(_, p)| p.at);
+    prepare_effects(&doc.layers[skip..], rect.inflate(apron), cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
     });
-    let run = |t: Rect| {
-        photocraft_color::convert::with_cmyk_space(cmyk, || {
-            with_apron(t, apron, |r| {
-                let mut b = multichannel::backdrop(doc, r);
-                in_blend_space(lab, hdr, || composite_stack_at(&doc.layers, &mut b, cx, advanced::Scope::ROOT));
-                b
-            })
-        })
-    };
     // Tiles are written straight into the output, one row of tiles (a band) at a time, so the
     // peak is the output plus the tiles in flight, not a second full-size copy. Bands and tiles
     // are cut on the document's `tile` grid, whatever `rect`'s origin: a rect off the grid (a
@@ -94,17 +162,7 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
     // stored tiles, so no mask skip applied (user report: Merge Layers 0.2 s → 0.75 s).
     let w = rect.width() as usize;
     let mut out = Buffer::transparent(rect);
-    let next = |v: i32| v.div_euclid(tile).saturating_mul(tile).saturating_add(tile);
-    let band_tiles = |y0: i32, y1: i32| {
-        let mut v = Vec::new();
-        let mut x = rect.x0;
-        while x < rect.x1 {
-            let x1 = next(x).min(rect.x1);
-            v.push(Rect::new(x, y0, x1, y1));
-            x = x1;
-        }
-        v
-    };
+    let band_tiles = |y0: i32, y1: i32| row_tiles(rect, tile, y0, y1);
     let put = |band: &mut [[f32; 4]], y0: i32, part: &Buffer| {
         let pw = part.rect.width() as usize;
         for (row, src) in part.px.chunks_exact(pw).enumerate() {
@@ -117,7 +175,7 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
     let mut rest = out.px.as_mut_slice();
     let mut y = rect.y0;
     while y < rect.y1 {
-        let y1 = next(y).min(rect.y1);
+        let y1 = next_cut(y, tile).min(rect.y1);
         let (band, tail) = std::mem::take(&mut rest).split_at_mut(w * (y1 - y) as usize);
         bands.push((band, y, y1));
         rest = tail;
@@ -209,7 +267,22 @@ pub const BAND_PIXELS: u64 = 8 << 20;
 /// a band render in parallel). Peak memory is one band instead of the whole composite, so huge
 /// documents can be exported or displayed without a full-size float copy. `band_rows` of 0 picks
 /// about [`BAND_PIXELS`] per band; bands are whole multiples of [`RENDER_TILE`] rows.
-pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, mut sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+    render_bands_with(doc, rect, band_rows, None, sink)
+}
+
+/// [`render_bands`] through a [`PrefixCache`] (see [`render_cached`]).
+pub fn render_bands_cached<E>(doc: &Document, rect: Rect, band_rows: i32, cache: &PrefixCache, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+    render_bands_with(doc, rect, band_rows, Some(cache), sink)
+}
+
+fn render_bands_with<E>(
+    doc: &Document,
+    rect: Rect,
+    band_rows: i32,
+    cache: Option<&PrefixCache>,
+    mut sink: impl FnMut(Buffer) -> Result<(), E>,
+) -> Result<(), E> {
     if rect.is_empty() {
         return Ok(());
     }
@@ -221,7 +294,7 @@ pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, mut sink: imp
     while y < rect.y1 {
         // On the tile grid, as `render_tiled_with` cuts its tiles.
         let y1 = y.div_euclid(RENDER_TILE).saturating_mul(RENDER_TILE).saturating_add(rows).min(rect.y1);
-        sink(render_tiled_with(doc, Rect::new(rect.x0, y, rect.x1, y1), RENDER_TILE, &cx))?;
+        sink(render_tiled_cached(doc, Rect::new(rect.x0, y, rect.x1, y1), RENDER_TILE, &cx, cache))?;
         y = y1;
     }
     Ok(())

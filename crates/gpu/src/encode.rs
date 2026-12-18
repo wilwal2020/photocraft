@@ -1,4 +1,4 @@
-use super::batch::{batch_runs, run_starts, submit_batch, tile_grid};
+use super::batch::{batch_runs, break_runs_at, run_starts, submit_batch, tile_grid};
 use super::consts::{FLUSH_BYTES, FLUSH_OPS, FLUSH_WORK, PATTERN_IDLE_FRAMES};
 use super::convert::lut_texture;
 use super::kit::FrameRes;
@@ -9,14 +9,12 @@ use super::{Compositor, Document, LayerId, Plan, Rect, Surface, Unsupported, pla
 /// The fewest pixels a side of a chunk keeps once its apron is taken off ([`Compositor::chunk_step`]).
 const MIN_CHUNK_STEP: u32 = 32;
 
-/// How far each chunk is drawn past its edges for `doc`: the reach of its visible Chromatic
-/// Aberration layers that shift anything (0 without, and in documents without colour channels,
-/// where the layer changes nothing).
+/// How far each chunk is drawn past its edges for `doc`: the reach of its visible Blur layers and
+/// Chromatic Aberration layers that shift anything (these change nothing in documents without
+/// colour channels, so there only the Blurs count).
 pub(crate) fn chunk_apron(doc: &Document) -> i32 {
-    if matches!(doc.mode, photocraft_color::ColorMode::Grayscale | photocraft_color::ColorMode::Bitmap | photocraft_color::ColorMode::Duotone) {
-        return 0;
-    }
-    photocraft_compose::adjust::chromatic::stack_reach(&doc.layers)
+    let colour = !matches!(doc.mode, photocraft_color::ColorMode::Grayscale | photocraft_color::ColorMode::Bitmap | photocraft_color::ColorMode::Duotone);
+    photocraft_compose::adjust::chromatic::stack_reach_of(&doc.layers, colour)
 }
 
 impl Compositor {
@@ -105,6 +103,7 @@ impl Compositor {
         // Cache metadata advances while recording. A failed encoder may never execute its
         // texture uploads or effect maps, so none of those cached pixels can be trusted.
         self.prefix.clear();
+        self.suffix.clear();
         self.residents.clear();
         self.fx.clear();
         self.patterns.clear();
@@ -183,14 +182,22 @@ impl Compositor {
         // Runs of plain layers drawn as one pass each (`fs_layerbatch`). The grouping is the same
         // for every render of this plan, so a layer's bits don't depend on the cache: renders
         // capture and resume only where a run starts.
-        let runs = batch_runs(&plan);
+        let mut runs = batch_runs(&plan);
         // Checkpoints hold chunk-sized backdrops of unpadded chunks: none while chunks are padded.
-        let checkpoint = if flush && apron == 0 {
+        let (checkpoint, suffix) = if flush && apron == 0 {
+            // The stack above shares the lower-stack allowance: zero switches both off.
+            let enabled = self.prefix.budget() > 0;
+            let suffix = self.suffix.prepare(doc, &plan, &plan.checkpoints, enabled);
+            // Hiding the edited layer removes its passes, which regroups the runs above it: end
+            // any run that would cross the cached boundary, so the executor can stop there.
+            if let Some(u) = suffix {
+                break_runs_at(&plan, &mut runs, u.at.pass_end);
+            }
             let starts = run_starts(&runs);
             let resumable: Vec<_> = plan.checkpoints.iter().filter(|c| starts.get(c.pass_end).copied().unwrap_or(false)).copied().collect();
-            self.prefix.prepare(doc, &resumable)
+            (self.prefix.prepare(doc, &resumable), suffix)
         } else {
-            None
+            (None, None)
         };
 
         // Effect maps of whole regions first (they may render group shapes through sub-plans);
@@ -234,9 +241,9 @@ impl Compositor {
             }
             let chunks: Vec<Rect> = grid_rects(part, step).into_iter().map(|c| c.inflate(apron)).collect();
             stats.chunks += chunks.len();
-            work += part.width() as u64 * part.height() as u64 * plan.passes.len() as u64;
+            work += chunks.iter().map(|c| c.width() as u64 * c.height() as u64).sum::<u64>() * plan.passes.iter().map(|p| u64::from(p.cost)).sum::<u64>();
             let mut batch = flush.then_some(&mut last_submit);
-            self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, apron, checkpoint, &mut stats, sink, &mut batch);
+            self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, apron, checkpoint, suffix, &mut stats, sink, &mut batch);
             // The device was lost in a submit inside the cell: issue no more work.
             if let Some(f) = self.fault() {
                 return Err(Unsupported(f.to_string()));
@@ -270,7 +277,9 @@ impl Compositor {
                     return Err(Unsupported(f.to_string()));
                 }
                 let mut batch = Some(&mut last_submit);
-                self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, apron, checkpoint, &mut stats, sink, &mut batch);
+                self.run_cell(
+                    device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, apron, checkpoint, suffix, &mut stats, sink, &mut batch,
+                );
                 if let Some(f) = self.fault() {
                     return Err(Unsupported(f.to_string()));
                 }
@@ -319,7 +328,10 @@ impl Compositor {
         let step = self.chunk.saturating_sub(grown);
         let pages = 2 * u32::try_from(super::cells::page_apron(apron)).unwrap_or(u32::MAX / 4);
         if step < MIN_CHUNK_STEP || self.page.saturating_add(pages) > self.device_max {
-            return Err(Unsupported(format!("Chromatic Aberration reaches {apron} px, too far for {}-px GPU chunks (composited on the CPU)", self.chunk)));
+            return Err(Unsupported(format!(
+                "Blur and Chromatic Aberration layers reach {apron} px, too far for {}-px GPU chunks (composited on the CPU)",
+                self.chunk
+            )));
         }
         Ok(step)
     }

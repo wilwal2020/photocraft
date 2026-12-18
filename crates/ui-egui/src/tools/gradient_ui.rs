@@ -752,10 +752,7 @@ pub fn editor_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
         EditorMode::Full | EditorMode::Presets => properties_panel::presets(app, ui),
     });
     // Photoshop's Gradient Editor is a dialog: OK or Cancel closes it, not a click outside.
-    if close
-        || !map
-            && shown.as_ref().map(|s| s.response.rect).is_some_and(|rect| clicked_outside(app, ctx, rect, id))
-    {
+    if close || !map && shown.as_ref().map(|s| s.response.rect).is_some_and(|rect| clicked_outside(app, ctx, rect, id)) {
         app.ui.panels.gradient_editor = false;
         app.gradient.editor_closed = Some(ctx.cumulative_pass_nr());
     }

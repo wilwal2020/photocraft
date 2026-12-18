@@ -227,5 +227,8 @@ mod form_reset_tests {
 }
 
 #[cfg(test)]
+#[path = "view_cmds/nano_banana_dialog_tests.rs"]
+mod nano_banana_dialog_tests;
+#[cfg(test)]
 #[path = "view_cmds/tests.rs"]
 mod tests;

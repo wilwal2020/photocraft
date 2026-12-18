@@ -3,11 +3,13 @@
 //! apart, and an open group's swatches tight under it. Shared by the Gradient picker (the options
 //! bar's swatch and the Properties panel's Presets swatch) and the Gradient Map's Gradient Editor.
 //!
-//! Groups and gradients can be selected, several with Ctrl or Shift held, then deleted or
-//! exported as a `.grd` (a right-click on one, or the host's buttons and menu). New Group (user
-//! request) makes a group, named in place, and moves the selected gradients into it; a right-click
-//! also renames a group or moves the selected gradients to another ([`apply`]). Gradients and
-//! groups drag to another place, and the arrow keys step through the gradients (user request).
+//! Groups and gradients can be selected, several with Ctrl (one more) or Shift (the run from the
+//! last one clicked) held, then deleted or exported as a `.grd` (a right-click on one, or the
+//! host's buttons and menu). New Group (user request) makes a group, named in place, and moves
+//! the selected gradients into it; a right-click also renames a group or moves the selected
+//! gradients to another ([`apply`]). Gradients and groups drag to another place (a group dropped
+//! anywhere on a group's row or gradients), and the arrow keys step through the gradients (user
+//! request).
 
 use egui::{Sense, Stroke, StrokeKind, vec2};
 use photocraft_engine::presets::Group;
@@ -47,6 +49,17 @@ impl Selection {
             None => list.push(item),
         }
     }
+}
+
+/// Where a Shift-click's run starts: the gradient or group last clicked without Shift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Anchor {
+    Group(String),
+    Preset(String, String),
+}
+
+fn anchor_key(salt: &str) -> egui::Id {
+    egui::Id::unique(("gradient-preset-anchor", salt))
 }
 
 fn selection_key(salt: &str) -> egui::Id {
@@ -100,6 +113,13 @@ struct DragGroup {
     group: String,
 }
 
+/// Gradients dropped on `resp`. Only when gradients are what is dragged: egui's
+/// `dnd_release_payload` takes the payload whatever its type, so asking for gradients threw away
+/// a dragged group before the list could place it (user report, 2026-12-08: groups didn't move).
+fn released_items(resp: &egui::Response) -> Option<std::sync::Arc<DragItems>> {
+    if egui::DragAndDrop::has_payload_of_type::<DragItems>(&resp.ctx) { resp.dnd_release_payload::<DragItems>() } else { None }
+}
+
 fn swatch_id(salt: &str, group: &str, name: &str) -> egui::Id {
     egui::Id::unique(("gradient-preset-swatch", salt, group, name))
 }
@@ -134,7 +154,9 @@ fn folder_key(salt: &str, gi: usize, name: &str) -> egui::Id {
 /// Draw `groups` (Foreground and Background resolved to `fg` and `bg`; `opaque` drops
 /// transparency, for a Gradient Map), with the selection outlined, or `current` when nothing is
 /// selected. A click on a gradient picks it and selects it alone; on a folder, opens or closes it
-/// and selects it alone. With Ctrl or Shift a click adds to the selection or takes away from it.
+/// and selects it alone. With Ctrl a click adds to the selection or takes away from it; with Shift
+/// it selects the run from the last one clicked (gradients across open groups, as drawn; with
+/// Ctrl too, added to the selection), as in Photoshop.
 /// A folder's open state is kept per `salt` and name; the first starts open.
 ///
 /// Gradients drag to another place or group (the selected ones together), and groups to
@@ -154,7 +176,12 @@ pub(crate) fn show(
     // Forget what is no longer in the library (deleted, renamed, another library loaded).
     sel.groups.retain(|g| groups.iter().any(|x| x.name == *g));
     sel.presets.retain(|(g, n)| groups.iter().any(|x| x.name == *g && x.items.iter().any(|i| i.name == *n)));
-    let adding = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+    // Ctrl adds or takes away one; Shift selects the run from the last one clicked (with Ctrl
+    // too, adds it), as in Photoshop.
+    let (command, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+    let mut anchor = ui.data(|d| d.get_temp::<Anchor>(anchor_key(salt)));
+    // A gradient Shift-clicked: its run is chosen once every gradient drawn is known.
+    let mut range_to: Option<(String, String)> = None;
     ui.spacing_mut().item_spacing = vec2(2.0, 1.0);
     let band = t.card.lerp_to_gamma(t.text, 0.05);
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -166,11 +193,14 @@ pub(crate) fn show(
     // The dragged gradient's look, for the copy under the pointer.
     let mut ghost: Option<Vec<(f32, [f32; 4])>> = None;
     let dragged = ours_items(egui::DragAndDrop::payload::<DragItems>(ui.ctx()));
+    // Each group drawn: (its row, the bottom of its open gradients), where a dragged group lands.
+    let mut blocks: Vec<(egui::Rect, f32)> = Vec::with_capacity(groups.len());
     for (gi, g) in groups.iter().enumerate() {
         let key = folder_key(salt, gi, &g.name);
         let open = ui.data_mut(|d| *d.get_persisted_mut_or(key, gi == 0));
         let chosen = sel.groups.contains(&g.name);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click_and_drag());
+        blocks.push((r, r.bottom()));
         let items_over = ours_items(resp.dnd_hover_payload::<DragItems>());
         let fill = if chosen || items_over.is_some() {
             t.accent_soft
@@ -183,29 +213,18 @@ pub(crate) fn show(
         if chosen || items_over.is_some() {
             ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
-        // Dragged: gradients dropped on a group go in at its end; a group goes above or below.
+        // Dragged: gradients dropped on a group go in at its end; a group goes above or below
+        // (where is decided once every group is drawn, see `group_drop`).
         if resp.drag_started() {
             egui::DragAndDrop::set_payload(ui.ctx(), DragGroup { salt: salt.to_string(), group: g.name.clone() });
         }
-        if let Some(p) = ours_items(resp.dnd_release_payload::<DragItems>()) {
+        if let Some(p) = ours_items(released_items(&resp)) {
             out.drop = Some((p.items.clone(), g.name.clone(), g.items.len()));
         }
-        let below = pointer.is_some_and(|p| p.y > r.center().y);
-        if let Some(p) = ours_group(resp.dnd_hover_payload::<DragGroup>())
-            && p.group != g.name
-        {
-            let y = if below { r.bottom() } else { r.top() };
-            mark(ui, egui::pos2(r.left(), y), egui::pos2(r.right(), y));
-        }
-        if let Some(p) = ours_group(resp.dnd_release_payload::<DragGroup>())
-            && p.group != g.name
-            && let Some(from) = groups.iter().position(|x| x.name == p.group)
-        {
-            let at = gi + usize::from(below);
-            out.move_group = Some((p.group.clone(), if from < at { at - 1 } else { at }));
-        }
         let left = r.left();
-        let icon = |x: f32, name: &str, size: f32, tint| crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + x, r.center().y), vec2(size, size)), name, size, tint);
+        let icon = |x: f32, name: &str, size: f32, tint| {
+            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + x, r.center().y), vec2(size, size)), name, size, tint)
+        };
         icon(10.0, if open { "chevron-down" } else { "chevron-right" }, 12.0, t.text_dim);
         icon(27.0, "folder", 14.0, t.text_dim);
         let editing = ui.data(|d| d.get_temp::<(String, String)>(renaming_key(salt))).filter(|(n, _)| *n == g.name);
@@ -232,13 +251,8 @@ pub(crate) fn show(
             ui.painter().text(egui::pos2(left + 40.0, r.center().y), egui::Align2::LEFT_CENTER, &g.name, egui::FontId::proportional(12.0), t.text);
         }
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, &g.name));
-        if resp.clicked() {
-            if adding {
-                Selection::toggle(&mut sel.groups, g.name.clone());
-            } else {
-                ui.data_mut(|d| d.insert_persisted(key, !open));
-                sel = Selection { groups: vec![g.name.clone()], presets: Vec::new() };
-            }
+        if resp.clicked() && click_group(&mut sel, &mut anchor, groups, gi, (command, shift)) {
+            ui.data_mut(|d| d.insert_persisted(key, !open));
         }
         if resp.secondary_clicked() && !chosen {
             sel = Selection { groups: vec![g.name.clone()], presets: Vec::new() };
@@ -276,8 +290,15 @@ pub(crate) fn show(
                 let resp = resp.on_hover_text(&item.name);
                 if resp.drag_started() {
                     // The selected gradients go together when this is one of them.
-                    let mut items: Vec<(String, String)> = if sel.presets.contains(&id) && sel.presets.len() > 1 { sel.presets.clone() } else { vec![id.clone()] };
-                    let order = |p: &(String, String)| groups.iter().enumerate().find_map(|(gj, x)| (x.name == p.0).then(|| (gj, x.items.iter().position(|i| i.name == p.1)))).unwrap_or((usize::MAX, None));
+                    let mut items: Vec<(String, String)> =
+                        if sel.presets.contains(&id) && sel.presets.len() > 1 { sel.presets.clone() } else { vec![id.clone()] };
+                    let order = |p: &(String, String)| {
+                        groups
+                            .iter()
+                            .enumerate()
+                            .find_map(|(gj, x)| (x.name == p.0).then(|| (gj, x.items.iter().position(|i| i.name == p.1))))
+                            .unwrap_or((usize::MAX, None))
+                    };
                     items.sort_by_key(order);
                     egui::DragAndDrop::set_payload(ui.ctx(), DragItems { salt: salt.to_string(), items });
                 }
@@ -287,13 +308,17 @@ pub(crate) fn show(
                     let x = if after { r.right() + 1.0 } else { r.left() - 1.0 };
                     mark(ui, egui::pos2(x, r.top()), egui::pos2(x, r.bottom()));
                 }
-                if let Some(p) = ours_items(resp.dnd_release_payload::<DragItems>()) {
+                if let Some(p) = ours_items(released_items(&resp)) {
                     out.drop = Some((p.items.clone(), g.name.clone(), ii + usize::from(after)));
                 }
                 if resp.clicked() {
-                    if adding {
+                    if shift {
+                        range_to = Some(id.clone());
+                    } else if command {
                         Selection::toggle(&mut sel.presets, id.clone());
+                        anchor = Some(Anchor::Preset(id.0.clone(), id.1.clone()));
                     } else {
+                        anchor = Some(Anchor::Preset(id.0.clone(), id.1.clone()));
                         out.picked = Some((gi, ii));
                         sel = Selection { groups: Vec::new(), presets: vec![id.clone()] };
                         resp.request_focus();
@@ -305,21 +330,37 @@ pub(crate) fn show(
                 resp.context_menu(|ui| menu(ui, groups, &sel, &mut out, salt));
             }
         });
+        if let Some(b) = blocks.last_mut() {
+            b.1 = ui.min_rect().bottom();
+        }
         ui.add_space(3.0);
+    }
+    if let Some(to) = range_to {
+        select_run(&mut sel, &mut anchor, groups, &swatches, current, &to, command);
+    }
+    // A group dragged over the list: a line where it would go, and it goes there when dropped.
+    if let Some(p) = ours_group(egui::DragAndDrop::payload::<DragGroup>(ui.ctx())) {
+        out.move_group = place_group(ui, groups, &blocks, &p.group, t.accent);
     }
     // What is being dragged follows the pointer.
     if let Some(pos) = ui.ctx().pointer_hover_pos() {
         let at = pos + vec2(10.0, 10.0);
         if let Some(stops) = ghost {
-            egui::Area::new(egui::Id::unique(("gradient-preset-ghost", salt))).order(egui::Order::Tooltip).fixed_pos(at).interactable(false).show(ui.ctx(), |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(SWATCH, SWATCH), Sense::hover());
-                crate::preset_panels::paint_gradient(ui, r, &stops);
-                selected_ring(ui.painter(), r, t.accent);
-            });
+            egui::Area::new(egui::Id::unique(("gradient-preset-ghost", salt))).order(egui::Order::Tooltip).fixed_pos(at).interactable(false).show(
+                ui.ctx(),
+                |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(SWATCH, SWATCH), Sense::hover());
+                    crate::preset_panels::paint_gradient(ui, r, &stops);
+                    selected_ring(ui.painter(), r, t.accent);
+                },
+            );
         } else if let Some(p) = ours_group(egui::DragAndDrop::payload::<DragGroup>(ui.ctx())) {
-            egui::Area::new(egui::Id::unique(("gradient-preset-ghost", salt))).order(egui::Order::Tooltip).fixed_pos(at).interactable(false).show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&p.group));
-            });
+            egui::Area::new(egui::Id::unique(("gradient-preset-ghost", salt))).order(egui::Order::Tooltip).fixed_pos(at).interactable(false).show(
+                ui.ctx(),
+                |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&p.group));
+                },
+            );
         }
     }
     // The arrow keys, with a gradient clicked (it keeps them, so they don't also nudge the layer).
@@ -327,19 +368,128 @@ pub(crate) fn show(
         let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(swatches[k].3, filter));
         use egui::Key;
-        let key = ui.input_mut(|i| [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].into_iter().find(|&key| i.consume_key(egui::Modifiers::NONE, key)));
+        let key = ui
+            .input_mut(|i| [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].into_iter().find(|&key| i.consume_key(egui::Modifiers::NONE, key)));
         if let Some(next) = key.and_then(|key| step(&swatches, k, key)) {
             let (gi, ii, r, wid) = swatches[next];
             if let Some(item) = groups.get(gi).and_then(|g| g.items.get(ii)) {
                 out.picked = Some((gi, ii));
                 sel = Selection { groups: Vec::new(), presets: vec![(groups[gi].name.clone(), item.name.clone())] };
+                anchor = Some(Anchor::Preset(groups[gi].name.clone(), item.name.clone()));
                 ui.memory_mut(|m| m.request_focus(wid));
                 ui.scroll_to_rect(r, None);
             }
         }
     }
     set_selection(ui.ctx(), salt, sel);
+    if let Some(a) = anchor {
+        ui.data_mut(|d| d.insert_temp(anchor_key(salt), a));
+    }
     out
+}
+
+/// A click on group `gi`'s row (`mods`: Ctrl, Shift): Shift after a group was clicked selects
+/// the groups from it to this one (with Ctrl, adds them); Ctrl or Shift alone adds or takes away
+/// this one; a plain click selects it alone. True when the folder opens or closes (a plain click).
+fn click_group(sel: &mut Selection, anchor: &mut Option<Anchor>, groups: &[Group<GradientPreset>], gi: usize, (command, shift): (bool, bool)) -> bool {
+    let Some(name) = groups.get(gi).map(|g| g.name.clone()) else { return false };
+    let from = match (&*anchor, shift) {
+        (Some(Anchor::Group(a)), true) => groups.iter().position(|x| x.name == *a),
+        _ => None,
+    };
+    if let Some(from) = from {
+        let run = groups.iter().skip(from.min(gi)).take(from.abs_diff(gi) + 1).map(|x| x.name.clone());
+        if command {
+            for n in run {
+                if !sel.groups.contains(&n) {
+                    sel.groups.push(n);
+                }
+            }
+        } else {
+            *sel = Selection { groups: run.collect(), presets: Vec::new() };
+        }
+        return false;
+    }
+    *anchor = Some(Anchor::Group(name.clone()));
+    if command || shift {
+        Selection::toggle(&mut sel.groups, name);
+        false
+    } else {
+        *sel = Selection { groups: vec![name], presets: Vec::new() };
+        true
+    }
+}
+
+/// A Shift-click on gradient `to`: select the run from the anchor (else the first selected
+/// gradient, the one in use, `to` itself) to it, among the gradients drawn (`swatches`, in
+/// order), replacing the selection or, with Ctrl (`add`), adding to it.
+fn select_run(
+    sel: &mut Selection,
+    anchor: &mut Option<Anchor>,
+    groups: &[Group<GradientPreset>],
+    swatches: &[(usize, usize, egui::Rect, egui::Id)],
+    current: Option<&str>,
+    to: &(String, String),
+    add: bool,
+) {
+    let drawn: Vec<(String, String)> =
+        swatches.iter().filter_map(|&(gi, ii, _, _)| groups.get(gi).and_then(|g| g.items.get(ii).map(|i| (g.name.clone(), i.name.clone())))).collect();
+    let at = |p: &(String, String)| drawn.iter().position(|x| x == p);
+    let from = match &*anchor {
+        Some(Anchor::Preset(g, n)) => at(&(g.clone(), n.clone())),
+        _ => None,
+    }
+    .or_else(|| sel.presets.first().and_then(at))
+    .or_else(|| current.and_then(|c| drawn.iter().position(|x| x.1 == c)))
+    .or_else(|| at(to));
+    let (Some(from), Some(end)) = (from, at(to)) else { return };
+    if let Some((g, n)) = drawn.get(from) {
+        *anchor = Some(Anchor::Preset(g.clone(), n.clone()));
+    }
+    let run = drawn.iter().skip(from.min(end)).take(from.abs_diff(end) + 1).cloned();
+    if add {
+        for p in run {
+            if !sel.presets.contains(&p) {
+                sel.presets.push(p);
+            }
+        }
+    } else {
+        *sel = Selection { groups: Vec::new(), presets: run.collect() };
+    }
+}
+
+/// Group `dragged` over the list (`blocks`: each group's row and the bottom of its gradients):
+/// the line where it would go, and on release the move, as (it, its index once taken out).
+fn place_group(ui: &egui::Ui, groups: &[Group<GradientPreset>], blocks: &[(egui::Rect, f32)], dragged: &str, accent: egui::Color32) -> Option<(String, usize)> {
+    let pos = ui.input(|i| i.pointer.interact_pos())?;
+    let from = groups.iter().position(|x| x.name == dragged)?;
+    let area = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), ui.clip_rect().y_range());
+    let at = group_drop(blocks, pos.y);
+    if !area.contains(pos) || at == from || at == from + 1 {
+        return None;
+    }
+    let y = blocks.get(at).map_or_else(|| blocks.last().map_or(area.top(), |b| b.1 + 1.0), |b| b.0.top());
+    ui.painter().line_segment([egui::pos2(area.left(), y), egui::pos2(area.right(), y)], Stroke::new(2.0, accent));
+    if !ui.input(|i| i.pointer.any_released()) {
+        return None;
+    }
+    egui::DragAndDrop::clear_payload(ui.ctx());
+    Some((dragged.to_string(), if from < at { at - 1 } else { at }))
+}
+
+/// Where among the groups one dragged to height `y` goes, counting them as drawn (`blocks`: each
+/// one's row and the bottom of its open gradients): before a group over the top half of its row,
+/// after it lower down in its row or among its gradients, after the last one under the list.
+fn group_drop(blocks: &[(egui::Rect, f32)], y: f32) -> usize {
+    for (i, (row, bottom)) in blocks.iter().enumerate() {
+        if y < row.center().y {
+            return i;
+        }
+        if y <= *bottom {
+            return i + 1;
+        }
+    }
+    blocks.len()
 }
 
 /// The gradient an arrow key goes to from `swatches[k]`: Left and Right the one before and
@@ -454,7 +604,8 @@ pub(crate) fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, salt: &str, li
     if let Some((items, to, index)) = &list.drop {
         // Those dropped from before the spot in the same group don't count; each goes to the
         // group's end, in order, then from there to its place.
-        let target: Vec<String> = app.session.presets.gradients.iter().find(|g| g.name == *to).map(|g| g.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
+        let target: Vec<String> =
+            app.session.presets.gradients.iter().find(|g| g.name == *to).map(|g| g.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
         let ahead = items.iter().filter(|(g, n)| g == to && target.iter().position(|x| x == n).is_some_and(|i| i < *index)).count();
         let at = index.saturating_sub(ahead);
         let all_moved = items.iter().all(|(g, n)| report(app, json!({"action": "move", "preset": n, "group": g, "to": to})).is_some());

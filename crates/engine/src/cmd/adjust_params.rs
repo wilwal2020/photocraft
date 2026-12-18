@@ -43,6 +43,7 @@ pub(super) fn new_adjustment(s: &mut Session, adj: Adjustment, p: &Value, cmd: &
         mask_new_layer(doc, &mut l, p, cmd, true)?;
         let id = crate::layer_place::insert_new(doc, *active, l, crate::layer_place::Place::Auto);
         crate::clip_group::settle(doc, &[id], &Default::default(), clip);
+        crate::greys_cmds::complete_mask(doc, id, false)?;
         *active = Some(id);
         Ok(id)
     })?;
@@ -200,6 +201,8 @@ pub fn adjustment_kind(a: &Adjustment) -> &'static str {
         Adjustment::Shading(_) => "shading",
         Adjustment::Lighting(_) => "lighting",
         Adjustment::ChromaticAberration(_) => "chromaticAberration",
+        Adjustment::Blur(_) => "blur",
+        Adjustment::CleanGreys(_) => "cleanGreys",
         Adjustment::Unsupported { .. } => "unsupported",
         _ => "invert",
     }

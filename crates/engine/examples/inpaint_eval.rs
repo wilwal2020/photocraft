@@ -9,7 +9,9 @@
 //! Each `x,y,w,h` is an elliptical hole (`--rect`: a rectangle, as a painted-over caption). Variants: `plain` (no refinement, no correction), `lama`
 //! (the Remove tool's LaMa fill), `no-detail` (that without its texture pass), `lama-high` (its
 //! Quality: High, 1024 crops)
-//! and, with `--diffusion`, the diffusion model.
+//! and, with `--manga`, Manga LaMa as `manga` and `manga-high`; with `--osor`, OSOR. OSOR is
+//! shown what is in the hole (it removes the object it sees), here the original itself, so its
+//! error against the original says little: judge it by the crops, on holes over real objects.
 
 use photocraft_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
 use photocraft_geom::Rect;
@@ -18,7 +20,8 @@ use photocraft_raster::Interrupt;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let diffusion = args.iter().any(|a| a == "--diffusion");
+    let osor = args.iter().any(|a| a == "--osor");
+    let manga = args.iter().any(|a| a == "--manga");
     let rect = args.iter().any(|a| a == "--rect");
     let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let (Some(path), Some(out_dir)) = (args.first(), args.get(1)) else {
@@ -60,30 +63,18 @@ fn main() {
         let req =
             Request { canvas, window, hole: &hole, pixels: &pixels, ch: 3, colours: Colours::Rgb, alpha: None, linear: false, transparent_unknown: false };
         let mut variants: Vec<(&str, Vec<f32>, f64, usize)> = Vec::new();
-        let mut run = |name: &'static str, opts: Options, diff: bool| {
+        let mut run = |name: &'static str, opts: Options, by_osor: bool, variant: photocraft_ml::lama::Variant| {
             let t = std::time::Instant::now();
             let mut runs = 0;
-            let out = if diff {
-                photocraft_ml::diffusion::fill(
-                    &req,
-                    &mut |r| read(r),
-                    // `PHOTOCRAFT_EVAL_LAMA_START`, `PHOTOCRAFT_EVAL_GUIDED`: those settings.
-                    &photocraft_ml::diffusion::Settings {
-                        prompt: std::env::var("PHOTOCRAFT_EVAL_PROMPT").unwrap_or_default(),
-                        lama_start: std::env::var("PHOTOCRAFT_EVAL_LAMA_START").ok().and_then(|v| v.parse().ok()),
-                        guided_steps: std::env::var("PHOTOCRAFT_EVAL_GUIDED").ok().and_then(|v| v.parse().ok()),
-                        ..Default::default()
-                    },
-                    &Interrupt::NONE,
-                )
-                .map(|(o, _)| o)
+            let out = if by_osor {
+                photocraft_ml::osor::fill(&req, &mut |r| read(r), &Interrupt::NONE).map(|(o, _)| o)
             } else {
                 photocraft_ml::inpaint::fill_with(
                     &req,
                     &mut |r| read(r),
                     &mut |a, m, _| {
                         runs += 1;
-                        photocraft_ml::lama::inpaint(a, m).map(|(o, _)| o)
+                        photocraft_ml::lama::inpaint_with(variant, a, m).map(|(o, _)| o)
                     },
                     &Interrupt::NONE,
                     &opts,
@@ -94,15 +85,20 @@ fn main() {
                 Err(e) => eprintln!("{name}: {e}"),
             }
         };
-        // `PHOTOCRAFT_EVAL_ONLY_DIFFUSION`: no LaMa (its GPU session stays unloaded).
-        if std::env::var_os("PHOTOCRAFT_EVAL_ONLY_DIFFUSION").is_none() {
-            run("plain", Options { refine: false, correct: false, detail: false, ..LAMA }, false);
-            run("no-detail", Options { detail: false, ..LAMA }, false);
-            run("lama", LAMA, false);
-            run("lama-high", LAMA_QUALITY, false);
+        // `PHOTOCRAFT_EVAL_ONLY_OSOR`: no LaMa.
+        if std::env::var_os("PHOTOCRAFT_EVAL_ONLY_OSOR").is_none() {
+            use photocraft_ml::lama::Variant::{Big, Manga};
+            run("plain", Options { refine: false, correct: false, detail: false, ..LAMA }, false, Big);
+            run("no-detail", Options { detail: false, ..LAMA }, false, Big);
+            run("lama", LAMA, false, Big);
+            run("lama-high", LAMA_QUALITY, false, Big);
+            if manga {
+                run("manga", LAMA, false, Manga);
+                run("manga-high", LAMA_QUALITY, false, Manga);
+            }
         }
-        if diffusion {
-            run("diffusion", LAMA, true);
+        if osor {
+            run("osor", LAMA, true, photocraft_ml::lama::Variant::Big);
         }
         // Metrics over the hole.
         let lum = |p: &[f32]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];

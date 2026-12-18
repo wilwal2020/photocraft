@@ -2950,14 +2950,14 @@ fn remove_model_and_prompt_are_checked() {
         assert!(s.execute("paint.remove", p(json!({"model": bad_model}))).is_err());
     }
     // Off ignores the model: the patch fill runs whatever it is.
-    let r = s.execute("paint.remove", p(json!({"model": "diffusion", "prompt": "x".repeat(10_000)}))).unwrap();
+    let r = s.execute("paint.remove", p(json!({"model": "osor", "prompt": "x".repeat(10_000)}))).unwrap();
     assert_eq!(r["fill"], "patch", "{r}");
     // On with a model that isn't installed fails before the job, saying why.
     if std::env::var_os("PHOTOCRAFT_MODEL_DIR").is_none() {
-        let e = s.execute("paint.remove", p(json!({"model": "diffusion", "generative": "on"}))).unwrap_err().to_string();
-        assert!(e.contains("Generative AI is on") && e.contains("isn't installed"), "{e}");
+        let e = s.execute("paint.remove", p(json!({"model": "osor", "generative": "on"}))).unwrap_err().to_string();
+        assert!(e.contains("Generative AI is on") && (e.contains("isn't installed") || e.contains("GPU only")), "{e}");
         // Auto falls back to the patch fill, no error.
-        let r = s.execute("paint.remove", p(json!({"model": "diffusion", "generative": "auto"}))).unwrap();
+        let r = s.execute("paint.remove", p(json!({"model": "osor", "generative": "auto"}))).unwrap();
         assert_eq!(r["fill"], "patch", "{r}");
     }
 }
@@ -2988,14 +2988,16 @@ fn generative_fill_needs_a_selection_and_a_model_and_never_panics() {
 }
 
 #[test]
-fn a_fill_without_a_prompt_starts_from_lama_and_a_prompt_from_noise() {
-    // SDXL inpainting from noise drew soft grey mush where a manga page's title was removed.
-    let removal = remove::diffusion_settings(&json!({}));
-    assert!(removal.lama_start.is_some() && removal.guided_steps.is_some());
-    assert_eq!(remove::diffusion_settings(&json!({"prompt": "  "})).lama_start, removal.lama_start);
-    let asked = remove::diffusion_settings(&json!({"prompt": "a cat"}));
-    assert_eq!((asked.lama_start, asked.guided_steps), (None, None));
-    assert_eq!(asked.prompt, "a cat");
+fn the_removed_diffusion_model_is_read_as_osor_and_prompts_are_bounded() {
+    // Saved tool options and recorded actions still say "diffusion" (replaced by OSOR, 2026-12-08).
+    for name in ["osor", "diffusion"] {
+        assert_eq!(remove::AiModel::parse(&json!({"model": name}), "t").unwrap(), remove::AiModel::Osor);
+    }
+    assert_eq!(remove::AiModel::parse(&json!({}), "t").unwrap(), remove::AiModel::Lama);
+    assert!(remove::AiModel::parse(&json!({"model": "sdxl"}), "t").unwrap_err().to_string().contains("\"osor\""));
+    assert_eq!(remove::prompt(&json!({"prompt": "a cat"})), "a cat");
+    assert_eq!(remove::prompt(&json!({"prompt": "é".repeat(10_000)})).chars().count(), photocraft_ml::PROMPT_MAX_CHARS);
+    assert_eq!(remove::prompt(&json!({"prompt": 5})), "");
 }
 
 #[test]
@@ -3055,6 +3057,9 @@ fn nano_banana_without_a_key_says_so_or_uses_lama() {
         remove::nano_options(&json!({"mark": "mask", "area": "page"}), "paint.remove").unwrap(),
         Options { mark: Mark::Mask, area: Area::Page, ..Options::default() }
     );
+    let v3 = remove::nano_options(&json!({"model": "nanoBanana3"}), "paint.remove").unwrap();
+    assert_eq!((v3.version, v3.mark), (photocraft_ml::gemini::Version::V3, Mark::Mask), "Nano Banana 3 gets a real mask by default");
+    assert_eq!(remove::AiModel::parse(&json!({"model": "nanoBanana3"}), "paint.remove").unwrap(), remove::AiModel::NanoBanana);
     assert!(remove::nano_options(&json!({"mark": "red"}), "paint.remove").is_err());
     assert!(remove::nano_options(&json!({"area": 3}), "paint.remove").is_err());
     // Only meaningful where no key is set (this machine's credential store or GEMINI_API_KEY).
@@ -3386,4 +3391,34 @@ fn remove_uses_a_hard_round_brush_whatever_the_brush_and_matches_its_tint() {
         let y = win.y0 + (i / w) as i32;
         assert!(!*h || (28..=52).contains(&y), "row {y} is past the brush");
     }
+}
+
+/// A new object needs Nano Banana 3 and its mask; only what changed is shown by itself for a
+/// Nano Banana edit of (nearly) the whole page, and can be asked for or turned off, but not for
+/// the local models (user requests, 2026-12-09). Checked before the model's key or files.
+#[test]
+fn generative_fills_object_and_only_changed_options_are_checked() {
+    let mut s = square_session(8, "rgb");
+    s.execute("select.rect", json!({"x": 30, "y": 20, "width": 30, "height": 20})).unwrap();
+    for (p, says) in [
+        (json!({"model": "nanoBanana", "prompt": "a crate", "object": true}), "needs Nano Banana 3"),
+        (json!({"model": "nanoBanana3", "prompt": "a crate", "object": true, "mark": "paint"}), "mask"),
+        (json!({"model": "nanoBanana3", "prompt": "a crate", "object": "yes"}), "true or false"),
+        (json!({"model": "lama", "onlyChanged": true}), "for Nano Banana"),
+    ] {
+        let e = s.execute("edit.generativeFill", p.clone()).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    let only = |s: &Session, p: Value| generative_fill::only_changed(s, &p);
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x"})), Some(false), "a part of the page");
+    s.execute("select.all", json!({})).unwrap();
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x"})), Some(true), "the whole page");
+    assert_eq!(only(&s, json!({"model": "nanoBanana", "prompt": "x", "onlyChanged": false})), Some(false));
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x", "object": true})), Some(false));
+    assert_eq!(only(&s, json!({"model": "lama"})), Some(false));
+    assert_eq!(only(&s, json!({"model": "lama", "onlyChanged": "auto"})), Some(false));
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x", "onlyChanged": "never"})), Some(false));
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x", "onlyChanged": "maybe"})), None);
+    s.execute("select.rect", json!({"x": 30, "y": 20, "width": 30, "height": 20})).unwrap();
+    assert_eq!(only(&s, json!({"model": "nanoBanana3", "prompt": "x", "onlyChanged": "always"})), Some(true));
 }

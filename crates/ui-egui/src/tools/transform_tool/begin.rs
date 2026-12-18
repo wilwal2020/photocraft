@@ -71,6 +71,28 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     } else if let Some(l) = pd.layer_mut(id) {
         l.visible = false;
     }
+    // A fill layer's mask that moves what it hides (user request, 2026-12-12, as in Photoshop: an
+    // all-black mask, or colour round a black part): the layer stays shown, white where the box
+    // lifted the mask from, and the canvas shows the document with the mask moved (exact.rs), so
+    // what the box uncovers shows the fill.
+    let hidden = if frame_only || lifted.is_some() {
+        None
+    } else {
+        match photocraft_engine::transform_cmds::hidden_mask_moved(&doc, layer).map_err(|e| e.to_string())? {
+            Some(m) => {
+                let mut sel = photocraft_raster::Surface::new(photocraft_color::PixelFormat::GRAY8);
+                sel.fill_rect(b, &[1.0]);
+                photocraft_engine::transform_cmds::split_gray_selected(&m, &sel).map_err(|e| e.to_string())?
+            }
+            None => None,
+        }
+    };
+    if let (Some((_, rest)), Some(l)) = (&hidden, pd.layer_mut(id)) {
+        l.visible = true;
+        if let Some(m) = l.mask.as_mut() {
+            m.surface = rest.clone();
+        }
+    }
     // egui reports the renderer's limit in the app; offscreen harnesses only through the device.
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
     // The layers covering the moving pixels draw over them instead of under them.
@@ -92,6 +114,15 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
                 r.union(&b)
             })
         });
+    // A Solid Color layer moving whole moves only its linked mask: the canvas shows the document
+    // with the mask moved (exact.rs), as for a blending layer, not the colour drawn over the
+    // document with the layers above hidden and drawn again (user report: everything turned the
+    // fill's colour, and layers above, in Multiply or clipped, went missing while the box moved).
+    let fill_mask = if frame_only || lifted.is_some() || hidden.is_some() {
+        None
+    } else {
+        photocraft_engine::transform_cmds::solid_fill_mask_to_move(&doc, layer).map_err(|e| e.to_string())?
+    };
     // A style is drawn again from the pixels as the box moves them, so they are read without it.
     // Not for the selected part of a layer: its style belongs to that part and the rest together.
     let styled = lifted.is_none() && photocraft_compose::effects::has_effects(layer);
@@ -119,6 +150,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     let doc_id = doc.id;
     let finish_ctx = ctx.clone();
     let selected = selected_now(app);
+    let hidden_shown = hidden.is_some();
     let finish = move |app: &mut PhotocraftApp, prepared: Prepared| -> Result<(), String> {
         let ctx = &finish_ctx;
         // The document is locked while preparing; still, never open a box on another state (or
@@ -132,7 +164,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         }
         let Prepared { plan, above, image: (image, uv) } = prepared;
         let above = Above::from_plan(ctx, format!("transform-{session}-above"), max_side, plan, above);
-        app.transform_area = area.map(|area| super::OpenArea { doc: doc.id, key: super::preview_key(session), revision, area });
+        app.transform_area = area.map(|area| super::OpenArea { doc: doc.id, key: super::preview_key(session), revision, area, exact: None });
         let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
         app.transform_preview = Some(TransformPreview {
             session,
@@ -141,7 +173,7 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
             opacity,
             above: (!frame_only).then_some(above),
             styled: (styled && !frame_only).then(|| crate::transform_fx::StyledPreview::new(format!("transform-{session}-styled"))),
-            follow: Some(Follow { revision, hidden: if whole && !frame_only { vec![id] } else { Vec::new() }, selected: selected_now(app) }),
+            follow: Some(Follow { revision, hidden: if whole && !frame_only && !hidden_shown { vec![id] } else { Vec::new() }, selected: selected_now(app) }),
             committing: None,
             other_texels: None,
             gesture: None,
@@ -155,7 +187,10 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
             path: None,
             content_aware: None,
             several: None,
-            exact: exact.map(|(lifted, rest)| super::exact::ExactMask::pixels(id, lifted, rest)),
+            exact: hidden
+                .map(|(lifted, rest)| super::exact::ExactMask::layer_mask(id, lifted, rest))
+                .or_else(|| fill_mask.map(|m| super::exact::ExactMask::fill_mask(id, m)))
+                .or_else(|| exact.map(|(lifted, rest)| super::exact::ExactMask::pixels(id, lifted, rest))),
         });
         app.ui.transform = Some(TransformSession {
             session,
@@ -646,13 +681,10 @@ fn begin_lone(
     // A Solid Color layer's own mask (user report: its grey preview was drawn over everything,
     // instead of showing what the mask shows): the moving part shows as the layer does, its colour
     // where the mask reveals, at its opacity, with the layers over it drawn over it.
-    let solid = matches!(target.as_str(), Some("mask" | "secondMask"))
-        .then(|| doc.layer(LayerId(layer)))
-        .flatten()
-        .and_then(|l| match &l.content {
-            LayerContent::Fill(photocraft_doc::Fill::Solid(c)) => Some((c.to_rgb(), l.opacity * l.fill_opacity)),
-            _ => None,
-        });
+    let solid = matches!(target.as_str(), Some("mask" | "secondMask")).then(|| doc.layer(LayerId(layer))).flatten().and_then(|l| match &l.content {
+        LayerContent::Fill(photocraft_doc::Fill::Solid(c)) => Some((c.to_rgb(), l.opacity * l.fill_opacity)),
+        _ => None,
+    });
     let (opacity, above) = match solid {
         Some((rgb, opacity)) => {
             let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);

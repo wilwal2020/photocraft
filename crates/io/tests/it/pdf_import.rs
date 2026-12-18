@@ -142,25 +142,40 @@ fn imports_every_page_as_an_artboard_with_its_print_size() {
                 assert!(pixel[0][2] > 120 && pixel[0][0] < 120, "page 1 should be blue inside the rectangle, got {:?}", pixel[0]);
                 let mut background = [[0u8; 4]; 1];
                 surface.read_rgba8_into(Rect::from_xywh(artboard.x0 + 2, 2, 1, 1), &mut background);
-                assert!(background[0][0] > 240 && background[0][1] > 240 && background[0][2] > 240, "page background should be white, got {:?}", background[0]);
+                assert_eq!(background[0][3], 0, "what the page doesn't paint is transparent, got {:?}", background[0]);
+                assert_eq!(pixel[0][3], 255, "what it paints is opaque");
+                let board = group.artboard.as_ref().map(|a| a.background);
+                assert!(matches!(board, Some(photocraft_doc::ArtboardBackground::Transparent)), "the artboard doesn't paint behind it: {board:?}");
             }
         }
     }
 }
 
-/// A page over the renderer's side limit lowers the effective DPI instead of failing.
+/// A page over the renderer's 8192 px side limit is drawn in tiles at the resolution asked for
+/// (user report 2026-12-12: a 700 mm print sheet is 8268 px wide at 300 dpi).
 #[test]
-fn huge_pages_lower_the_effective_dpi_within_the_renderer_bounds() {
-    // 3000 pt at 300 dpi would be 12500 px wide, over craft-pdf's 8192 px side limit.
-    let pdf = one_page_pdf(3000.0, 100.0);
+fn pages_past_the_renderer_bounds_keep_their_resolution() {
+    let pdf = one_page_pdf(1984.25, 100.0);
+    let options = ImportOptions { pdf_dpi: 300.0, ..Default::default() };
+    let result = import_with_options_and_interrupt("sheet.pdf", &pdf, &options, &Interrupt::NONE).expect("PDF import");
+    assert!(result.warnings.is_empty(), "warnings: {:?}", result.warnings);
+    assert_eq!(result.document.resolution_dpi, 300.0);
+    assert_eq!(first_artboard(&result.document).width(), 8268);
+}
+
+/// A page over the importer's side limit lowers the effective DPI instead of failing.
+#[test]
+fn huge_pages_lower_the_effective_dpi_within_the_import_bounds() {
+    // 10000 pt at 300 dpi would be 41667 px wide, over the importer's 30000 px side limit.
+    let pdf = one_page_pdf(10000.0, 100.0);
     let options = ImportOptions { pdf_dpi: 300.0, ..Default::default() };
     let result = import_with_options_and_interrupt("wide.pdf", &pdf, &options, &Interrupt::NONE).expect("PDF import");
     assert!(result.warnings.iter().any(|warning| warning.contains("rendered at")), "warnings: {:?}", result.warnings);
     let artboard = first_artboard(&result.document);
-    assert!(artboard.width() <= 8192, "width {} is over the renderer's side limit", artboard.width());
+    assert!(artboard.width() <= 30_000, "width {} is over the importer's side limit", artboard.width());
     assert!(result.document.resolution_dpi < 300.0, "the effective DPI should be lowered");
     let print_width = f64::from(artboard.width()) * 72.0 / f64::from(result.document.resolution_dpi);
-    assert!((print_width - 3000.0).abs() < 1.0, "print width {print_width:.1} pt should stay 3000 pt");
+    assert!((print_width - 10000.0).abs() < 1.0, "print width {print_width:.1} pt should stay 10000 pt");
 }
 
 /// Cancelling at the public boundary or between pages returns Cancelled, never a document.
@@ -193,4 +208,111 @@ fn cancelling_before_and_between_pages_is_reported() {
         Err(IoError::Cancelled) => {}
         other => panic!("cancelling after the first page returned {:?}", other.map(|_| ())),
     }
+}
+
+/// A PDF with one 100 x 100 point page for each of `pages`: its content and resources. `intent`
+/// adds an output intent with that ICC profile.
+fn color_pdf(pages: &[(&str, lopdf::Dictionary)], intent: Option<Vec<u8>>) -> Vec<u8> {
+    let mut pdf = PdfDocument::with_version("1.6");
+    let pages_id = pdf.new_object_id();
+    let mut kids = Vec::new();
+    for (content, extra) in pages {
+        let content_id = pdf.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+        let mut page = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! {},
+        };
+        page.extend(extra);
+        kids.push(Object::Reference(pdf.add_object(page)));
+    }
+    let count = kids.len() as i64;
+    pdf.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count }));
+    let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages_id };
+    if let Some(icc) = intent {
+        let profile = pdf.add_object(Stream::new(dictionary! { "N" => 4 }, icc));
+        catalog.set(
+            "OutputIntents",
+            vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFX",
+                "OutputConditionIdentifier" => Object::string_literal("test"),
+                "DestOutputProfile" => profile,
+            })],
+        );
+    }
+    let catalog = pdf.add_object(catalog);
+    pdf.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).expect("writing the colour PDF");
+    bytes
+}
+
+fn import_72(bytes: &[u8]) -> photocraft_doc::Document {
+    let opts = ImportOptions { pdf_dpi: 72.0, ..Default::default() };
+    import_with_options_and_interrupt("c.pdf", bytes, &opts, &Interrupt::NONE).expect("imports").document
+}
+
+/// Page `page`'s pixel at (`x`, `y`) from its top left, as stored.
+fn stored(document: &photocraft_doc::Document, page: usize, x: i32, y: i32) -> Vec<f32> {
+    let LayerContent::Group(group) = &document.layers[page].content else { panic!("no artboard") };
+    let at = group.artboard.as_ref().unwrap().rect;
+    group.children[0].surface().unwrap().read_region(Rect::from_xywh(at.x0 + x, at.y0 + y, 1, 1))
+}
+
+fn near(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.5 / 255.0)
+}
+
+#[test]
+fn cmyk_pages_open_as_cmyk_with_their_own_inks() {
+    // Two fills, the second half see-through over nothing, and a spot colour with a CMYK recipe.
+    let resources = dictionary! { "Resources" => dictionary! {
+        "ExtGState" => dictionary! { "Half" => dictionary! { "ca" => 0.5 } },
+        "ColorSpace" => dictionary! { "Spot" => vec![
+            "Separation".into(), "Deep Red".into(), "DeviceCMYK".into(),
+            Object::Dictionary(dictionary! {
+                "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
+                "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+                "C1" => vec![0.1.into(), 1.into(), 0.8.into(), 0.2.into()],
+            }),
+        ] },
+    } };
+    let content = "0.2 0.4 0.6 0.8 k 0 50 50 50 re f /Spot cs 1 scn 50 0 50 50 re f /Half gs 1 0 0 0.4 k 50 50 50 50 re f";
+    let doc = import_72(&color_pdf(&[(content, resources)], None));
+    assert_eq!(doc.mode, photocraft_color::ColorMode::Cmyk);
+    assert!(doc.icc_profile.is_none(), "the file names no profile");
+    assert!(near(&stored(&doc, 0, 25, 25), &[0.2, 0.4, 0.6, 0.8, 1.0]), "{:?}", stored(&doc, 0, 25, 25));
+    assert!(near(&stored(&doc, 0, 75, 75), &[0.1, 1.0, 0.8, 0.2, 1.0]), "{:?}", stored(&doc, 0, 75, 75));
+    let half = stored(&doc, 0, 75, 25);
+    assert!(half.iter().zip([1.0, 0.0, 0.0, 0.4, 0.5]).all(|(a, b)| (a - b).abs() < 3.0 / 255.0), "{half:?}");
+    assert_eq!(stored(&doc, 0, 25, 75), [0.0; 5], "what isn't painted is transparent");
+}
+
+#[test]
+fn the_files_own_cmyk_profile_is_kept() {
+    let icc = photocraft_cms::Builtin::CoatedCmyk.profile().to_bytes();
+    let doc = import_72(&color_pdf(&[("0 1 0 0 k 0 0 100 100 re f", dictionary! {})], Some(icc.to_vec())));
+    assert_eq!(doc.mode, photocraft_color::ColorMode::Cmyk);
+    assert_eq!(doc.icc_profile.as_ref().map(|p| p.as_slice()), Some(icc.as_slice()));
+}
+
+#[test]
+fn rgb_and_mixed_pdfs_choose_one_mode() {
+    use photocraft_color::ColorMode::{Cmyk, Rgb};
+    let cmyk = ("0 1 0 0 k 0 0 100 100 re f", dictionary! {});
+    let rgb = ("1 0 0 rg 0 0 100 100 re f", dictionary! {});
+    let both = "0 1 0 0 k 0 0 50 100 re f 1 0 0 rg 50 0 50 100 re f";
+    let blended = dictionary! { "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceCMYK" } };
+    assert_eq!(import_72(&color_pdf(std::slice::from_ref(&rgb), None)).mode, Rgb);
+    assert_eq!(import_72(&color_pdf(&[cmyk.clone(), rgb], None)).mode, Rgb, "one RGB page");
+    assert_eq!(import_72(&color_pdf(&[cmyk.clone(), cmyk], None)).mode, Cmyk);
+    assert_eq!(import_72(&color_pdf(&[(both, dictionary! {})], None)).mode, Rgb);
+    let doc = import_72(&color_pdf(&[(both, blended)], None));
+    assert_eq!(doc.mode, Cmyk, "its page is blended in CMYK");
+    assert!(near(&stored(&doc, 0, 25, 50), &[0.0, 1.0, 0.0, 0.0, 1.0]));
+    let red = stored(&doc, 0, 75, 50);
+    assert!(red[0] < 0.1 && red[1] > 0.8 && red[2] > 0.8 && red[4] == 1.0, "RGB red in inks: {red:?}");
 }

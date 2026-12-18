@@ -102,3 +102,36 @@ fn without_a_restart_service_the_window_stops_drawing_but_nothing_crashes() {
     assert_eq!(*r.recovered.lock().unwrap(), ["edited"], "the unsaved work is still saved");
     assert_eq!(*r.quits.lock().unwrap(), 0, "no restart to hand over to: the window stays");
 }
+
+/// A panic in GPU work on a device that still works: unsaved work goes to crash recovery once,
+/// and the window stays open on the CPU canvas, with no restart.
+#[test]
+fn a_panic_in_gpu_work_saves_for_recovery_and_keeps_the_window() {
+    let _gpu = photocraft_testkit::gpu_lock();
+    let rs = std::panic::catch_unwind(|| egui_kittest::wgpu::create_render_state(crate::gpu_canvas::wgpu_setup(), Default::default()));
+    let Ok(rs) = rs else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    for recovery_fails in [false, true] {
+        let mut r = rig(recovery_fails, true);
+        r.app.set_wgpu(rs.clone());
+        let ctx = egui::Context::default();
+        let health = r.app.gpu_health().unwrap();
+        // The text names a loss; the device, which answers, decides.
+        let ran = health.guard(Some(&rs.device), || -> u32 { std::panic::panic_any("Parent device is lost".to_string()) });
+        assert_eq!(ran, None);
+        for _ in 0..3 {
+            crate::gpu_status::check(&mut r.app, &ctx);
+        }
+        assert!(!r.app.gpu_active() && !crate::gpu_status::window_lost(&r.app));
+        assert!(r.restarts.lock().unwrap().is_empty(), "no restart");
+        assert_eq!(*r.quits.lock().unwrap(), 0, "the window stays open");
+        let notice = r.app.ui.gpu_fallback_notice.clone().unwrap();
+        if recovery_fails {
+            assert!(notice.contains("edited: disk full"), "{notice}");
+        } else {
+            assert_eq!(*r.recovered.lock().unwrap(), ["edited"], "saved once");
+        }
+    }
+}

@@ -68,8 +68,9 @@ impl Drag {
     /// the positions over the last `window` document pixels of the path. Zoomed out, the pointer
     /// moves in whole screen pixels, several document pixels each, so a slow slanted stroke was
     /// a staircase a hard brush drew edge for edge (user report: "if you use a brush when zoomed
-    /// out, even like a hard round brush, it will brush down very jagged"); averaging over about
-    /// three screen pixels lays it straight. The release adds the exact last point.
+    /// out, even like a hard round brush, it will brush down very jagged"); averaging over eight
+    /// screen pixels lays it straight (three left the steps of a shallow slant in, a flat run
+    /// every few pixels: user report, 2026-12-08). The release adds the exact last point.
     pub fn dequantize(&mut self, p: [f64; 2], window: f64) -> [f64; 2] {
         if self.raw.is_empty() {
             self.raw.push(self.start);
@@ -560,28 +561,39 @@ use photocraft_doc::Document;
 mod dequantize_tests {
     use super::*;
 
-    /// User report: zoomed out, a hard round brush drew jagged. At 25 % the pointer moves in steps
-    /// of 4 document pixels: a slow line at 1 in 3 arrives as a staircase. Averaged, its points
-    /// lie within a pixel or so of the straight line, where the staircase strays up to 3.
-    #[test]
-    fn a_screen_pixel_staircase_comes_out_straight() {
+    /// A slow line at 1 in `n` drawn at 25 %, as the pointer reports it (whole screen pixels, 4
+    /// document pixels each), through [`Drag::dequantize`] over `window` screen pixels: how far
+    /// its points stray across the line, top to bottom (document pixels), past the first 20.
+    fn spread(n: f64, window: f64) -> f64 {
         let zoom = 0.25f64;
         let mut d = Drag::new(Tool::Brush, [0.0, 0.0], Vec::new(), egui::Modifiers::NONE, false);
-        let (mut worst_raw, mut worst) = (0.0f64, 0.0f64);
-        for i in 1..=60 {
-            // The screen pixel the pointer is in, in document pixels.
-            let (sx, sy) = (f64::from(i), (f64::from(i) / 3.0).floor());
-            let raw = [sx / zoom, sy / zoom];
-            let p = d.dequantize(raw, 3.0 / zoom);
-            // Distance from the line y = x / 3 (document pixels).
-            let off = |q: [f64; 2]| (q[1] - q[0] / 3.0).abs() / (1.0f64 + 1.0 / 9.0).sqrt();
-            if i > 6 {
-                worst_raw = worst_raw.max(off(raw));
-                worst = worst.max(off(p));
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for i in 1..=120 {
+            let (sx, sy) = (f64::from(i), (f64::from(i) / n).floor());
+            let p = d.dequantize([sx / zoom, sy / zoom], window / zoom);
+            if i > 20 {
+                // Across the line y = x / n (its offset doesn't matter, only the spread).
+                let off = (p[1] - p[0] / n) / (1.0 + 1.0 / (n * n)).sqrt();
+                (lo, hi) = (lo.min(off), hi.max(off));
             }
         }
-        assert!(worst_raw > 2.5, "the staircase: {worst_raw}");
-        // The average trails the pointer by a pixel and a half along the line; across it, close.
-        assert!(worst < 1.6, "averaged: {worst} px from the line");
+        hi - lo
+    }
+
+    /// User reports: zoomed out, a hard round brush drew jagged. At 25 % the pointer moves in
+    /// steps of 4 document pixels: a slow slanted line arrives as a staircase. Averaged over 8
+    /// screen pixels its points lie close to the straight line; over 3, as before, a shallow
+    /// slant kept its steps (2026-12-08: smooth in Photoshop, jagged in PhotoCraft). At 1 in 5, 8
+    /// and 12 they strayed 1.2, 2.2 and 2.8 px, now 0.6, 0 and 1.2 (raw 3.1 to 3.7). Shallower
+    /// still, a step becomes a soft ramp (1 in 20: 3.3, now 2.3).
+    #[test]
+    fn a_screen_pixel_staircase_comes_out_straight() {
+        for n in [5.0, 8.0, 12.0] {
+            let (raw, before, now) = (spread(n, 0.0), spread(n, 3.0), spread(n, 8.0));
+            eprintln!("1 in {n}: raw {raw:.2} px, 3 px window {before:.2}, 8 px window {now:.2}");
+            assert!(raw > 2.5, "the staircase at 1 in {n}: {raw}");
+            assert!(now < 0.6 * before, "1 in {n}: {now} px vs {before} px");
+            assert!(now < 1.3, "1 in {n}: {now} px");
+        }
     }
 }

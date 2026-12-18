@@ -50,8 +50,8 @@ mod strokes;
 pub(crate) mod tabs;
 mod textures;
 pub(crate) use textures::canvas_texture_options;
-pub(super) mod tile_overlay;
 mod hover_diagnostic;
+pub(super) mod tile_overlay;
 pub mod tool_cursor;
 pub mod tool_feedback;
 mod tool_input;
@@ -775,7 +775,8 @@ fn update_canvas_navigation(app: &mut PhotocraftApp, view: &mut View, input: Can
 /// screen bounds (a rotated view leaves corners of those off the image).
 fn on_image(app: &PhotocraftApp, input: &DialogCanvasInput<'_>, p: Pos2) -> bool {
     let [x, y] = input.xf.to_doc(p);
-    input.img_rect.contains(p) && app.session.active().is_some_and(|st| x >= 0.0 && y >= 0.0 && x < f64::from(st.doc.size.width) && y < f64::from(st.doc.size.height))
+    input.img_rect.contains(p)
+        && app.session.active().is_some_and(|st| x >= 0.0 && y >= 0.0 && x < f64::from(st.doc.size.width) && y < f64::from(st.doc.size.height))
 }
 
 struct DialogCanvasInput<'a> {
@@ -1191,6 +1192,10 @@ fn handle_canvas_tool_menus(app: &mut PhotocraftApp, input: &CanvasToolInput<'_>
     if transforming && let Some(p) = buttons.right_click {
         crate::canvas_tool_menu::open_transform(app, ctx, [p.x, p.y]);
     }
+    // Right-click on a light's dot on the lighting ring: its shadows on or off, no menu.
+    if !transforming && buttons.right_click.is_some_and(|p| crate::light_ring::right_click(app, xf.to_doc(p).map(|v| v as f32), mods)) {
+        buttons.right_click = None;
+    }
     let lasso_retracted = buttons.right_click.is_some()
         && match tool {
             Tool::Lasso | Tool::FreeformPen => crate::lasso_ui::undo_last_vertex(app),
@@ -1307,6 +1312,7 @@ fn handle_canvas_tool_navigation(
 }
 
 /// Routes continuous stroke dragging events for active painting and vector tools to tool handlers with view context.
+#[allow(clippy::cognitive_complexity)]
 fn handle_canvas_tool_stroke(
     app: &mut PhotocraftApp,
     ui: &mut egui::Ui,
@@ -1355,6 +1361,35 @@ fn handle_canvas_tool_stroke(
             Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
         );
         app.press_stroke = app.drag.is_some();
+        app.press_stroke_right = false;
+    }
+    // The Smart Fill brush's right button as the Brush, with ⇧: the line to the press is drawn on
+    // the press, as the left button's is, not when the button comes up (user request,
+    // 2026-12-10); a drag from there paints on.
+    let right_press_mods = ui.input(|i| pointer_button_modifiers(&i.events, PointerButton::Secondary)).unwrap_or(mods);
+    if tool == Tool::Fill
+        && crate::fill_tool_ui::right_brush(app)
+        && right_press_mods.shift
+        && !right_press_mods.alt
+        && !right_press_mods.command
+        && !input.menu_dismiss_press
+        && app.drag.is_none()
+        && !app.press_stroke
+        && ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary) && !i.pointer.primary_down())
+        && !crate::brush_mode_menu::blocks_canvas(app, ctx)
+        && let Some(p) = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p) && response.hovered())
+    {
+        let d = xf.to_doc(p);
+        app.secondary_erase = true;
+        tool_input::tool_event_with_view(
+            app,
+            ToolEvent::Down { x: d[0], y: d[1], pressure: app.stylus.pressure() },
+            right_press_mods,
+            Some(tool_input::ToolViewContext::new(xf, Some(input.ctx.viewport_id()))),
+        );
+        app.secondary_erase = false;
+        app.press_stroke = app.drag.is_some();
+        app.press_stroke_right = app.press_stroke;
     }
     // Smart Fill: the left button pressed while the right one paints fills there (user request).
     if right_down
@@ -1406,7 +1441,8 @@ fn handle_canvas_tool_stroke(
         // press..release interval (`pointer_moves`), so the start and stop frames keep their
         // valid samples without leaking a move from outside the gesture.
         let events = ui.input(|i| i.events.clone());
-        let button = if response.dragged_by(PointerButton::Secondary)
+        let button = if app.press_stroke_right
+            || response.dragged_by(PointerButton::Secondary)
             || response.drag_started_by(PointerButton::Secondary)
             || response.drag_stopped_by(PointerButton::Secondary)
         {
@@ -1511,7 +1547,8 @@ fn handle_canvas_tool_stroke(
     }
     // A stroke started on the press ends with the release, whether egui saw a drag, a click,
     // or neither (a long press that never moved).
-    if press_stroke && !buttons.stopped && !input.menu_dismiss_press && ui.input(|i| i.pointer.primary_released()) {
+    let press_button = if app.press_stroke_right { PointerButton::Secondary } else { PointerButton::Primary };
+    if press_stroke && !buttons.stopped && !input.menu_dismiss_press && ui.input(|i| i.pointer.button_released(press_button)) {
         buttons.clicked = false;
         let p = response.interact_pointer_pos().map(|p| xf.to_doc(p)).or_else(|| app.drag.as_ref().and_then(|d| d.points.last().map(|q| [q[0], q[1]])));
         if let Some(d) = p
@@ -1526,8 +1563,9 @@ fn handle_canvas_tool_stroke(
             );
         }
     }
-    if press_stroke && (app.drag.is_none() || !ui.input(|i| i.pointer.primary_down())) {
+    if press_stroke && (app.drag.is_none() || !ui.input(|i| i.pointer.button_down(press_button))) {
         app.press_stroke = false;
+        app.press_stroke_right = false;
     }
     keep_right_pre_moves(app, ui, response, tool);
 }
@@ -1602,7 +1640,8 @@ fn right_pre_moves_id(response: &egui::Response) -> egui::Id {
 fn keep_right_pre_moves(app: &PhotocraftApp, ui: &egui::Ui, response: &egui::Response, tool: Tool) {
     let id = right_pre_moves_id(response);
     let waiting = app.drag.is_none() && crate::paint_mouse::right_drags(app, tool);
-    let events = ui.input(|i| if waiting && (i.pointer.secondary_down() || i.pointer.button_released(PointerButton::Secondary)) { Some(i.events.clone()) } else { None });
+    let events = ui
+        .input(|i| if waiting && (i.pointer.secondary_down() || i.pointer.button_released(PointerButton::Secondary)) { Some(i.events.clone()) } else { None });
     let Some(events) = events else {
         ui.ctx().data_mut(|d| d.remove_temp::<Vec<Pos2>>(id));
         return;
@@ -1896,9 +1935,11 @@ fn paint_primary_overlays(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut
     crate::symmetry_ui::draw(app, painter, xf);
     crate::analysis_ui::draw_overlay(app, painter, xf);
     crate::gradient_ui::draw_overlay(app, painter, xf);
+    crate::light_ring::draw_overlay(app, painter, xf);
     crate::slice_ui::draw_overlay(app, painter, xf);
     crate::frame_tool::draw_overlay(app, painter, xf);
     crate::frame_tool::task_bar(app, ui, xf);
+    crate::light_ball::show(app, ui, xf);
     // The Crop tool's contextual task bar under its frame (#10890), on the frame's own tile only:
     // the other tiles would map the active document's frame with their own transform.
     if app.session.active_index() == Some(idx) {
@@ -2221,6 +2262,7 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
             }
         }
         Tool::Fill => crate::fill_tool_ui::cursor(app, ui.ctx(), painter, p, xf.zoom, precise_other_cursor(app)),
+        Tool::MagicWand if crate::fill_tool_ui::smart_select(app, tool) => crate::fill_tool_ui::smart_select_cursor(app, painter, p, xf.zoom),
         // Over the first anchor, the close-path pointer (#4596), before the pens' own cursors.
         Tool::Pen | Tool::CurvaturePen
             if {
@@ -2615,7 +2657,10 @@ pub fn canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, idx: usize, rect:
     // current pointer samples before preparing the image, or every dab appears a frame late.
     // Under a dialog the image keeps its place below the dialog's own overlays (Refine Edge).
     let crop_camera = primary && crate::crop_mode::moves_image(app);
-    let paint_after_input = crop_camera || (primary && app.ui.dialogs.is_empty() && strokes_live(app.ui.tool));
+    // So does a box showing the document with what it moves moved (`transform_tool::exact_in_use`):
+    // painted first, the canvas was a step behind the box all through a drag.
+    let paint_after_input =
+        crop_camera || (primary && app.ui.dialogs.is_empty() && (strokes_live(app.ui.tool) || crate::transform_tool::exact_in_use(app)));
     let paint_input = CanvasPaintInput {
         ctx: &ctx,
         rect,
@@ -3231,6 +3276,34 @@ mod rotation_preview_isolation_tests {
         app.ui.dialogs.last_mut().unwrap().fields.insert("__preview".into(), json!(false));
         assert!(ensure_filter_preview(&mut app, 0, &egui::Context::default()).is_none(), "disabling Preview must hide the preview");
         assert_eq!([app.session.active().unwrap().doc.size.width, app.session.active().unwrap().doc.size.height], [96, 48]);
+    }
+
+    /// A filter preview the GPU canvas composites (2026-12-11: the CPU flatten after each filter
+    /// was as slow as the filter) is the document the canvas shows while its dialog previews,
+    /// and only then: Preview off, another active layer or a changed document show the document.
+    #[test]
+    fn a_gpu_filter_preview_is_the_shown_document_only_while_it_previews() {
+        let mut session = photocraft_engine::Session::new();
+        session.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        session.execute("layer.new.layer", json!({})).unwrap();
+        session.execute("edit.fill", json!({"contents": "color", "color": "#336699"})).unwrap();
+        let mut app = PhotocraftApp::new(session, crate::Services::default());
+        app.background_jobs = false;
+        crate::filter_dialog::open(&mut app, "filter.blur.gaussianBlur").unwrap();
+        app.ui.dialogs.last_mut().unwrap().fields.insert("radius".into(), json!(3));
+        ensure_filter_preview(&mut app, 0, &egui::Context::default()).expect("a preview");
+        let committed = app.session.active().unwrap().doc.clone();
+        assert!(display::display_doc(&mut app, 0).0.layers == committed.layers, "a CPU preview is drawn from its own texture");
+        app.filter_preview.as_mut().unwrap().gpu = true;
+        let result = app.filter_preview.as_ref().unwrap().result.clone().unwrap();
+        let (shown, key) = display::display_doc(&mut app, 0);
+        assert!(std::sync::Arc::ptr_eq(&shown, &result), "the canvas composites the preview");
+        assert_ne!(key, 0);
+        app.ui.dialogs.last_mut().unwrap().fields.insert("__preview".into(), json!(false));
+        assert!(std::sync::Arc::ptr_eq(&display::display_doc(&mut app, 0).0, &committed), "Preview off shows the document");
+        app.ui.dialogs.last_mut().unwrap().fields.insert("__preview".into(), json!(true));
+        app.session.execute("layer.new.layer", json!({})).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&display::display_doc(&mut app, 0).0, &result), "a changed document isn't hidden by an old preview");
     }
 
     /// A dialog operates on the active document and cannot render a preview into a

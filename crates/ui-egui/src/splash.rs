@@ -334,7 +334,10 @@ impl Splash {
         let start = *self.start.get_or_insert(now);
         let t = now - start;
         // A click or a key hurries it out; it never takes the input itself.
-        if self.hurried.is_none() && t > 0.05 && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+        if self.hurried.is_none()
+            && t > 0.05
+            && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })))
+        {
             self.hurried = Some(now);
         }
         let exit = in_out_cubic(self.exit_progress(t));
@@ -429,10 +432,7 @@ fn wordmark(ctx: &Context, painter: &egui::Painter, place: Place, side: f32, t: 
     let size = (side * 0.2).clamp(22.0, 64.0);
     let font = egui::FontId::proportional(size);
     let glyphs: Vec<(char, bool)> = NAME.iter().flat_map(|(w, accent)| w.chars().map(move |c| (c, *accent))).collect();
-    let widths: Vec<f32> = glyphs
-        .iter()
-        .map(|(c, _)| ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE).size().x))
-        .collect();
+    let widths: Vec<f32> = glyphs.iter().map(|(c, _)| ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE).size().x)).collect();
     let spacing = size * 0.02;
     let total: f32 = widths.iter().sum::<f32>() + spacing * (glyphs.len() as f32 - 1.0);
     let base = place.centre.y + side * 0.5 * (1.0 + 0.1 * (1.0 - fade)) + size * 0.5;
@@ -548,7 +548,8 @@ mod tests {
         assert_eq!(cut(inside.clone()), inside);
         assert!(cut(vec![(pos2(1.1, 0.1), Pos2::ZERO), (pos2(1.3, 0.1), Pos2::ZERO), (pos2(1.2, 0.3), Pos2::ZERO)]).is_empty());
         // Half of a strip hanging off the bottom edge: cut at y = 1, its texture halfway down.
-        let strip = cut(vec![(pos2(0.4, 0.8), pos2(0.0, 0.0)), (pos2(0.6, 0.8), pos2(1.0, 0.0)), (pos2(0.6, 1.2), pos2(1.0, 1.0)), (pos2(0.4, 1.2), pos2(0.0, 1.0))]);
+        let strip =
+            cut(vec![(pos2(0.4, 0.8), pos2(0.0, 0.0)), (pos2(0.6, 0.8), pos2(1.0, 0.0)), (pos2(0.6, 1.2), pos2(1.0, 1.0)), (pos2(0.4, 1.2), pos2(0.0, 1.0))]);
         assert!(strip.iter().all(|(p, _)| p.y <= 1.0 + 1e-5));
         assert!(strip.iter().any(|(p, uv)| (p.y - 1.0).abs() < 1e-5 && (uv.y - 0.5).abs() < 1e-4));
         // The corner facets hug the arc: the tile's own corner point is off, its arc's middle on.

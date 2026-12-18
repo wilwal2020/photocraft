@@ -104,7 +104,10 @@ impl<'a> UniformAreas<'a> {
 }
 
 /// Whether adjustment `a` maps each pixel on its own (dithered ones vary with the position;
-/// Chromatic Aberration reads its neighbours, which may differ outside the area).
+/// Chromatic Aberration, Blur and Clean Greys read their neighbours, which may differ outside the area).
 fn per_pixel(a: &Adjustment) -> bool {
-    !matches!(a, Adjustment::GradientMap { dither: true, .. } | Adjustment::ColorLookup { dither: true, .. } | Adjustment::ChromaticAberration(_))
+    !matches!(
+        a,
+        Adjustment::GradientMap { dither: true, .. } | Adjustment::ColorLookup { dither: true, .. } | Adjustment::ChromaticAberration(_) | Adjustment::Blur(_) | Adjustment::CleanGreys(_)
+    )
 }

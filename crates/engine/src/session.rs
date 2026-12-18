@@ -7,6 +7,7 @@ use super::{
 
 mod documents;
 mod execute;
+pub(crate) use execute::drop_unmasked_fill_caches;
 mod history;
 mod layers;
 

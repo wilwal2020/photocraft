@@ -69,7 +69,7 @@ fn main() {
     let t = std::time::Instant::now();
     match photocraft_ml::gemini::eval_fill(&req, &mut read, rest.first().map_or("", String::as_str), &Interrupt::NONE, &sent) {
         Ok(pieces) => {
-            println!("filled in {:.1} s", t.elapsed().as_secs_f32());
+            println!("filled in {:.1} s for ${:.4}", t.elapsed().as_secs_f32(), photocraft_ml::gemini::billed());
             // The page with the hole filled, and with every piece's whole picture (`.full.png`).
             let (mut filled, mut full) = (rgb.clone(), rgb.clone());
             for piece in &pieces {

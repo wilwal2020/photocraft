@@ -1311,6 +1311,38 @@ fn color_to_alpha_dialog_defaults_draw_and_preview() {
     }
 }
 
+/// User request: Filter › Other › Bleed opens a dialog with the amount and shows it on the canvas.
+#[test]
+fn bleed_dialog_defaults_draw_and_preview() {
+    const ID: &str = "filter.other.bleed";
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 64, "height": 64, "resolution": 254, "background": "transparent"})).unwrap();
+    app.session
+        .edit("art", |doc, active| {
+            doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(20, 20, 40, 40), &[0.8, 0.1, 0.1, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    let id = open(&mut app, ID).unwrap();
+    let mut f = app.ui.dialogs.iter().find(|d| d.id == id).unwrap().fields.clone();
+    assert_eq!(f.get("__preview"), Some(&json!(true)));
+    let amount = |f: &serde_json::Map<String, Value>| params_of(f)["amount"].as_f64().unwrap();
+    assert!((amount(&f) - 0.6).abs() < 1e-6);
+    egui::Context::default().run_ui(Default::default(), |ui| body(ui, &mut f)).textures_delta.clear();
+    assert!((amount(&f) - 0.6).abs() < 1e-6, "drawing the dialog keeps its params");
+
+    // 254 pixels per inch: 0.6 mm is 6 px, 1.2 mm is 12.
+    let st = app.session.active().unwrap();
+    let alpha = |amount: f64, x: i32| {
+        let out = preview_document(&st.doc, st.active_layer, ID, &json!({"amount": amount}), 1).unwrap();
+        out.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().rgba(x, 30)
+    };
+    let edge = alpha(0.6, 44);
+    assert!(edge[3] > 0.99 && (edge[0] - 0.8).abs() < 0.02, "the edge's colour goes on: {edge:?}");
+    assert_eq!(alpha(0.6, 49)[3], 0.0);
+    assert!(alpha(1.2, 49)[3] > 0.99);
+}
+
 #[test]
 fn preview_stays_inside_the_selection_at_every_proxy_factor() {
     use photocraft_doc::SampleType;

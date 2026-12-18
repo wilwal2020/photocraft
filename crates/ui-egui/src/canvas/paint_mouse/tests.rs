@@ -970,3 +970,36 @@ fn behind_and_clear_are_greyed_on_the_background_layer() {
     h.state_mut().session.active_mut().unwrap().active_layer = Some(top);
     assert!(enabled(h.state(), Item::Behind) && enabled(h.state(), Item::Clear));
 }
+
+/// User report (2026-12-08): with the canvas rotated, some brushes showed their tip turned in the
+/// cursor, but a click painted it unturned. Brush › Turn Tip with View off (the user's setting):
+/// the cursor keeps the tip's angle on screen (`brush_cursor::upright_angle`), so the dab must
+/// too. A round tip looks the same either way; a flattened (or sampled) one showed the mismatch.
+#[test]
+fn a_click_in_a_rotated_view_paints_the_tip_the_cursor_shows() {
+    let mut h = harness(None);
+    h.state_mut().run("tools.setBrush", json!({"brush": {"size": 40, "hardness": 1.0, "roundness": 0.2, "angle": 0.0}})).unwrap();
+    h.state_mut().ui.tool_options.brush_tip_turns_with_view = false;
+    h.state_mut().ui.views[0].rotation = 90.0;
+    h.run_steps(2);
+    let xf = crate::canvas::ViewXform::active(h.state()).unwrap();
+    assert!(crate::brush_cursor::keeps_screen_angle(h.state(), Tool::Brush, &xf));
+    let c = h.state().last_canvas_rect.center();
+    h.event(egui::Event::PointerMoved(c));
+    h.run_steps(1);
+    press(&mut h, c, PointerButton::Primary, true);
+    press(&mut h, c, PointerButton::Primary, false);
+    assert_eq!(strokes(&h).len(), 1);
+    // The cursor shows the tip lying along the screen's x axis (its own angle, 0°), 40 × 8 px.
+    let alpha = |screen: Pos2| {
+        let app = h.state();
+        let [x, y] = xf.to_doc(screen);
+        let st = app.session.active().unwrap();
+        st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap().rgba(x.floor() as i32, y.floor() as i32)[3]
+    };
+    let k = xf.zoom;
+    for s in [-1.0, 1.0] {
+        assert!(alpha(c + vec2(s * 14.0 * k, 0.0)) > 0.9, "along the screen's x axis, as the cursor shows");
+        assert!(alpha(c + vec2(0.0, s * 14.0 * k)) < 0.1, "not along the screen's y axis");
+    }
+}

@@ -304,6 +304,12 @@ impl PathWalker {
         }
     }
 
+    /// The direction (radians, counter-clockwise) of a stroke that goes nowhere: 0 by default.
+    pub fn resting_direction(mut self, direction: f32) -> Self {
+        self.dir = direction;
+        self
+    }
+
     /// Take the initial direction from the start of the stroke to where it first gets `distance`
     /// px from it, and lay no dab before then (user report: "even just a very slight movement
     /// will change the direction"). The first pointer movement alone set it before: a pen's
@@ -767,6 +773,11 @@ impl DabBuilder {
                 }
                 angle += turn;
             }
+            // The view's turn, last: a flip above mirrors the tip's own angle only. A round tip
+            // looks the same turned, and an unturned one draws faster.
+            if !b.follows_stroke() && (roundness < 1.0 || b.tip.bitmap().is_some()) {
+                angle += b.view_turn;
+            }
             // Tilt Scale and Brush Projection (Shape Dynamics).
             let (mut proj_angle, mut proj_scale) = (0.0, 1.0);
             if sd.enabled {
@@ -989,6 +1000,11 @@ impl DabGenerator {
         // A tip turned by Initial Direction waits until the stroke has gone some way to take it.
         if brush.shape_dynamics.enabled && brush.shape_dynamics.angle.control == crate::brush::Control::InitialDirection {
             walker = walker.settle_initial(initial_direction_reach(brush.size));
+        }
+        // A click goes nowhere: a tip that follows the stroke lies as if it went to the right,
+        // the screen's right when the view's turn is taken out.
+        if brush.follows_stroke() && brush.view_turn.is_finite() {
+            walker = walker.resting_direction(brush.view_turn.to_radians());
         }
         Self {
             smoother: Smoother::new(&brush.smoothing, zoom),
@@ -1302,6 +1318,73 @@ mod initial_direction_tests {
         let short = angles(&brush(), &[StrokePoint::new(10.0, 10.0, 1.0), StrokePoint::new(12.0, 10.0, 1.0), StrokePoint::new(14.0, 10.0, 1.0)]);
         assert!(short.len() >= 2, "{} dabs", short.len());
         assert!(short.iter().all(|a| a.to_degrees().abs() < 1.0), "{short:?}");
+    }
+}
+
+/// Brush › Turn Tip with View off (user report, 2026-12-13: "some brushes changes a bit when
+/// rotating the canvas"): the same stroke on screen lays the same dabs on screen at any rotation,
+/// whatever turns the tip.
+#[cfg(test)]
+mod view_turn_tests {
+    use super::*;
+    use crate::brush::{Scattering, ShapeDynamics};
+
+    fn dabs(brush: &BrushSettings, pts: &[(f64, f64)]) -> Vec<Dab> {
+        let mut g = DabGenerator::new(brush, 1.0);
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let mut p = StrokePoint::new(x, y, 0.6);
+            (p.tilt_x, p.tilt_y) = (20.0, 10.0);
+            p.time = i as f64 * 8.0;
+            g.push(&[p], &mut dabs, &mut dual);
+        }
+        g.finish(&mut dabs, &mut dual);
+        dabs
+    }
+
+    #[test]
+    fn a_stroke_looks_the_same_on_screen_at_any_rotation() {
+        let base = BrushSettings { size: 30.0, angle: 25.0, roundness: 0.4, smoothing: Smoothing { enabled: false, ..Default::default() }, ..Default::default() };
+        let turned_by = |control| ShapeDynamics { enabled: true, angle: Dynamic::controlled(control), ..Default::default() };
+        let jitters = ShapeDynamics { flip_x_jitter: true, flip_y_jitter: true, ..turned_by(Control::Off) };
+        let brushes = [
+            ("plain", base.clone()),
+            ("direction", BrushSettings { shape_dynamics: turned_by(Control::Direction), ..base.clone() }),
+            ("initial direction", BrushSettings { shape_dynamics: turned_by(Control::InitialDirection), ..base.clone() }),
+            ("pen tilt", BrushSettings { shape_dynamics: turned_by(Control::PenTilt), ..base.clone() }),
+            ("pressure", BrushSettings { shape_dynamics: turned_by(Control::PenPressure), ..base.clone() }),
+            ("flip jitter", BrushSettings { shape_dynamics: jitters.clone(), ..base.clone() }),
+            ("direction and flip jitter", {
+                let shape_dynamics = ShapeDynamics { angle: Dynamic::controlled(Control::Direction), ..jitters };
+                BrushSettings { shape_dynamics, scattering: Scattering { enabled: true, ..Default::default() }, ..base }
+            }),
+        ];
+        let line: Vec<(f64, f64)> = (0..50).map(|i| (f64::from(i) * 4.0, (f64::from(i) * 0.15).sin() * 30.0)).collect();
+        for (name, brush) in &brushes {
+            for (what, pts) in [("stroke", &line[..]), ("click", &line[..1])] {
+                let upright = dabs(brush, pts);
+                assert!(!upright.is_empty());
+                for turn in [35.0_f32, 90.0, -140.0] {
+                    // The document's points under the same pointer path in the rotated view.
+                    let (s, c) = f64::from(turn).to_radians().sin_cos();
+                    let there: Vec<(f64, f64)> = pts.iter().map(|&(x, y)| (x * c + y * s, -x * s + y * c)).collect();
+                    let got = dabs(&BrushSettings { view_turn: turn, ..brush.clone() }, &there);
+                    assert_eq!(got.len(), upright.len(), "{name} {what} at {turn}°");
+                    for (a, b) in upright.iter().zip(&got) {
+                        let apart = (b.angle - a.angle).to_degrees() - turn;
+                        assert!((apart + 180.0).rem_euclid(360.0) - 180.0 < 0.1 && (apart + 180.0).rem_euclid(360.0) - 180.0 > -0.1, "{name} {what} at {turn}°: {apart}° off");
+                        assert_eq!((a.flip_x, a.flip_y), (b.flip_x, b.flip_y));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A round tip isn't turned: it looks the same, and an unturned one takes the fast path.
+    #[test]
+    fn a_round_tip_is_left_unturned() {
+        let brush = BrushSettings { size: 30.0, view_turn: 35.0, ..Default::default() };
+        assert!(dabs(&brush, &[(0.0, 0.0), (90.0, 10.0)]).iter().all(|d| d.angle == 0.0));
     }
 }
 

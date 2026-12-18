@@ -246,6 +246,8 @@ const FULL_RESOLUTION_PREVIEW: &[&str] = &[
     "filter.stylize.findEdges",
     "filter.stylize.emboss",
     "filter.noise.despeckle",
+    // An outline a pixel or two wide decides the bleed's colour: a proxy mixes it away.
+    photocraft_engine::bleed_cmds::ID,
     "edit.contentAwareFill",
 ];
 
@@ -784,6 +786,12 @@ pub(crate) fn source_label(key: &str) -> String {
     if key == "bpc" {
         return "Black Point Compensation".into();
     }
+    // Generative Fill's models: two versions of one name.
+    match key {
+        "nanoBanana" => return "Nano Banana 2.1".into(),
+        "nanoBanana3" => return "Nano Banana 3".into(),
+        _ => {}
+    }
     // A name that already reads as text ("iPhone 14 Pro Max", "Web 1920") is not camelCase.
     if key.contains(' ') {
         return key.to_string();
@@ -1174,6 +1182,8 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                     "px"
                 } else if p.key == "angle" {
                     "°"
+                } else if cmd == photocraft_engine::bleed_cmds::ID {
+                    "mm"
                 } else if p.key == "amount" && max <= 500.0 {
                     "%"
                 } else {
@@ -1704,6 +1714,10 @@ pub(crate) fn preview_source_revisions(session: &photocraft_engine::Session, com
 pub struct FilterPreview {
     pub key: FilterPreviewKey,
     pub result: Option<Arc<Document>>,
+    /// The canvas shows `result` by compositing it on the GPU, as it does the document
+    /// (`canvas::filter_preview::display_doc`), instead of from a CPU composite uploaded under
+    /// its own key (2026-12-11: the CPU flatten after each filter was as slow as the filter).
+    pub gpu: bool,
     /// OK was pressed and the filter runs as a background job: the preview stays on screen until
     /// the job lands, so the canvas doesn't flash the unfiltered image in between.
     pub committing: bool,

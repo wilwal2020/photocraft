@@ -171,6 +171,9 @@ pub struct GpuCanvas {
     canvas_budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     compositor_build: compositor_build::Slot,
     compositor_completion: compositor_build::Completion,
+    /// The CPU compositor's composite of the lowest root layers, for the redraws the wgpu
+    /// compositor leaves to it (#6533): an edit high in the stack then composites from it up.
+    cpu_prefix: std::sync::Arc<photocraft_compose::PrefixCache>,
 }
 
 /// Whether `regenerate_mips` builds each level in a scratch texture and copies it back: on
@@ -237,6 +240,7 @@ impl GpuCanvas {
             canvas_budget: budget,
             compositor_build: Default::default(),
             compositor_completion: Default::default(),
+            cpu_prefix: Default::default(),
         }
     }
 
@@ -612,6 +616,12 @@ impl GpuCanvas {
         res.compositor.as_ref().is_none_or(|c| c.fits_budget(doc, doc.bounds()))
     }
 
+    /// The CPU compositor's prefix cache of the GPU canvas's documents (the background redraw
+    /// composites through it too).
+    pub(crate) fn cpu_prefix(&self) -> std::sync::Arc<photocraft_compose::PrefixCache> {
+        std::sync::Arc::clone(&self.cpu_prefix)
+    }
+
     /// Replace the whole document image with an `Rgba8Unorm` texture. `rgba` is premultiplied
     /// RGBA8, `size[0] * size[1] * 4` bytes (anything else is ignored).
     pub fn upload_full(&self, doc: u64, size: [u32; 2], rgba: &[u8]) {
@@ -620,7 +630,7 @@ impl GpuCanvas {
 
     /// Replace the whole document image with a `format` texture of premultiplied `texels`.
     fn upload_full_as(&self, doc: u64, size: [u32; 2], format: wgpu::TextureFormat, texels: &[u8]) {
-        self.health.guard(|| self.upload_full_unguarded(doc, size, format, texels));
+        self.health.guard(Some(&self.rs.device), || self.upload_full_unguarded(doc, size, format, texels));
     }
 
     fn upload_full_unguarded(&self, doc: u64, size: [u32; 2], format: wgpu::TextureFormat, texels: &[u8]) {
@@ -646,7 +656,7 @@ impl GpuCanvas {
     /// in its texture format (`size[0] * size[1]` texels: RGBA8 or RGBA16F). Returns false if the
     /// document isn't uploaded, the rectangle doesn't fit or the buffer has the wrong size.
     pub fn upload_rect(&self, doc: u64, origin: [u32; 2], size: [u32; 2], texels: &[u8]) -> bool {
-        self.health.guard(|| self.upload_rect_unguarded(doc, origin, size, texels)).unwrap_or(false)
+        self.health.guard(Some(&self.rs.device), || self.upload_rect_unguarded(doc, origin, size, texels)).unwrap_or(false)
     }
 
     fn upload_rect_unguarded(&self, doc: u64, origin: [u32; 2], size: [u32; 2], texels: &[u8]) -> bool {
@@ -844,10 +854,14 @@ impl GpuCanvas {
                 }
             })
         }));
-        let Ok(result) = result else {
-            self.health.mark(photocraft_gpu::Fault::Lost("the GPU compositor stopped (internal error)".into()));
-            res.docs.remove(&key);
-            return Err(photocraft_gpu::Unsupported("GPU device lost".into()));
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                // The device says whether it is lost; otherwise this was a bug in the work.
+                self.health.note_panic(payload.as_ref(), Some(device));
+                res.docs.remove(&key);
+                return Err(photocraft_gpu::Unsupported(self.fault().map_or_else(|| "GPU work panicked".into(), |f| f.to_string())));
+            }
         };
         // Lost during the refresh: its output can't be trusted.
         let result = match self.fault() {
@@ -948,7 +962,7 @@ impl GpuCanvas {
                 out.kind = "rect";
                 return out;
             }
-            let buf = photocraft_compose::render(doc, r);
+            let buf = if key == doc.id.0 { photocraft_compose::render_cached(doc, r, &self.cpu_prefix) } else { photocraft_compose::render(doc, r) };
             let t1 = now_ms();
             if self.upload_buffer_rect(key, &texture_buffer(display, &buf)) {
                 out.kind = "rect";
@@ -969,7 +983,7 @@ impl GpuCanvas {
     /// band (each band converted and uploaded before the next is rendered), so a huge document
     /// never needs a full-size float composite or texture-format copy in memory.
     pub fn upload_composite(&self, key: u64, doc: &photocraft_doc::Document, display: Option<&photocraft_engine::display_color::CanvasDisplay>) {
-        self.health.guard(|| self.upload_composite_unguarded(key, doc, display));
+        self.health.guard(Some(&self.rs.device), || self.upload_composite_unguarded(key, doc, display));
     }
 
     fn upload_composite_unguarded(&self, key: u64, doc: &photocraft_doc::Document, display: Option<&photocraft_engine::display_color::CanvasDisplay>) {
@@ -977,7 +991,15 @@ impl GpuCanvas {
         let Some(format) = self.prepare_texture(key, doc) else { return };
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let mut rgba = Vec::new();
-        let _ = photocraft_compose::render_bands(doc, doc.bounds(), 0, |band| -> Result<(), ()> {
+        let no_prefix;
+        // Only the document's own texture: a preview would take the cache over.
+        let prefix = if key == doc.id.0 {
+            &*self.cpu_prefix
+        } else {
+            no_prefix = photocraft_compose::PrefixCache::with_budget(0);
+            &no_prefix
+        };
+        let _ = photocraft_compose::render_bands_cached(doc, doc.bounds(), 0, prefix, |band| -> Result<(), ()> {
             if !self.health.is_ok() {
                 return Err(());
             }
@@ -1035,6 +1057,7 @@ impl GpuCanvas {
         if let Some(c) = res.compositor.as_mut() {
             c.retain_docs(|d| live.contains(&d.0));
         }
+        self.cpu_prefix.retain(|d| live.contains(&d.0));
         // LUTs and identity-transform signatures can outlive document textures. Prune both,
         // or a preserved-ID reopen can skip rebuilding a missing LUT.
         res.luts.retain(|k, _| live.contains(&k.0));
@@ -1065,7 +1088,7 @@ impl GpuCanvas {
     /// `size`³ RGBA8 texels, red fastest. RGB is the display colour for each lattice input;
     /// alpha 255 marks out-of-gamut colours for the gamut warning.
     pub fn set_display_lut(&self, doc: u64, output: u32, size: u32, rgba: Option<&[u8]>) {
-        self.health.guard(|| self.set_display_lut_unguarded(doc, output, size, rgba));
+        self.health.guard(Some(&self.rs.device), || self.set_display_lut_unguarded(doc, output, size, rgba));
     }
 
     fn set_display_lut_unguarded(&self, doc: u64, output: u32, size: u32, rgba: Option<&[u8]>) {
@@ -1094,7 +1117,7 @@ impl GpuCanvas {
     /// Set a separately sampled curve/matrix/curve display transform. CMS validates this
     /// representation and provides bounded tables; no profile interpretation lives in the UI.
     pub fn set_display_matrix_shaper(&self, doc: u64, output: u32, shaper: &photocraft_cms::GpuMatrixShaper) {
-        self.health.guard(|| self.set_display_matrix_shaper_unguarded(doc, output, shaper));
+        self.health.guard(Some(&self.rs.device), || self.set_display_matrix_shaper_unguarded(doc, output, shaper));
     }
 
     fn set_display_matrix_shaper_unguarded(&self, doc: u64, output: u32, shaper: &photocraft_cms::GpuMatrixShaper) {

@@ -22,6 +22,34 @@ pub(crate) struct Preview {
     key: u64,
     /// Where the fill layer can show: what changes between two of its previews.
     area: photocraft_geom::Rect,
+    /// When this preview was made (`now_ms`).
+    made_ms: f64,
+    /// What showing it cost: the canvas refresh's CPU time or the GPU's, whichever was longer.
+    cost_ms: f64,
+    /// A newer colour waits until then (`now_ms`): the frame that shows it must be asked for.
+    wake_ms: Option<f64>,
+}
+
+/// A preview that cost less than this (about a frame) is replaced on the next frame, as before.
+const HOLD_FLOOR_MS: f64 = 20.0;
+/// The longest a newer colour waits, however slow the last refresh was.
+const HOLD_MAX_MS: f64 = 250.0;
+
+/// While the canvas is still drawing the last preview (its refresh cost more than a frame), a
+/// newer colour of a drag in the picker waits for it instead of starting another full refresh
+/// each frame: with the page and GPU busy, every colour was a 65–190 ms frame and the picker
+/// stuttered under the pointer (user's log, a whole-page fill). The last colour always shows.
+fn held(p: &Preview, now: f64) -> Option<f64> {
+    let hold = p.cost_ms.min(HOLD_MAX_MS);
+    (hold > HOLD_FLOOR_MS && now - p.made_ms < hold).then_some(p.made_ms + hold)
+}
+
+/// Asks for the frame that shows a colour [`held`] back.
+pub(crate) fn wake(app: &PhotocraftApp, ctx: &egui::Context) {
+    if let Some(at) = app.solid_fill_preview.as_ref().and_then(|p| p.wake_ms) {
+        let wait = (at - crate::canvas::gpu_canvas::now_ms()).max(0.0);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait / 1000.0));
+    }
 }
 
 /// The canvas key of every Solid Color preview: this bit and 36 bits of the colour's hash.
@@ -235,14 +263,24 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
     let layer = LayerId(params.get("layer")?.as_u64()?);
     let LayerContent::Fill(Fill::Solid(original)) = st.doc.layer(layer)?.content else { return None };
     let color = picked_color(&d.fields, original, st.doc.mode)?;
-    if let Some(p) = &app.solid_fill_preview
+    let now = crate::canvas::gpu_canvas::now_ms();
+    // The last refresh's cost, read on the frames after it: it is the shown preview's.
+    let cost = (app.perf.composite_ms + app.perf.upload_ms).max(app.perf.gpu_ms.unwrap_or(0.0));
+    if let Some(p) = &mut app.solid_fill_preview
         && p.document == st.doc.id
         && p.revision == st.revision
         && p.dialog == d.id
         && p.layer == layer
-        && p.color == color
     {
-        return Some((p.shown.clone(), p.key));
+        if p.color == color {
+            p.cost_ms = p.cost_ms.max(cost);
+            p.wake_ms = None;
+            return Some((p.shown.clone(), p.key));
+        }
+        if let Some(at) = held(p, now) {
+            p.wake_ms = Some(at);
+            return Some((p.shown.clone(), p.key));
+        }
     }
     let mut doc = (*st.doc).clone();
     doc.layer_mut(layer)?.content = LayerContent::Fill(Fill::Solid(color));
@@ -257,7 +295,8 @@ pub(crate) fn display_doc(app: &mut PhotocraftApp, idx: usize) -> Option<(Arc<Do
     let key = PREVIEW_BIT | (hash.finish() & (PREVIEW_BIT - 1));
     let area = doc.layer(layer).map_or(doc.bounds(), |l| fill_area(l, doc.bounds()));
     let shown = Arc::new(photocraft_engine::mode_cmds::display_document(&doc).unwrap_or(doc));
-    app.solid_fill_preview = Some(Preview { document: st.doc.id, revision: st.revision, dialog: d.id, layer, color, shown: shown.clone(), key, area });
+    app.solid_fill_preview =
+        Some(Preview { document: st.doc.id, revision: st.revision, dialog: d.id, layer, color, shown: shown.clone(), key, area, made_ms: now, cost_ms: 0.0, wake_ms: None });
     Some((shown, key))
 }
 

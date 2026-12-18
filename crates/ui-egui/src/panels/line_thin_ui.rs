@@ -42,18 +42,15 @@ const JOINS: [Row; 3] = [
     row("smoothing", "Smoothing", 0.0, 100.0, "%", 100.0),
 ];
 
-const LEAVE: [Row; 2] = [row("hatchingSensitivity", "Hatching Sensitivity", 0.0, 100.0, "%", 100.0), row("solidWidth", "Solid Black Wider Than", 2.0, 100.0, "px", 1.0)];
+const LEAVE: [Row; 2] =
+    [row("hatchingSensitivity", "Hatching Sensitivity", 0.0, 100.0, "%", 100.0), row("solidWidth", "Solid Black Wider Than", 2.0, 100.0, "px", 1.0)];
 
 /// Where the user's own presets are kept (Preferences, beside Line Weight's).
 const PRESET_KIND: &str = "lineThinning";
 
 /// Built-in starting points: (name, the settings they change from the defaults).
-const BUILTIN: [(&str, &str); 4] = [
-    ("Default", "{}"),
-    ("Light", r#"{"amount":1}"#),
-    ("Strong", r#"{"amount":4,"most":0.7}"#),
-    ("Even", r#"{"endTaper":0,"keepJoins":0}"#),
-];
+const BUILTIN: [(&str, &str); 4] =
+    [("Default", "{}"), ("Light", r#"{"amount":1}"#), ("Strong", r#"{"amount":4,"most":0.7}"#), ("Even", r#"{"endTaper":0,"keepJoins":0}"#)];
 
 /// The settings as preset params: every setting but the line art layer (it belongs to the
 /// document).
@@ -186,7 +183,8 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
     let source = app.session.active().and_then(|d| d.doc.layer(s.source)).map(|l| l.name.clone());
     let mut run: Vec<(&'static str, Value)> = Vec::new();
     let saved: Vec<(String, Value)> = crate::dialog_memory::adjust_presets(app, PRESET_KIND).iter().map(|(n, p)| (n.clone(), preset_full(p))).collect();
-    let builtin: Vec<(String, Value)> = BUILTIN.iter().map(|(n, set)| ((*n).to_string(), preset_full(&serde_json::from_str(set).unwrap_or(Value::Null)))).collect();
+    let builtin: Vec<(String, Value)> =
+        BUILTIN.iter().map(|(n, set)| ((*n).to_string(), preset_full(&serde_json::from_str(set).unwrap_or(Value::Null)))).collect();
     let mut preset = None;
     ui.push_id(("line-thinning", id), |ui| {
         let g = gesture(ui);
@@ -223,9 +221,11 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             ui.add_space(4.0);
             sliders(ui, s, &LEAVE, id, g, &mut run);
             ui.label(
-                egui::RichText::new("To ease the thinning off part of the page, add a second mask to this layer and paint it: grey thins less, black not at all.")
-                    .size(11.0)
-                    .color(t.text_dim),
+                egui::RichText::new(
+                    "To ease the thinning off part of the page, add a second mask to this layer and paint it: grey thins less, black not at all.",
+                )
+                .size(11.0)
+                .color(t.text_dim),
             );
         }
         ui.add_space(6.0);

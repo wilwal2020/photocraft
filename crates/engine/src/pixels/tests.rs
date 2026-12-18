@@ -468,3 +468,71 @@ fn full_coverage_keeps_the_edit_over_huge_hdr_values() {
         assert_eq!(out[..3], [a, a, a], "{a} over {o}");
     }
 }
+
+/// Timing probe (run by hand): Curves on a 4000 × 3000 layer mask.
+#[test]
+#[ignore = "timing probe"]
+fn mask_curves_timing_probe() {
+    let mut m = photocraft_doc::LayerMask::hide_all();
+    m.surface.fill_rect(Rect::from_xywh(0, 0, 4000, 3000), &[0.6]);
+    let adj = crate::adjust_params::from_params("curves", &serde_json::json!({"points": [[0, 40], [128, 200], [255, 255]]}), None, ColorMode::Rgb).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..3 {
+        let mut s = m.surface.clone();
+        adjust_mask(&mut s, &adj, None).unwrap();
+    }
+    eprintln!("adjust_mask: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / 3.0);
+}
+
+/// A one-channel mask adjusted by looking each value up (user report, 2026-12-10: Curves on a
+/// layer mask was slow) gives what adjusting every pixel gives, for every per-value kind and
+/// integer depth.
+#[test]
+fn a_mask_adjusted_by_table_matches_every_pixel_adjusted() {
+    let kinds = [
+        ("curves", json!({"points": [[0, 40], [128, 200], [255, 255]]})),
+        ("levels", json!({"inBlack": 30, "inWhite": 220, "gamma": 1.3, "outBlack": 10})),
+        ("brightnessContrast", json!({"brightness": 40, "contrast": 30})),
+        ("exposure", json!({"exposure": 0.8, "offset": 0.02, "gamma": 0.9})),
+        ("posterize", json!({"levels": 3})),
+        ("threshold", json!({"level": 90})),
+        ("invert", json!({})),
+        ("hueSaturation", json!({"saturation": 30, "lightness": 20})),
+    ];
+    for depth in [SampleType::U8, SampleType::U16] {
+        let fmt = PixelFormat::new(ColorMode::Grayscale, depth, false);
+        let mut m = Surface::with_default(fmt, &[0.25]);
+        let r = Rect::from_xywh(3, 5, 300, 290);
+        let vals: Vec<f32> = (0..300u32 * 290).map(|i| ((i * 7919) % 1000) as f32 / 999.0).collect();
+        m.write_region(r, &vals);
+        for (kind, p) in &kinds {
+            let adj = crate::adjust_params::from_params(kind, p, None, ColorMode::Grayscale).unwrap();
+            let mut fast = m.clone();
+            adjust_mask(&mut fast, &adj, None).unwrap();
+            // Every pixel through the adjustment, as before.
+            let transfer = adjust::Transfer::for_document(ColorMode::Grayscale, depth);
+            let mut slow = Surface::with_default(fmt, &adjusted_with_transfer(&Surface::with_default(fmt, &m.default_pixel()), Rect::from_xywh(0, 0, 1, 1), &adj, None, ColorMode::Grayscale, transfer));
+            for (c, _) in m.tiles() {
+                let t = c.rect();
+                slow.write_region(t, &adjusted_with_transfer(&m, t, &adj, None, ColorMode::Grayscale, transfer));
+            }
+            let all = Rect::from_xywh(0, 0, 320, 320);
+            assert_eq!(fast.read_region(all), slow.read_region(all), "{kind} {depth:?}");
+        }
+    }
+}
+
+/// Timing (ignored; run with --nocapture): brush strokes on a 4000 × 3000 layer, per dab size.
+#[test]
+#[ignore]
+fn brush_stroke_timing_probe() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", json!({"width": 4000, "height": 3000})).unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    for size in [20, 100, 400, 1000] {
+        let pts: Vec<[f32; 2]> = (0..=60).map(|i| [200.0 + i as f32 * 55.0, 1500.0 + (i as f32 * 0.3).sin() * 600.0]).collect();
+        let t = std::time::Instant::now();
+        s.execute("paint.stroke", json!({"points": pts, "size": size, "hardness": 0.5})).unwrap();
+        eprintln!("stroke, {size} px brush, 3300 px long: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+}

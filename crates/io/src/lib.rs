@@ -70,6 +70,8 @@ mod pcraft_cache;
 pub mod pdf;
 #[cfg(all(feature = "pdf-editable", not(target_arch = "wasm32")))]
 mod pdf_editable;
+#[cfg(not(target_arch = "wasm32"))]
+mod pdf_color;
 mod pdf_import;
 mod pdn;
 pub use pcraft_cache::PcraftExportCache;

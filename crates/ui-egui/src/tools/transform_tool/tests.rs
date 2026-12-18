@@ -4221,29 +4221,50 @@ fn several_layers_reuse_the_transform_interpolation_preference() {
     assert_eq!(transform.interpolation, "nearest");
 }
 
-/// User report: a black Solid Color layer whose mask is white with a black hole in the middle
-/// vanished under Free Transform. The mask paints only the hole, so the box framed the hole, which
-/// the mask hides. The box frames the canvas the mask shows the layer over, and the preview keeps
-/// the hole.
+/// A Solid Color layer whose mask is white with a black hole (user request, 2026-12-12, as in
+/// Photoshop): the box frames the hole and moves it, the colour round it stays, and what the box
+/// uncovers shows the colour; the canvas shows it as the commit will. (An earlier user report: the
+/// layer vanished while the box framed the hole; it stays shown.) And an all-black mask: the box is
+/// the canvas, and making it smaller shows the colour round the black.
 #[test]
-fn a_fill_layer_masked_with_a_hole_shows_while_it_is_transformed() {
-    let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
-    app.session.execute("layer.newFillLayer.solidColor", json!({"color": [0.0, 0.0, 0.0]})).unwrap();
-    app.session
-        .edit("mask", |doc, a| {
-            doc.layer_mut(a.unwrap()).unwrap().mask.as_mut().unwrap().surface.fill_rect(photocraft_geom::Rect::new(16, 16, 40, 48), &[0.0]);
-            Ok(())
-        })
-        .unwrap();
-    for target in [true, false] {
-        app.ui.mask_target = target;
-        begin(&mut app, &gpu_ctx()).unwrap();
-        assert_eq!(app.ui.transform.as_ref().unwrap().rect, [0.0, 0.0, 64.0, 64.0], "the canvas, not the hole");
-        let (img, _) = app.transform_preview.as_ref().unwrap().texture.level_image(0).unwrap();
-        let at = |x: usize, y: usize| img.pixels[y * img.size[0] + x];
-        assert_eq!(at(2, 2), Color32::BLACK, "the fill shows round the hole");
-        assert_eq!(at(24, 30).a(), 0, "the hole stays clear");
-        cancel(&mut app);
+fn a_fill_layer_masked_with_a_hole_moves_the_hole() {
+    for all_black in [false, true] {
+        for target in [true, false] {
+            let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
+            app.session.execute("layer.newFillLayer.solidColor", json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+            app.session
+                .edit("mask", |doc, a| {
+                    let m = &mut doc.layer_mut(a.unwrap()).unwrap().mask.as_mut().unwrap().surface;
+                    if all_black {
+                        *m = photocraft_raster::Surface::with_default(photocraft_color::PixelFormat::GRAY8, &[0.0]);
+                    } else {
+                        m.fill_rect(photocraft_geom::Rect::new(16, 16, 40, 48), &[0.0]);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            app.ui.mask_target = target;
+            begin(&mut app, &gpu_ctx()).unwrap();
+            let want = if all_black { [0.0, 0.0, 64.0, 64.0] } else { [16.0, 16.0, 40.0, 48.0] };
+            assert_eq!(app.ui.transform.as_ref().unwrap().rect, want, "all black {all_black}, target {target}: the black part");
+            scale_about_pivot(&mut app, 0.5, 0.5);
+            let idx = app.session.active_index().unwrap();
+            let (shown, _) = crate::transform_tool::exact_display_doc(&mut app, idx).expect("the canvas shows the document with the mask moved");
+            let whole = photocraft_geom::Rect::new(0, 0, 64, 64);
+            let preview = preview::composite_image(&shown, whole, 4096).0;
+            commit(&mut app);
+            assert!(app.ui.transform.is_none(), "committed: {}", app.ui.status);
+            let committed = preview::composite_image(&app.session.active().unwrap().doc, whole, 4096).0;
+            let px = |img: &egui::ColorImage, x: usize, y: usize| img.pixels[y * 64 + x];
+            let red = Color32::from_rgb(255, 0, 0);
+            let (inside, uncovered) = if all_black { ((32, 32), (6, 6)) } else { ((28, 32), (18, 18)) };
+            for (name, img) in [("preview", &preview), ("committed", &committed)] {
+                assert_eq!(px(img, 60, 60), red, "{name}, all black {all_black}, target {target}: the colour round it");
+                assert_eq!(px(img, uncovered.0, uncovered.1), red, "{name}, all black {all_black}, target {target}: what the box uncovered");
+                assert_ne!(px(img, inside.0, inside.1), red, "{name}, all black {all_black}, target {target}: still hidden in the middle");
+            }
+            assert!(preview.pixels == committed.pixels, "the canvas under the box is the committed document");
+        }
     }
 }
 
@@ -4441,4 +4462,187 @@ fn a_blending_layer_under_the_box_keeps_its_blend_mode() {
     assert_ne!(px(&committed, 20, 20), egui::Color32::from_rgb(255, 0, 0), "Screen over blue is not plain red");
     assert_eq!(px(&committed, 20, 14), px(&preview, 20, 14), "the Multiply lines over the moved layer");
     assert!(preview.pixels == committed.pixels, "the canvas under the box is the committed document");
+}
+
+/// Make Flat Colors' page at the user's size: groups each holding a Solid Color layer with a
+/// linked mask, under line art in Multiply.
+fn flat_colors_page(w: u32, h: u32) -> (PhotocraftApp, photocraft_doc::LayerId) {
+    use photocraft_doc::{Color, Fill, Layer, LayerContent, LayerMask};
+    use photocraft_geom::Rect;
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.session.execute("file.new", json!({"width": w, "height": h})).unwrap();
+    app.sync_views();
+    let mut pick = None;
+    let (cw, ch) = (w as i32 / 6, h as i32 / 5);
+    app.session
+        .edit("flats", |doc, _| {
+            let mut inner = Vec::new();
+            for i in 0..30 {
+                let mut l = Layer::new(format!("Color Fill {i}"), LayerContent::Fill(Fill::Solid(Color::rgb(0.1 * (i % 10) as f32, 0.5, 0.3))));
+                let mut m = LayerMask::hide_all();
+                let (x, y) = ((i % 6) * cw, (i / 6) * ch);
+                m.surface.fill_rect(Rect::new(x + cw / 10, y + ch / 10, x + cw * 9 / 10, y + ch * 9 / 10), &[1.0]);
+                l.mask = Some(m);
+                if i == 7 {
+                    pick = Some(l.id);
+                }
+                inner.push(Layer::group(format!("Group {i}"), vec![l]));
+            }
+            doc.layers.push(Layer::group("Flat Colors", inner));
+            let mut lines = Layer::raster("Lines", photocraft_color::PixelFormat::RGBA8);
+            lines.blend = photocraft_color::BlendMode::Multiply;
+            for k in 0..(h as i32 / 50) {
+                lines.surface_mut().unwrap().fill_rect(Rect::new(0, k * 50, w as i32, k * 50 + 3), &[0.1, 0.1, 0.1, 1.0]);
+            }
+            doc.layers.push(lines);
+            Ok(())
+        })
+        .unwrap();
+    let fill = pick.unwrap();
+    app.session.execute("layer.select", json!({"layer": fill.0})).unwrap();
+    (app, fill)
+}
+
+/// User report: free-transforming a Solid Color layer's (linked) mask, as on a Make Flat Colors
+/// page, turned the box the fill's colour and hid the line art over it while the box moved; it
+/// only looked right once committed. The canvas shows the document itself with the mask moved,
+/// as the commit leaves it, whether the layer or its mask is targeted, and redraws only where the
+/// box was and is as it moves.
+#[test]
+fn a_solid_color_layers_linked_mask_under_the_box_shows_the_page_as_the_commit_leaves_it() {
+    use photocraft_geom::Rect;
+    for targeted in [false, true] {
+        let (mut app, _fill) = flat_colors_page(240, 200);
+        app.ui.mask_target = targeted;
+        begin(&mut app, &gpu_ctx()).unwrap();
+        let idx = app.session.active_index().unwrap();
+        let (doc, revision) = { let st = app.session.active().unwrap(); (st.doc.id, st.revision) };
+        let mut keys = Vec::new();
+        for _ in 0..3 {
+            let t = app.ui.transform.as_mut().unwrap();
+            t.quad = t.quad.map(|[x, y]| [x + 5.0, y + 3.0]);
+            keys.push(crate::transform_tool::exact_display_doc(&mut app, idx).expect("the document with the mask moved").1);
+            assert!(super::exact::showing(&app), "targeted {targeted}: no moving colour drawn over it");
+        }
+        let t = app.ui.transform.as_ref().unwrap();
+        let moved = super::exact::damage(&app, doc, (revision, keys[1]), (revision, keys[2]), None).expect("a step of the drag redraws part of the page");
+        let whole = Rect::new(0, 0, 240, 200);
+        assert!(moved.size().area() < whole.size().area() / 4, "targeted {targeted}: only round the box, {moved:?}");
+        assert!(moved.contains(t.quad[0][0] as i32, t.quad[0][1] as i32), "where the box is");
+        let (shown, _) = crate::transform_tool::exact_display_doc(&mut app, idx).unwrap();
+        let preview = preview::composite_image(&shown, whole, 4096).0;
+        commit(&mut app);
+        assert!(app.ui.transform.is_none());
+        let committed = preview::composite_image(&app.session.active().unwrap().doc, whole, 4096).0;
+        let differ = preview.pixels.iter().zip(&committed.pixels).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "targeted {targeted}: the page shows as the commit leaves it");
+    }
+}
+
+/// A drag the box's interpolation is too slow for shows the page made at Bilinear, never the
+/// moving colour over the page with the line art gone (user report); release makes it again at
+/// the box's interpolation.
+#[test]
+fn a_slow_solid_color_mask_drag_keeps_showing_the_page() {
+    let (mut app, _fill) = flat_colors_page(240, 200);
+    begin(&mut app, &gpu_ctx()).unwrap();
+    let idx = app.session.active_index().unwrap();
+    crate::transform_tool::exact_display_doc(&mut app, idx).unwrap();
+    app.transform_preview.as_mut().unwrap().exact.as_mut().unwrap().took_ms = 1000.0;
+    let (quad0, pivot0) = { let t = app.ui.transform.as_ref().unwrap(); (t.quad, t.pivot) };
+    app.transform_preview.as_mut().unwrap().gesture = Some(Gesture { hit: Hit::Inside, start: [0.0, 0.0], quad0, pivot0 });
+    let t = app.ui.transform.as_mut().unwrap();
+    t.quad = t.quad.map(|[x, y]| [x + 5.0, y + 3.0]);
+    let (_, dragged) = crate::transform_tool::exact_display_doc(&mut app, idx).expect("the page, made for the drag");
+    assert!(super::exact::showing(&app), "no moving colour drawn over it");
+    // The next frame's input moves the box after the canvas was drawn: the moving colour still
+    // isn't drawn over the page (user report, again).
+    let t = app.ui.transform.as_mut().unwrap();
+    t.quad = t.quad.map(|[x, y]| [x * 1.1, y * 1.1]);
+    assert!(!super::exact::showing(&app) && super::exact::in_use(&app), "a step behind the box, still the page");
+    crate::transform_tool::exact_display_doc(&mut app, idx).unwrap();
+    app.transform_preview.as_mut().unwrap().gesture = None;
+    assert!(!super::exact::showing(&app), "released: the drag's page is no longer the box's");
+    let (_, released) = crate::transform_tool::exact_display_doc(&mut app, idx).unwrap();
+    assert_ne!(released, dragged, "made again at the box's interpolation");
+    assert!(super::exact::showing(&app));
+}
+
+/// User report, again: dragging or scaling the box of a Solid Color layer's mask still showed its
+/// colour over everything. The canvas is painted before each frame's pointer input moves the
+/// box, so the document made for the box was always a step behind it, and the colour was drawn
+/// over the page on every frame of the drag. Dragged through the app here: no frame paints the
+/// box's own preview (a 24 x 24 mesh of its own texture, not the font's), and the canvas ends on
+/// the box's document.
+#[test]
+fn dragging_a_solid_color_layers_box_never_paints_the_colour_over_the_page() {
+    let (mut app, _fill) = flat_colors_page(240, 200);
+    app.ui.tool = Tool::Move;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).with_max_steps(64).with_step_dt(1.0 / 60.0).build_eframe(move |cc| {
+        PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    crate::menus::invoke(h.state_mut(), &ctx, "edit.freeTransform", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(super::exact::in_use(h.state()), "the box shows the page");
+    let r = h.state().ui.transform.as_ref().unwrap().rect;
+    let xf = crate::canvas::ViewXform::active(h.state()).expect("the canvas is drawn");
+    let start = xf.to_screen(((r[0] + r[2]) / 2.0) as f32, ((r[1] + r[3]) / 2.0) as f32);
+    let grid = |h: &egui_kittest::Harness<'_, PhotocraftApp>| {
+        h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Mesh(m) if m.vertices.len() >= 25 * 25 && m.texture_id != egui::TextureId::default()))
+    };
+    h.hover_at(start);
+    h.step();
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for i in 1..=8 {
+        h.hover_at(start + vec2(4.0 * i as f32, 2.0 * i as f32));
+        h.step();
+        assert!(!grid(&h), "step {i}: the moving colour is painted over the page");
+    }
+    let quad = h.state().ui.transform.as_ref().unwrap().quad;
+    assert!(quad[0][0] > r[0], "the box moved");
+    let shown = crate::canvas::display_doc(h.state_mut(), 0).1;
+    let made = crate::transform_tool::exact_display_doc(h.state_mut(), 0).map(|d| d.1);
+    assert_eq!(Some(shown), made, "the canvas shows the box's document");
+    let end = start + vec2(32.0, 16.0);
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    assert!(!grid(&h), "released");
+}
+
+/// Timing on the user's page size (2417 x 3000): `cargo test … flat_mask_box_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn flat_mask_box_timing() {
+    let (mut app, _) = flat_colors_page(2417, 3000);
+    let t0 = std::time::Instant::now();
+    begin(&mut app, &gpu_ctx()).unwrap();
+    eprintln!("begin {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let idx = app.session.active_index().unwrap();
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let t = app.ui.transform.as_mut().unwrap();
+        t.quad = t.quad.map(|[x, y]| [x + 3.0, y + 2.0]);
+        let t0 = std::time::Instant::now();
+        assert!(crate::transform_tool::exact_display_doc(&mut app, idx).is_some());
+        times.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    eprintln!("document per box position (ms): {times:.1?}");
+    let st = app.session.active().unwrap();
+    let t0 = std::time::Instant::now();
+    let d = (*st.doc).clone();
+    eprintln!("document clone {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    drop(d);
+    let l = st.doc.layer(st.active_layer.unwrap()).unwrap();
+    let m = photocraft_engine::transform_cmds::solid_fill_mask_to_move(&st.doc, l).unwrap().unwrap();
+    let t = app.ui.transform.as_ref().unwrap();
+    let t0 = std::time::Instant::now();
+    let _ = photocraft_engine::transform_cmds::warp_mask(&m, t.rect, t.quad, &t.interpolation).unwrap();
+    eprintln!("warp {:.1} ms ({}, mask content {:?})", t0.elapsed().as_secs_f64() * 1e3, t.interpolation, m.content_bounds());
+    let t0 = std::time::Instant::now();
+    let _ = photocraft_engine::transform_cmds::warp_mask(&m, t.rect, t.quad, "bilinear").unwrap();
+    eprintln!("warp bilinear {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
 }

@@ -773,8 +773,16 @@ fn image_rotation_rotates_every_layer_not_just_the_active_one() {
 fn fill_layers_and_colors() {
     let mut s = session_with_doc();
     s.execute("tools.setColors", json!({"foreground": "#112233"})).unwrap();
+    let mask = s.tools.other_colors;
     s.execute("tools.swapColors", json!({})).unwrap();
     assert_eq!(s.tools.foreground, [1.0, 1.0, 1.0, 1.0]);
+    // The mask's pair swapped with them (user request, 2026-12-10).
+    assert_eq!(s.tools.other_colors, [mask[1], mask[0]]);
+    s.tools.target_mask(true);
+    assert_eq!(s.tools.foreground, mask[1]);
+    s.execute("tools.swapColors", json!({})).unwrap();
+    s.tools.target_mask(false);
+    assert_eq!(s.tools.foreground, [1.0, 1.0, 1.0, 1.0], "on a mask, X leaves the layer's colours");
     s.execute("tools.defaultColors", json!({})).unwrap();
     s.execute("layer.newFillLayer.solidColor", json!({"color": "#ff00ff"})).unwrap();
     assert_eq!(px(&mut s, 1, 1), vec![1.0, 0.0, 1.0, 1.0]);

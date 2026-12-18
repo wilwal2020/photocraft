@@ -155,6 +155,43 @@ fn the_smart_fill_brush_fills_what_a_rough_stroke_meant() {
     assert!(is_red(rgba(&s, colour, 20, 32)));
 }
 
+/// Smart Select (user request, 2026-12-11): the Smart Fill brush's area as a selection, to the
+/// lines, not past them; it adds to a selection without stopping at its edge.
+#[test]
+fn smart_select_selects_what_the_smart_fill_brush_would_fill() {
+    let (mut s, _, colour) = inked(8);
+    let sel = |s: &Session, x: i32, y: i32| s.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0));
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "smart": [[3, 20], [37, 20]], "size": 20});
+    let r = s.execute("select.smart", p.clone()).unwrap();
+    assert_eq!((r["selected"].as_bool(), r["added"].as_bool()), (Some(true), Some(true)));
+    for (x, y) in [(20, 20), (8, 8), (33, 33)] {
+        assert!(sel(&s, x, y) > 0.99, "the box at ({x}, {y})");
+    }
+    for (x, y) in [(1, 20), (38, 20), (20, 2)] {
+        assert_eq!(sel(&s, x, y), 0.0, "past its lines at ({x}, {y})");
+    }
+    assert_eq!(rgba(&s, colour, 20, 20)[3], 0.0, "nothing painted");
+    // Added to a selection of the box's left half, it doesn't stop at that selection's edge.
+    s.execute("select.rect", json!({"x": 0, "y": 0, "width": 20, "height": 40})).unwrap();
+    let mut add = p.clone();
+    add["mode"] = json!("add");
+    s.execute("select.smart", add).unwrap();
+    assert!(sel(&s, 2, 2) > 0.99 && sel(&s, 30, 20) > 0.99 && sel(&s, 38, 20) == 0.0);
+    // Subtracted, the box goes and the rest of the left half stays.
+    let mut sub = p;
+    sub["mode"] = json!("subtract");
+    s.execute("select.smart", sub).unwrap();
+    assert!(sel(&s, 2, 2) > 0.99 && sel(&s, 10, 20) == 0.0);
+    assert!(s.execute("select.smart", json!({})).is_err());
+    // On the line art itself with Refer: Editing Layer, its lines still hold it (the Smart Fill
+    // brush leaves the editing layer out).
+    let (mut s, lines, _) = inked(8);
+    s.active_mut().unwrap().active_layer = Some(lines);
+    let p = json!({"reference": "layer", "closeGap": 4, "antiAlias": false, "smart": [[3, 20], [37, 20]], "size": 20});
+    s.execute("select.smart", p).unwrap();
+    assert!(sel(&s, 20, 20) > 0.99 && sel(&s, 1, 20) == 0.0);
+}
+
 /// With a selection, its edge is a line to the Smart Fill brush (user request): a stroke over
 /// most of the selected part of the box fills that part whole, and nothing outside it.
 #[test]
@@ -724,4 +761,73 @@ fn near_white_paper_on_the_line_layer_is_paper_to_the_smart_fill_brush() {
     let lasso = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "tolerance": 36, "color": RED, "lasso": [[2, 2], [38, 2], [38, 38], [2, 38]]});
     s.execute(FILL_ID, lasso).unwrap();
     assert!(!is_red(rgba(&s, colour, 20, 20)), "the pale flat is not paper");
+}
+
+/// User report, 2026-12-11: the Smart Fill brush's fill had hard edges along thin anti-aliased
+/// lines (their light pixels are within the colour margin, and Area Scaling took the whole line).
+/// With the user's settings and without, no whole pixel of the fill lies next to an empty one.
+#[test]
+fn the_smart_fill_brushs_edge_is_soft_along_thin_lines() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 200, "height": 200, "background": "white"})).unwrap();
+    s.execute("layer.new.layer", json!({"name": "Lines"})).unwrap();
+    let lines = s.active().unwrap().active_layer.unwrap();
+    s.edit("ink", |doc, _| {
+        let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+        // An anti-aliased ring (radius 70, 2.5 px wide) and a wedge from its top into the middle.
+        for y in 0..200 {
+            for x in 0..200 {
+                let (fx, fy) = (x as f32 + 0.5 - 100.0, y as f32 + 0.5 - 100.0);
+                let ring = 1.25 - ((fx * fx + fy * fy).sqrt() - 70.0).abs();
+                let seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+                    let (dx, dy) = (bx - ax, by - ay);
+                    let t = (((fx - ax) * dx + (fy - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    1.0 - ((fx - ax - t * dx).powi(2) + (fy - ay - t * dy).powi(2)).sqrt()
+                };
+                let a = ring.max(seg(-30.0, -64.0, 0.0, 0.0)).max(seg(30.0, -64.0, 0.0, 0.0)).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    surf.fill_rect(Rect::new(x, y, x + 1, y + 1), &[0.0, 0.0, 0.0, a]);
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.new.layer", json!({"name": "Colour"})).unwrap();
+    let colour = s.active().unwrap().active_layer.unwrap();
+    for (label, extra) in [
+        ("user (gap 6, scale 2)", json!({"closeGap": 6, "areaScaling": 2, "scalingMode": "darkest", "tolerance": 49, "autoGap": true, "loops": true, "layerBlocks": true})),
+        ("gap 0, scale 0", json!({"closeGap": 0, "areaScaling": 0, "tolerance": 49})),
+        ("gap 6, scale 0", json!({"closeGap": 6, "areaScaling": 0, "tolerance": 49})),
+        ("gap 0, scale 2", json!({"closeGap": 0, "areaScaling": 2, "scalingMode": "darkest", "tolerance": 49})),
+    ] {
+        let mut p = json!({"reference": "all", "antiAlias": true, "color": RED, "smart": [[60, 120], [140, 120], [100, 150]], "size": 40});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        s.execute(FILL_ID, p).unwrap();
+        let a = |x: i32, y: i32| (rgba(&s, colour, x, y)[3] * 255.0).round() as u8;
+        // Hard steps: a whole pixel next to an empty one, and soft pixels.
+        let (mut hard, mut soft, mut whole) = (0, 0, 0);
+        let mut where_hard = Vec::new();
+        for y in 1..199 {
+            for x in 1..199 {
+                let v = a(x, y);
+                if v == 255 {
+                    whole += 1;
+                    if [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| a(x + dx, y + dy) == 0) {
+                        hard += 1;
+                        if where_hard.len() < 12 {
+                            where_hard.push((x, y));
+                        }
+                    }
+                } else if v > 0 {
+                    soft += 1;
+                }
+            }
+        }
+        assert!(whole > 12_000 && soft > 200, "{label}: whole {whole}, soft {soft}");
+        assert_eq!(hard, 0, "{label}: hard steps at {where_hard:?}");
+        s.execute("edit.undo", json!({})).unwrap();
+    }
 }

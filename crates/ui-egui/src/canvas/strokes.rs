@@ -315,8 +315,18 @@ pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) 
     if d.clear {
         p["mode"] = json!("clear");
     }
-    // Turn Tip with View off changes only how the cursor shows the tip: strokes paint with the
-    // brush's own angle either way (user request).
+    // Turn Tip with View off: the tip keeps its angle on screen, as the cursor shows it
+    // (`brush_cursor::keeps_screen_angle`). Painting the brush's own angle there turned a shaped
+    // tip's dab away from its cursor (user report, 2026-12-08). The turn goes beside the brush's
+    // angle, not into it: there it skewed tips that follow the stroke and flipped the wrong way
+    // with Flip Jitter (user report, 2026-12-13). The Smart Fill brush's round tip (its own
+    // `brush` patch) has no angle to keep.
+    if p.get("brush").is_none()
+        && let Some(xf) = crate::canvas::ViewXform::active(app).filter(|xf| crate::brush_cursor::keeps_screen_angle(app, tool, xf))
+    {
+        let angle = app.session.tools.brush.angle;
+        p["brush"] = json!({"viewTurn": crate::brush_cursor::upright_angle(&xf, angle) - angle});
+    }
     if tool == Tool::Pencil {
         p["autoErase"] = json!(app.ui.tool_options.pencil_auto_erase);
     }
@@ -937,10 +947,12 @@ pub(crate) fn multiple_color_target(app: &PhotocraftApp) -> bool {
 mod tip_angle_tests {
     use super::*;
 
-    /// Brush › Turn Tip with View only changes the cursor (user request): on or off, in a rotated
-    /// view or not, a stroke paints with the brush's own angle.
+    /// Brush › Turn Tip with View off: the stroke paints with the angle that keeps the tip's angle
+    /// on screen in the rotated view, as the cursor shows it, the Brush only; on (the default) the
+    /// brush's own angle. (Painting the own angle with it off turned a shaped tip's dab away from
+    /// its cursor: user report, 2026-12-08.)
     #[test]
-    fn turn_tip_with_view_leaves_the_strokes_angle_alone() {
+    fn strokes_keep_the_tips_screen_angle_when_it_doesnt_turn_with_the_view() {
         let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
         app.sync_views();
@@ -952,6 +964,13 @@ mod tip_angle_tests {
         app.ui.tool_options.brush_tip_turns_with_view = false;
         let xf = crate::canvas::ViewXform::active(&app).unwrap();
         assert!(crate::brush_cursor::keeps_screen_angle(&app, Tool::Brush, &xf), "the cursor keeps the tip upright");
-        assert!(stroke_params(&app, &drag(Tool::Brush), &[]).get("brush").is_none(), "the stroke still turns with the view");
+        let p = stroke_params(&app, &drag(Tool::Brush), &[]);
+        let want = crate::brush_cursor::upright_angle(&xf, 20.0);
+        assert!((p["brush"]["viewTurn"].as_f64().unwrap() as f32 + 20.0 - want).abs() < 1e-3, "{p}");
+        assert!(p["brush"].get("angle").is_none(), "the brush's own angle stays: {p}");
+        assert!((want - 20.0).abs() > 10.0, "the view's turn is taken out: {want}");
+        assert!(stroke_params(&app, &drag(Tool::Eraser), &[]).get("brush").is_none(), "the Brush only");
+        app.ui.views[0].rotation = 0.0;
+        assert!(stroke_params(&app, &drag(Tool::Brush), &[]).get("brush").is_none(), "an upright view changes nothing");
     }
 }

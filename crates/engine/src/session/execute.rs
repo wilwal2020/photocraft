@@ -249,6 +249,13 @@ impl Session {
     /// [`Self::edit`], recording a history state only when `record` is set. An unrecorded change
     /// still marks the document modified and leaves the redo states alone.
     pub(crate) fn edit_with<R>(&mut self, label: &str, record: bool, f: impl FnOnce(&mut Document, &mut Option<LayerId>) -> Result<R>) -> Result<R> {
+        // The line work of the edit before this one is part of what this one starts from, unless
+        // both are one drag.
+        let follows = record && self.line_work_follows(self.coalesce_request.as_deref());
+        if !follows {
+            self.settle_line_work();
+        }
+        let line_work_later = self.line_work_later;
         if record {
             crate::actions_cmds::before_action_edit(self);
         }
@@ -281,7 +288,8 @@ impl Session {
             smart_cmds::refresh_after_filter_mask_edit(&mut doc, id)?;
         }
         // Line Weight layers follow their line art (before the fill caches: it changes masks).
-        let derived = crate::line_weight_cmds::refresh(&before, &mut doc);
+        let wait = follows || (line_work_later && crate::line_weight_cmds::can_wait(&before, &doc));
+        let derived = if wait { photocraft_geom::Rect::EMPTY } else { crate::line_weight_cmds::refresh(&before, &mut doc) };
         drop_unmasked_fill_caches(&before, &mut doc.layers, 0);
         if let Err(error) = photocraft_raster::spill::check_since(scratch_generation).and_then(|()| before.scratch_health()).and_then(|()| doc.scratch_health())
         {
@@ -348,6 +356,9 @@ impl Session {
         st.last_damage = damage;
         st.derived_damage = derived;
         self.samplers_removed += samplers_removed;
+        if wait {
+            self.start_line_work(before);
+        }
         #[cfg(any(test, debug_assertions))]
         {
             self.hint_before = Some(hint_before);
@@ -392,7 +403,7 @@ impl Session {
 /// (deletes, disables, paints or moves one) the pixels no longer cover what shows: a Solid Color
 /// layer kept a square of colour after its mask was deleted (user report). Such a layer draws from
 /// its fill again. Layers the edit added keep theirs.
-fn drop_unmasked_fill_caches(before: &Document, layers: &mut [photocraft_doc::Layer], depth: usize) {
+pub(crate) fn drop_unmasked_fill_caches(before: &Document, layers: &mut [photocraft_doc::Layer], depth: usize) {
     // Documents can nest deeply; past this the layers keep their pixels.
     if depth > 256 {
         return;

@@ -691,15 +691,19 @@ fn region_blocked(s: &Session, p: &Value, color: Option<[f32; 4]>) -> Result<(Op
         }
     }
     let enclosing = lasso.is_some() || stroke.is_some() || smart.is_some();
+    // Smart Select (`selecting`, internal): nothing is filled, so the editing layer is read as any
+    // other (it may be the line art), and the selection it adds to, takes from or replaces is no
+    // line to it.
+    let selecting = flag(p, "selecting", false)?;
     let mut ex = exclusions(p)?;
     // The fill brushes and the lasso go by the line art: the editing layer's own colour (a flat
     // being painted over again, or erased on its mask) isn't a line to them (user request).
-    ex.layer |= enclosing;
+    ex.layer |= enclosing && !selecting;
     let (area, img) = reference_image(s, r, ex, p, enclosing && target == Target::Transparent)?;
     // With a selection, its edge is a line to them (user request): an area the selection cuts
     // off fills to the cut, as one closed off by its lines does.
     let img = match s.active().and_then(|d| d.doc.selection.as_ref()) {
-        Some(sel) if enclosing => {
+        Some(sel) if enclosing && !selecting => {
             let picked = rgba8_image(sel, area);
             let mut img = (*img).clone();
             for (px, m) in img.iter_mut().zip(&picked) {

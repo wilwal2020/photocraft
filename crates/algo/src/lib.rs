@@ -22,9 +22,11 @@ pub mod art_history;
 mod artistic;
 mod artistic_fx;
 pub mod average;
+mod bleed;
 mod blur;
 mod blur2;
 pub mod camera_raw;
+pub mod changed;
 pub mod channel_noise;
 pub mod color_to_alpha;
 pub mod content_aware;
@@ -42,13 +44,16 @@ pub mod exif;
 pub mod faces;
 pub mod features;
 pub mod fill;
+pub mod flats;
 mod fxutil;
 mod gallery;
 pub mod hdr;
 pub mod histogram;
 mod image;
 pub mod inpaint;
+pub mod layer_split;
 pub mod lens;
+pub mod lighting;
 mod lens_flare;
 mod lens_flare_data;
 pub mod line_weight;
@@ -66,6 +71,7 @@ mod par;
 pub mod perspective;
 mod photo_util;
 mod pixelate;
+pub mod joint_upscale;
 pub mod poisson;
 pub mod puppet;
 pub mod pyramid;
@@ -566,6 +572,13 @@ pub enum FilterParams {
         transparency_threshold: f32,
         opacity_threshold: f32,
     },
+    /// Carries the colour of the artwork's edge `width` pixels outwards into the transparency
+    /// around it (see [`bleed`]). Registration marks on a CMYK print sheet of `dpi` pixels per
+    /// inch stay as they are (0: none are looked for).
+    Bleed {
+        width: f32,
+        dpi: f32,
+    },
 
     /// Whole-owner native HDR local adaptation; existing document adjustment remains separate.
     HdrToning(tone::HdrToning),
@@ -682,6 +695,7 @@ impl FilterParams {
         matches!(
             self,
             FilterParams::ColorToAlpha { .. }
+                | FilterParams::Bleed { .. }
                 | FilterParams::SetAlpha { .. }
                 | FilterParams::AlphaCurve { .. }
                 | FilterParams::AlphaToColor
@@ -789,6 +803,7 @@ impl FilterParams {
             FilterParams::Custom { .. } => "Custom",
             FilterParams::HsbHsl { .. } => "HSB/HSL",
             FilterParams::ColorToAlpha { .. } => "Color to Alpha",
+            FilterParams::Bleed { .. } => "Bleed",
             FilterParams::HdrToning(_) => "HDR Toning",
             FilterParams::Percentile(_) => "Percentile",
             FilterParams::ChannelNoise(_) => "Channel Noise",
@@ -841,6 +856,7 @@ fn halo_ext(p: &FilterParams) -> Halo {
         FilterParams::FieldBlur { pins } => r(gallery::reach(pins.iter().map(|p| p.blur).fold(0.0, f32::max))),
         FilterParams::PathBlur { paths } => r(paths.iter().map(|p| p.speed.abs()).fold(0.0, f32::max) / 2.0 + 1.0),
         FilterParams::Custom { .. } => r(2.0),
+        FilterParams::Bleed { width, .. } => Halo::Radius(bleed::reach(*width)),
         FilterParams::DeInterlace { .. } => r(1.0),
         FilterParams::FilterGallery { effects } if artistic_fx::is_global(effects) => Halo::Bounds,
         FilterParams::FilterGallery { effects } => Halo::Radius(artistic_fx::reach(effects)),
@@ -1064,6 +1080,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::ColorToAlpha { color, transparency_threshold, opacity_threshold } => {
             color_to_alpha::color_to_alpha(src, out, ctx, *color, *transparency_threshold, *opacity_threshold)
         }
+        FilterParams::Bleed { width, .. } => bleed::bleed(src, out, ctx, *width),
         FilterParams::DeInterlace { eliminate_even, interpolate } => video::deinterlace(src, out, ctx, *eliminate_even, *interpolate),
         FilterParams::NtscColors => video::ntsc(src, out, ctx),
         FilterParams::FilterGallery { effects } => artistic_fx::run(effects, src, out, ctx),
@@ -1320,7 +1337,7 @@ fn coverage_operation(params: &FilterParams) -> Option<coverage::Operation<'_>> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 /// Dispatch checked whole-domain filters or bounded native tiles, publishing a result only after successful processing
 /// and cancellation checks.
 fn apply_tiled_with_impl(
@@ -1352,6 +1369,20 @@ fn apply_tiled_with_impl(
     }
     let mut out = surface.clone();
     if area.is_empty() {
+        return Some(out);
+    }
+    if let FilterParams::Bleed { width, dpi } = *params
+        && dpi > 0.0
+    {
+        let marks = bleed::marks::find(surface, extent.unwrap_or(bounds), dpi);
+        let rest = FilterParams::Bleed { width, dpi: 0.0 };
+        for mark in &marks {
+            bleed::marks::write(&mut out, None, mark);
+        }
+        let mut out = apply_tiled_with_impl(&out, &rest, area, bounds, selection, tile, extent, ctl, prepare_fast_paths)?;
+        for mark in &marks {
+            bleed::marks::write(&mut out, Some(surface), mark);
+        }
         return Some(out);
     }
     if matches!(params, FilterParams::Average) {

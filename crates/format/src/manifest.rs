@@ -242,6 +242,9 @@ pub struct LayerM {
     /// Line Thinning settings (missing in older files = not a Line Thinning layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_thin: Option<photocraft_doc::LineThin>,
+    /// A Lighting group's settings (missing in older files = not one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<photocraft_doc::LightRig>,
     /// The layer's own XMP packet (missing in older files = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp: Option<String>,

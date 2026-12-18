@@ -628,7 +628,8 @@ fn save_as_group(ui: &mut egui::Ui, obj: &mut Map<String, Value>) {
         ui.add_space(8.0);
         let label = humanize("saveTypes");
         ui.label(RichText::new(tl!(&label)).color(t.text_dim));
-        let shown: Vec<String> = obj.get("saveTypes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let shown: Vec<String> =
+            obj.get("saveTypes").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let next = save_types_editor(ui, &shown);
         obj.insert("saveTypes".into(), json!(next));
     });

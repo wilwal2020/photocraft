@@ -12,7 +12,7 @@
 use photocraft_color::ColorMode;
 use photocraft_doc::Adjustment;
 use photocraft_doc::adjust::{
-    CURVE_MAP_LEN, ChromaticAberration, CurvePoint, HueRange, LevelsChannel, Lighting, Shading, ToneSpace, curve_map, curve_map_outputs,
+    Blur, BlurKind, CURVE_MAP_LEN, ChromaticAberration, CleanGreys, CurvePoint, HueRange, LevelsChannel, Lighting, Shading, ToneSpace, curve_map, curve_map_outputs,
 };
 use serde_json::{Map, Value, json};
 
@@ -379,6 +379,66 @@ pub fn from_params(kind: &str, p: &Value, base: Option<&Adjustment>, mode: Color
                 softness: r.num("softness", b.softness, 0.0, ChromaticAberration::MAX_SOFTNESS)?,
             })
         }
+        "blur" => {
+            let b = match base {
+                Some(Adjustment::Blur(b)) => b.sanitized(),
+                _ => Blur::default(),
+            };
+            let kind = match r.get("type") {
+                None => b.kind,
+                Some(v) => v
+                    .as_str()
+                    .and_then(|s| BLUR_TYPES.iter().find(|(n, _)| *n == s))
+                    .map(|(_, k)| *k)
+                    .ok_or_else(|| bad("blur", "`type` must be gaussian, lens, motion, spin, zoom or surface"))?,
+            };
+            let pct = |key: &str, v: f32| r.num(key, v * 100.0, 0.0, 100.0).map(|v| v / 100.0);
+            let radius = r.num("radius", b.radius, 0.0, Blur::MAX_RADIUS)?;
+            Adjustment::Blur(Blur {
+                kind,
+                radius,
+                radius_y: r.num("radiusY", b.radius_y, 0.0, Blur::MAX_RADIUS)?,
+                linked: r.boolean("linked", b.linked)?,
+                exclude_masked: r.boolean("excludeMasked", b.exclude_masked)?,
+                edge_threshold: pct("edgeThreshold", b.edge_threshold)?,
+                fill_reach: r.num("fillReach", b.fill_reach, 0.0, Blur::MAX_FILL)?,
+                linear: r.boolean("linear", b.linear)?,
+                noise: pct("noise", b.noise)?,
+                noise_gaussian: r.boolean("noiseGaussian", b.noise_gaussian)?,
+                noise_mono: r.boolean("noiseMono", b.noise_mono)?,
+                second_mask_amount: r.boolean("secondMaskAmount", b.second_mask_amount)?,
+                focal_distance: pct("focalDistance", b.focal_distance)?,
+                amount_curve: amount_curve(&r, &b.amount_curve)?,
+                blades: r.num("blades", b.blades as f32, 0.0, 9.0)?.round() as u32,
+                blade_rotation: r.num("bladeRotation", b.blade_rotation, -180.0, 180.0)?,
+                blade_curvature: pct("bladeCurvature", b.blade_curvature)?,
+                highlight_threshold: pct("highlightThreshold", b.highlight_threshold)?,
+                highlight_boost: pct("highlightBoost", b.highlight_boost)?,
+                angle: r.num("angle", b.angle, -180.0, 180.0)?,
+                distance: r.num("distance", b.distance, 0.0, Blur::MAX_DISTANCE)?,
+                center: [pct("centerX", b.center[0])?, pct("centerY", b.center[1])?],
+                surface_threshold: r.num("surfaceThreshold", b.surface_threshold, 1.0, 255.0)?,
+                blur_alpha: r.boolean("blurAlpha", b.blur_alpha)?,
+                draft: false,
+            })
+        }
+        "cleanGreys" => {
+            let b = match base {
+                Some(Adjustment::CleanGreys(g)) => g.sanitized(),
+                _ => CleanGreys::default(),
+            };
+            let pct = |key: &str, v: f32, lo: f32, hi: f32| r.num(key, v * 100.0, lo, hi).map(|v| v / 100.0);
+            Adjustment::CleanGreys(CleanGreys {
+                darkest: pct("darkest", b.darkest, 2.0, 90.0)?,
+                line_width: r.num("lineWidth", b.line_width, 2.0, CleanGreys::MAX_LINE)?,
+                faint: pct("faint", b.faint, 0.0, 100.0)?,
+                complete: r.boolean("complete", b.complete)?,
+                intensity: pct("intensity", b.intensity, 0.0, 100.0)?,
+                dots: r.num("dots", b.dots, 0.0, CleanGreys::MAX_DOT)?,
+                strength: pct("strength", b.strength, -100.0, 100.0)?,
+                keep_colors: r.boolean("keepColors", b.keep_colors)?,
+            })
+        }
         other => return Err(bad("adjustment", format!("unknown adjustment kind `{other}`"))),
     })
 }
@@ -523,6 +583,30 @@ pub fn to_params(adj: &Adjustment) -> Value {
                 "literalCurve": s.literal_curve,
             })
         }
+        Adjustment::Blur(b) => {
+            let pct = |v: f32| (v * 10000.0).round() / 100.0;
+            json!({
+                "type": BLUR_TYPES.iter().find(|(_, k)| *k == b.kind).map_or("gaussian", |(n, _)| *n),
+                "radius": b.radius, "radiusY": b.radius_y, "linked": b.linked,
+                "excludeMasked": b.exclude_masked, "edgeThreshold": pct(b.edge_threshold), "fillReach": b.fill_reach,
+                "linear": b.linear,
+                "noise": pct(b.noise), "noiseGaussian": b.noise_gaussian, "noiseMono": b.noise_mono,
+                "secondMaskAmount": b.second_mask_amount, "focalDistance": pct(b.focal_distance),
+                "amountCurve": curve_arr(&b.amount_curve),
+                "blades": b.blades, "bladeRotation": b.blade_rotation, "bladeCurvature": pct(b.blade_curvature),
+                "highlightThreshold": pct(b.highlight_threshold), "highlightBoost": pct(b.highlight_boost),
+                "angle": b.angle, "distance": b.distance, "centerX": pct(b.center[0]), "centerY": pct(b.center[1]),
+                "surfaceThreshold": b.surface_threshold, "blurAlpha": b.blur_alpha,
+            })
+        }
+        Adjustment::CleanGreys(g) => {
+            let pct = |v: f32| (v * 10000.0).round() / 100.0;
+            json!({
+                "darkest": pct(g.darkest), "lineWidth": g.line_width, "faint": pct(g.faint), "complete": g.complete,
+                "intensity": pct(g.intensity), "dots": g.dots,
+                "strength": pct(g.strength), "keepColors": g.keep_colors,
+            })
+        }
         Adjustment::ChromaticAberration(c) => {
             let pct = |v: f32| (v * 10000.0).round() / 100.0;
             json!({
@@ -568,6 +652,16 @@ pub fn to_params(adj: &Adjustment) -> Value {
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
+
+/// The Blur layer's `type` names.
+const BLUR_TYPES: [(&str, BlurKind); 6] = [
+    ("gaussian", BlurKind::Gaussian),
+    ("lens", BlurKind::Lens),
+    ("motion", BlurKind::Motion),
+    ("spin", BlurKind::Spin),
+    ("zoom", BlurKind::Zoom),
+    ("surface", BlurKind::Surface),
+];
 
 /// Typed, clamped access to optional params.
 struct Reader<'a> {
@@ -783,6 +877,26 @@ fn hue_points(r: &Reader<'_>, base: &[CurvePoint]) -> Result<Vec<CurvePoint>> {
                 pts.push(CurvePoint { input: x as f32 / 255.0, output: y as f32 / 255.0 });
             }
             Ok(photocraft_doc::adjust::sanitized_hue_points(&pts))
+        }
+    }
+}
+
+/// Blur's `amountCurve`: `[[distance, strength], …]` in Curves' 0..255 units. Null or the straight
+/// line is no curve.
+fn amount_curve(r: &Reader<'_>, base: &[CurvePoint]) -> Result<Vec<CurvePoint>> {
+    let err = || bad(r.cmd, "`amountCurve` must be null or an array of up to 16 [distance, strength] pairs in 0..255");
+    match r.p.get("amountCurve") {
+        None => Ok(base.to_vec()),
+        Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => {
+            let a = v.as_array().filter(|a| a.len() <= 16).ok_or_else(err)?;
+            let mut pts = Vec::with_capacity(a.len());
+            for q in a {
+                let q = q.as_array().filter(|q| q.len() == 2).ok_or_else(err)?;
+                let n = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|v| (-1e-6..=255.0 + 1e-6).contains(v));
+                pts.push(CurvePoint { input: n(q.first()).ok_or_else(err)? as f32 / 255.0, output: n(q.get(1)).ok_or_else(err)? as f32 / 255.0 });
+            }
+            Ok(photocraft_doc::adjust::sanitized_amount_curve(&pts))
         }
     }
 }

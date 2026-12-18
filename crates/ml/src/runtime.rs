@@ -42,3 +42,18 @@ pub fn environment(library: &Path) -> Result<ort::environment::Environment, MlEr
     })
     .clone()
 }
+
+/// DirectML on the high-performance GPU; it needs sequential execution without memory patterns.
+#[cfg(windows)]
+pub fn directml(builder: ort::session::builder::SessionBuilder) -> Result<ort::session::builder::SessionBuilder, String> {
+    use ort::ep::directml::PerformancePreference;
+    let ep = ort::ep::DirectML::default().with_performance_preference(PerformancePreference::HighPerformance);
+    let builder = builder.with_memory_pattern(false).map_err(|e| e.to_string())?;
+    let builder = builder.with_parallel_execution(false).map_err(|e| e.to_string())?;
+    builder.with_execution_providers([ep.build().error_on_failure()]).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn directml(_builder: ort::session::builder::SessionBuilder) -> Result<ort::session::builder::SessionBuilder, String> {
+    Err("DirectML is Windows only".into())
+}

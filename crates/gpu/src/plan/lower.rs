@@ -170,7 +170,7 @@ pub fn adjustment_on_gpu(adj: &Adjustment, mode: photocraft_color::ColorMode) ->
 }
 
 /// A tone transfer as the shader's `t_decode`/`t_encode` exponent (0: the sRGB curve).
-fn transfer_exponent(t: Transfer) -> f32 {
+pub(super) fn transfer_exponent(t: Transfer) -> f32 {
     match t {
         Transfer::Srgb => 0.0,
         Transfer::Gamma(g) => g,
@@ -476,12 +476,44 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
         // Planned by `Planner::chromatic` ([`chromatic_program`]); one that changes nothing (no
         // shift, or no colour channels to shift) is the identity here.
         Adjustment::ChromaticAberration(_) => (0, p, None),
+        // Planned by `Planner::blur`, never through here.
+        Adjustment::Blur(_) => (0, p, None),
+        // Planned by `Planner::greys`.
+        Adjustment::CleanGreys(_) => (0, p, None),
     }
 }
 
 /// The `fs_adjust` kinds of Chromatic Aberration's passes (`ca_blur`, `ca_px` in compose.wgsl).
 pub const CA_BLUR_KIND: i32 = 21;
 pub const CA_KIND: i32 = 22;
+
+/// The kinds of `Kernel::Blur` passes (`fs_blur` in compose.wgsl).
+pub const BLUR_PREPARE: i32 = 0;
+pub const BLUR_FILL: i32 = 1;
+pub const BLUR_TAPS: i32 = 2;
+pub const BLUR_STREAK: i32 = 3;
+pub const BLUR_RESOLVE: i32 = 4;
+/// Clean Greys' passes, which read around a pixel as Blur's do and run in the same kernel.
+pub const GREYS_PREPARE: i32 = 5;
+pub const GREYS_LINE: i32 = 6;
+pub const GREYS_TONE: i32 = 7;
+pub const GREYS_RIM: i32 = 8;
+pub const GREYS_DIVIDE: i32 = 9;
+pub const GREYS_RESOLVE: i32 = 10;
+pub const GREYS_STROKE: i32 = 11;
+
+/// Blur taps as LUT rows, x, y and weight one after another (`blur_tap`).
+pub fn tap_rows(taps: &[photocraft_compose::adjust::blur::kernel::Tap]) -> Vec<[f32; 4096]> {
+    taps.chunks(1365)
+        .map(|c| {
+            let mut row = [0.0f32; 4096];
+            for (o, v) in row.iter_mut().zip(c.iter().flatten()) {
+                *o = *v;
+            }
+            row
+        })
+        .collect()
+}
 
 /// The shift pass's parameters and, with softness, the blur's (sigma, radius).
 pub type ChromaticProgram = ([[f32; 4]; 4], Option<(f32, i32)>);

@@ -47,6 +47,8 @@ mod layers;
 mod layers_empty_menu;
 pub mod layers_panel_ui;
 pub mod libraries_ui;
+pub(super) mod lighting_layers_ui;
+pub(super) mod lighting_ui;
 pub(super) mod line_thin_ui;
 pub(super) mod line_weight_ui;
 pub(super) mod mask_props_ui;
@@ -97,6 +99,10 @@ pub(crate) const ADJUSTMENT_MENU: [&[(&str, &str)]; 5] = [
         ("layer.newAdjustmentLayer.gradientMap", "Gradient Map…"),
         // PhotoCraft's own lens look: red and blue fringes shifted against green.
         ("layer.newAdjustmentLayer.chromaticAberration", "Chromatic Aberration…"),
+        // PhotoCraft's own: a blur that leaves what its mask hides out of the blur.
+        ("layer.newAdjustmentLayer.blur", "Blur…"),
+        // PhotoCraft's own: flat greys and grey gradients white, the lines kept.
+        ("layer.newAdjustmentLayer.cleanGreys", "Clean Greys…"),
     ],
     &[("layer.newFillLayer.solidColor", "Solid Color…"), ("layer.newFillLayer.gradient", "Gradient…"), ("layer.newFillLayer.pattern", "Pattern…")],
 ];
@@ -106,10 +112,12 @@ use color::COLOR_FIELD_MIN_H;
 #[cfg(test)]
 use color::color_field_height;
 #[cfg(test)]
-pub(crate) use color::strip_arrows;
-pub(crate) use color::{alert_rows, body_scroll_bar, color_field, color_field_fill_id, field_chips, field_hsva, offer_color_field_fill, other_chips_height, srgb_hsva};
-#[cfg(test)]
 pub(crate) use color::other_chips_rects;
+#[cfg(test)]
+pub(crate) use color::strip_arrows;
+pub(crate) use color::{
+    alert_rows, body_scroll_bar, color_field, color_field_fill_id, field_chips, field_hsva, offer_color_field_fill, other_chips_height, srgb_hsva,
+};
 #[cfg(test)]
 pub(crate) use color::{hsva_color32, hsva_srgb, srgb_bytes};
 #[cfg(test)]
@@ -2101,11 +2109,13 @@ mod opacity_row_layout_tests {
 mod clipping_indicator_tests;
 
 #[cfg(test)]
-mod mask_properties_tests;
+mod lighting_ui_tests;
+#[cfg(test)]
+mod line_thin_ui_tests;
 #[cfg(test)]
 mod line_weight_ui_tests;
 #[cfg(test)]
-mod line_thin_ui_tests;
+mod mask_properties_tests;
 
 #[cfg(test)]
 mod compact_visual_regressions;
@@ -2347,8 +2357,9 @@ mod adjustment_menu_tests {
             assert_eq!(listed.iter().filter(|l| *l == id).count(), 1, "{id}");
         }
         assert_eq!(listed.len(), wanted.len(), "{listed:?}");
-        // The colour group also holds PhotoCraft's own Shading.
-        assert_eq!(super::ADJUSTMENT_MENU.map(|g| g.len()), [3, 3, 9, 5, 3]);
+        // The colour group also holds PhotoCraft's own Shading; the last adjustment group its
+        // Chromatic Aberration, Blur and Clean Greys.
+        assert_eq!(super::ADJUSTMENT_MENU.map(|g| g.len()), [3, 3, 9, 7, 3]);
     }
 }
 

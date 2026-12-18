@@ -102,12 +102,8 @@ const PRESET_KIND: &str = "lineWeight";
 const NAME_MAX: usize = 64;
 
 /// Built-in starting points: (name, the settings they change from the defaults).
-const BUILTIN: [(&str, &str); 4] = [
-    ("Default", "{}"),
-    ("Subtle", r#"{"strength":0.6}"#),
-    ("Bold", r#"{"strength":1.6,"maxAdd":5}"#),
-    ("Joins Only", r#"{"curves":0,"straight":0}"#),
-];
+const BUILTIN: [(&str, &str); 4] =
+    [("Default", "{}"), ("Subtle", r#"{"strength":0.6}"#), ("Bold", r#"{"strength":1.6,"maxAdd":5}"#), ("Joins Only", r#"{"curves":0,"straight":0}"#)];
 
 /// The settings as preset params: every setting but the line art layer, the outline's area and
 /// whether it is drawn, and whether the weight takes the line art's colours (they belong to the
@@ -164,7 +160,8 @@ impl PresetAction {
 /// The Preset row: built-in and saved presets (picking one sets all the settings, one history
 /// step), Save… (names the current settings) and Delete (the saved preset shown).
 fn preset_row(ui: &mut egui::Ui, s: &LineWeight, saved: &[(String, Value)], layer: u64, run: &mut Vec<(&'static str, Value)>) -> Option<PresetAction> {
-    let builtin: Vec<(String, Value)> = BUILTIN.iter().map(|(n, set)| ((*n).to_string(), preset_full(&serde_json::from_str(set).unwrap_or(Value::Null)))).collect();
+    let builtin: Vec<(String, Value)> =
+        BUILTIN.iter().map(|(n, set)| ((*n).to_string(), preset_full(&serde_json::from_str(set).unwrap_or(Value::Null)))).collect();
     let saved: Vec<(String, Value)> = saved.iter().map(|(n, p)| (n.clone(), preset_full(p))).collect();
     settings_preset_row(ui, preset_params(s), &builtin, &saved, photocraft_engine::line_weight_cmds::SET_ID, layer, run)
 }
@@ -230,7 +227,8 @@ pub(crate) fn settings_preset_row(
         let (mut save, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Name:").color(t.text_dim));
-            let r = widgets::text_field_ex(ui, ui.scope_id().with("preset-name-field"), name, "Preset name", 150.0, false, Some(NAME_MAX)).accessible_name("Name:");
+            let r =
+                widgets::text_field_ex(ui, ui.scope_id().with("preset-name-field"), name, "Preset name", 150.0, false, Some(NAME_MAX)).accessible_name("Name:");
             if !r.has_focus() && !r.lost_focus() && name.is_empty() {
                 r.request_focus();
             }
@@ -333,7 +331,11 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             // line art colours it too.
             check(ui, s.color_from_line_art, "colorFromLineArt", "Color from the Line Art", id, &mut run);
             if s.color_from_line_art {
-                ui.label(egui::RichText::new("Each line's weight takes its colour, and layers clipped to the line art colour the weight too.").size(11.0).color(t.text_dim));
+                ui.label(
+                    egui::RichText::new("Each line's weight takes its colour, and layers clipped to the line art colour the weight too.")
+                        .size(11.0)
+                        .color(t.text_dim),
+                );
             }
             ui.add_space(4.0);
             preset = preset_row(ui, s, &saved, id, &mut run);
@@ -387,15 +389,25 @@ pub fn properties(app: &mut PhotocraftApp, ui: &mut egui::Ui, layer: &Layer) {
             ui.add_space(4.0);
             sliders(ui, s, &LEAVE, id, g, &mut run);
             ui.label(
-                egui::RichText::new("To ease weight off part of the page, add a second mask to this layer and paint it: grey thins the added weight, black takes it off.").size(11.0).color(t.text_dim),
+                egui::RichText::new(
+                    "To ease weight off part of the page, add a second mask to this layer and paint it: grey thins the added weight, black takes it off.",
+                )
+                .size(11.0)
+                .color(t.text_dim),
             );
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, "Show Detection", 0.0).on_hover_text("A new layer showing what was taken for lines, hatching, tone and solid black").clicked() {
+            if widgets::secondary_button(ui, "Show Detection", 0.0)
+                .on_hover_text("A new layer showing what was taken for lines, hatching, tone and solid black")
+                .clicked()
+            {
                 run.push((photocraft_engine::line_weight_cmds::DETECTION_ID, json!({"layer": id})));
             }
-            if widgets::secondary_button(ui, "Unlink", 0.0).on_hover_text("Keep the weight as an ordinary fill layer with a mask, to paint on by hand").clicked() {
+            if widgets::secondary_button(ui, "Unlink", 0.0)
+                .on_hover_text("Keep the weight as an ordinary fill layer with a mask, to paint on by hand")
+                .clicked()
+            {
                 run.push((photocraft_engine::line_weight_cmds::UNLINK_ID, json!({"layer": id})));
             }
         });

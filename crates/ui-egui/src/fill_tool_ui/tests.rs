@@ -369,7 +369,11 @@ fn a_tap_that_slides_across_a_line_fills_only_where_it_landed() {
         tool_event(&mut app, ToolEvent::Move { x: 8.0 - slide, y: 20.0, pressure: 1.0 }, none);
         tool_event(&mut app, ToolEvent::Up { x: 8.0 - slide, y: 20.0 }, none);
         let outside = |app: &PhotocraftApp| {
-            if wand { app.session.active().unwrap().doc.selection.as_ref().is_some_and(|s| s.sample_channel(1, 20, 0) > 0.5) } else { alpha(app, colour, 1, 20) > 0.5 }
+            if wand {
+                app.session.active().unwrap().doc.selection.as_ref().is_some_and(|s| s.sample_channel(1, 20, 0) > 0.5)
+            } else {
+                alpha(app, colour, 1, 20) > 0.5
+            }
         };
         assert!(!outside(&app), "wand {wand}: a slide of {slide:.1} px took the outside");
         // A real drag out across the line still takes it.
@@ -398,6 +402,44 @@ fn the_smart_fill_brush_fills_what_a_rough_stroke_meant() {
         assert_eq!(alpha(&app, colour, x, y), 0.0, "past its lines at ({x}, {y})");
     }
     assert_eq!(app.session.active().unwrap().history.undo_label(), Some("Fill Tool"));
+}
+
+/// Smart Select (user request, 2026-12-11): the Magic Wand's second sub tool selects what the
+/// Smart Fill brush would fill, painting nothing, with settings of its own; ⇧ adds, `[` / `]`
+/// size its brush, and a stroke inside the selection paints rather than drags it.
+#[test]
+fn smart_select_selects_what_a_rough_stroke_meant() {
+    let (mut app, colour) = inked();
+    let sel = |app: &PhotocraftApp, x: i32, y: i32| app.session.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0));
+    app.ui.tool = Tool::MagicWand;
+    let f = &mut app.ui.tool_options.wand_fill;
+    f.sub_tool = WandTool::Smart;
+    f.smart.reference = "reference".into();
+    f.smart.anti_alias = false;
+    f.smart.size = 15.0;
+    assert!(drags(&app, Tool::MagicWand) && !acts_on_press(&app, Tool::MagicWand));
+    crate::brush_key_repeat::run(&mut app, "tools.increaseBrushSize", |_| panic!("the painting brush's key"));
+    assert_eq!(app.ui.tool_options.wand_fill.smart.size, 20.0);
+    assert_eq!(app.ui.tool_options.fill_tool.current().size, FillSettings::default().size, "the Fill tool's brush is its own");
+    drag(&mut app, &[[3.0, 20.0], [20.0, 20.0], [37.0, 20.0]]);
+    for (x, y) in [(20, 20), (8, 8), (20, 32)] {
+        assert!(sel(&app, x, y) > 0.99, "the box at ({x}, {y})");
+    }
+    for (x, y) in [(1, 20), (38, 20), (20, 2)] {
+        assert_eq!(sel(&app, x, y), 0.0, "past its lines at ({x}, {y})");
+    }
+    assert_eq!(alpha(&app, colour, 20, 20), 0.0, "nothing painted");
+    assert_eq!(app.session.active().unwrap().history.undo_label(), Some("Smart Select"));
+    // A stroke inside the selection in New mode selects again, not drags the outline.
+    drag(&mut app, &[[10.0, 20.0], [30.0, 20.0]]);
+    assert!(sel(&app, 20, 20) > 0.99 && sel(&app, 1, 20) == 0.0);
+    // Back to the wand: a click.
+    app.ui.tool_options.wand_fill.sub_tool = WandTool::Wand;
+    assert!(!drags(&app, Tool::MagicWand) && acts_on_press(&app, Tool::MagicWand));
+    let back: WandFill = serde_json::from_value(serde_json::to_value(&app.ui.tool_options.wand_fill).unwrap()).unwrap();
+    assert_eq!(back, app.ui.tool_options.wand_fill);
+    let old: WandFill = serde_json::from_value(json!({"closeGap": 4.0})).unwrap();
+    assert_eq!((old.sub_tool, old.smart.size), (WandTool::Wand, FillSettings::default().size));
 }
 
 /// The Smart Fill brush starts from the click's settings (tuned for the line art in use) and keeps
@@ -462,7 +504,8 @@ fn the_smart_fill_brushs_right_button_paints_or_fills() {
         let (req, _rx) = ControlRequest::new("ui.pointer", json!({"button": "right", "events": events}));
         assert!(matches!(handle(app, &ctx, &req), Outcome::Done(_)));
     };
-    let stroke = json!([{"kind": "down", "x": 3, "y": 20}, {"kind": "move", "x": 20, "y": 20}, {"kind": "move", "x": 37, "y": 20}, {"kind": "up", "x": 37, "y": 20}]);
+    let stroke =
+        json!([{"kind": "down", "x": 3, "y": 20}, {"kind": "move", "x": 20, "y": 20}, {"kind": "move", "x": 37, "y": 20}, {"kind": "up", "x": 37, "y": 20}]);
     let steps = |app: &PhotocraftApp| app.session.active().unwrap().history.past_len();
     let setup = |choice: SmartRight| {
         let (mut app, colour) = inked();
@@ -548,7 +591,12 @@ fn the_smart_fill_brush_takes_every_pointer_move() {
     h.run_steps(1);
     let n = h.state().drag.as_ref().map_or(0, |d| d.points.len());
     assert!(n >= 6, "every move of the frame: {n} points");
-    h.event(egui::Event::PointerButton { pos: c + egui::vec2(18.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton {
+        pos: c + egui::vec2(18.0, 0.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
     h.run_steps(2);
     assert!(h.state().drag.is_none(), "the release ends it");
 }
@@ -719,6 +767,34 @@ fn a_right_button_stroke_starts_where_it_was_pressed() {
     let xs: Vec<f64> = h.state().drag.as_ref().unwrap().points.iter().map(|p| p[0]).collect();
     assert!(xs.windows(2).all(|w| w[1] - w[0] < 2.0), "no jump between the press and the drag: {xs:?}");
     press(&mut h, right, start + egui::vec2(12.0, 0.0), false);
+}
+
+/// ⇧ with the Smart Fill brush's right button as the Brush: the line from the last stroke's end
+/// is drawn when the button goes down, not when it comes up (user request, 2026-12-10). The
+/// release adds nothing more, and it is one step.
+#[test]
+fn a_shift_right_press_dabs_on_the_press() {
+    use egui::{Event, Modifiers, PointerButton, vec2};
+    let (mut h, colour, c) = chord_harness();
+    // A first dab, at (8, 20).
+    press(&mut h, PointerButton::Secondary, c, true);
+    press(&mut h, PointerButton::Secondary, c, false);
+    h.run_steps(2);
+    assert!(h.state().drag.is_none());
+    let n = past(&h);
+    let at = c + vec2(10.0, 0.0);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::SHIFT });
+    h.run_steps(1);
+    assert!(h.state().drag.as_ref().is_some_and(|d| d.tool == Tool::Brush), "the stroke began on the press");
+    h.run_steps(1);
+    assert!(alpha(h.state(), colour, 13, 20) > 0.5 || h.state().drag.as_ref().is_some_and(|d| d.points.len() >= 2), "the line to the press is under way");
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::SHIFT });
+    h.run_steps(2);
+    assert!(h.state().drag.is_none(), "the release ends it");
+    assert!(alpha(h.state(), colour, 13, 20) > 0.5, "the line between the two");
+    assert_eq!(past(&h), n + 1, "one step, no second dab on the release");
 }
 
 /// Both buttons held after their fill, a drag fills on as the Fill tool's drag does: each like

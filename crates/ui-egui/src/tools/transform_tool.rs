@@ -55,9 +55,9 @@ use draw::scale_values;
 pub(crate) use draw::{Readout, live_readout, styled_frame};
 pub(crate) use draw::{carries_selection_of, moves_selection, selection_ants};
 pub use draw::{draw_content, draw_overlay};
-pub(crate) use exact::display_doc as exact_display_doc;
 #[cfg(test)]
 use draw::{front_vertices, handle_anchor};
+pub(crate) use exact::{display_doc as exact_display_doc, in_use as exact_in_use};
 pub(crate) use options_bar::position_size_fields;
 #[cfg(test)]
 use options_bar::{
@@ -145,6 +145,10 @@ pub(crate) struct OpenArea {
     /// The document revision the preview was built from.
     pub revision: u64,
     pub area: photocraft_geom::Rect,
+    /// The last document the canvas was given with a Solid Color layer's mask (or a blending
+    /// layer) moved ([`exact::display_doc`]) and where it differs from the document, kept past
+    /// the box for the commit's and cancel's redraw.
+    pub exact: Option<(u64, photocraft_geom::Rect)>,
 }
 
 /// The canvas damage between the document and an open box's preview of it, either way, at the
@@ -157,6 +161,9 @@ pub(crate) fn damage(
     now: (u64, u64),
     last_damage: Option<photocraft_geom::Rect>,
 ) -> Option<photocraft_geom::Rect> {
+    if let Some(r) = exact::damage(app, doc, seen, now, last_damage) {
+        return Some(r);
+    }
     let o = app.transform_area.filter(|o| o.doc == doc)?;
     let opening = seen.1 == 0 && now.1 == o.key && seen.0 == o.revision && now.0 == o.revision;
     let canceled = seen.1 == o.key && now.1 == 0 && seen.0 == o.revision && now.0 == o.revision;

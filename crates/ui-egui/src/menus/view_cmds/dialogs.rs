@@ -90,6 +90,9 @@ pub fn reset_form(f: &mut Map<String, Value>) {
 }
 
 pub(super) fn label_of(key: &str) -> String {
+    if key.starts_with("nanoBanana") {
+        return crate::filter_dialog::label(key);
+    }
     // A name that already reads as text ("iPhone 14 Pro Max", "Web 1920") is not camelCase.
     if key.contains(' ') {
         return tl!(key).to_owned();
@@ -160,6 +163,32 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
             {
                 continue;
             }
+            // Generative Fill's Nano Banana options show only for Nano Banana, and go back to
+            // their defaults for the other models (user requests, 2026-12-09).
+            if f.get("__command").and_then(Value::as_str) == Some("edit.generativeFill") {
+                let model = f.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
+                let shown = match k.as_str() {
+                    "object" => model == "nanoBanana3",
+                    "onlyChanged" => model.starts_with("nanoBanana") && f.get("object") != Some(&json!(true)),
+                    _ => true,
+                };
+                if !shown {
+                    match k.as_str() {
+                        "object" => f.insert(k, json!(false)),
+                        _ => f.insert(k, json!("auto")),
+                    };
+                    continue;
+                }
+            }
+            // Split into Layers: filling behind is a choice only of the quick map (complete layers
+            // are always drawn behind).
+            if f.get("__command").and_then(Value::as_str) == Some("layer.splitIntoLayers")
+                && k == "fillBehind"
+                && f.get("method").and_then(Value::as_str) != Some("map")
+            {
+                f.insert(k, json!(true));
+                continue;
+            }
             let v = f.get(&k).cloned().unwrap_or(Value::Null);
             if k == "naming" && f.get("__command").and_then(Value::as_str) == Some("file.automate.batch") {
                 let label = ui.label(tl!("File Naming"));
@@ -225,8 +254,8 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                             } else if k == "prompt" && f.get("__command").and_then(Value::as_str) == Some("edit.generativeFill") {
                                 // Wraps and grows with a long prompt; ▾ offers the ones last used
                                 // (user request, 2026-11-25).
-                                use crate::widgets::prompt_field::{Grow, prompt_field};
                                 use crate::widgets::prompt_field::ListedPrompt;
+                                use crate::widgets::prompt_field::{Grow, prompt_field_with_last};
                                 let mut listed: Vec<ListedPrompt> = f
                                     .get(RECENT_PROMPTS)
                                     .and_then(Value::as_array)
@@ -239,7 +268,19 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                prompt_field(ui, ui.scope_id().with(("form-prompt", &k)), &mut s, "", 320.0, Grow::Tall, &mut listed).accessible_name(label(&k));
+                                // ↺ at its left enters the prompt last used (user request, 2026-12-12).
+                                let last = f.get(LAST_PROMPT).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
+                                prompt_field_with_last(
+                                    ui,
+                                    ui.scope_id().with(("form-prompt", &k)),
+                                    &mut s,
+                                    "",
+                                    320.0,
+                                    Grow::Tall,
+                                    &mut listed,
+                                    Some(last.as_deref()),
+                                )
+                                .accessible_name(label(&k));
                                 f.insert(RECENT_PROMPTS.into(), listed_json(&listed));
                             } else {
                                 ui.horizontal(|ui| {
@@ -272,6 +313,11 @@ pub fn form_body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     });
     if let Some(key) = browse {
         f.insert(crate::dialogs::BROWSE_FIELD.into(), json!(key));
+    }
+    if let Some(note) = f.get("__note").and_then(Value::as_str) {
+        ui.add_space(6.0);
+        ui.set_max_width(420.0);
+        ui.add(egui::Label::new(egui::RichText::new(note).color(crate::theme::Tokens::get(ui.ctx()).text_dim)).wrap());
     }
     camera_data(ui, f);
 }
@@ -316,6 +362,8 @@ fn listed_json(listed: &[crate::widgets::prompt_field::ListedPrompt]) -> Value {
 const BATCH_QUALITY: &str = "__batchQuality";
 /// Generative Fill's recent prompts, for the prompt field's ▾ (a shell field, never a parameter).
 const RECENT_PROMPTS: &str = "__recentPrompts";
+/// The prompt last used, for Generative Fill's ↺ button.
+const LAST_PROMPT: &str = "__lastPrompt";
 /// How many recent prompts Generative Fill keeps (user request, 2026-12-03): a setting of the
 /// dialog, saved as it changes, never a parameter.
 const KEEP_PROMPTS: &str = "__keepPrompts";
@@ -604,10 +652,87 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
         // the prompt as typed.
         "edit.generativeFill" => {
             let model = crate::dialog_memory::generative_model(app);
-            let mut fields = json!({"prompt": "", "model": model});
+            let (object, only_changed) = crate::dialog_memory::generative_settings(app);
+            // Nano Banana 3 can draw a new object cut out on its own layer, and either Nano
+            // Banana's whole-page edit keeps the page's own pixels where nothing changed.
+            let mut fields = json!({
+                "prompt": "", "model": model, "object": object, "onlyChanged": only_changed,
+                "__order": ["prompt", "model", "object", "onlyChanged"],
+                "__labels": {
+                    "object": tl!("New object on its own layer (cut out)"),
+                    "onlyChanged": tl!("Keep unchanged parts sharp"),
+                    "auto": tl!("When the whole page is selected"), "always": tl!("Always"), "never": tl!("Never")
+                }
+            });
             fields[RECENT_PROMPTS] = listed_json(&crate::dialog_memory::prompt_list(app));
+            fields[LAST_PROMPT] = json!(crate::dialog_memory::last_prompt(app).unwrap_or_default());
             fields[KEEP_PROMPTS] = json!(crate::dialog_memory::recent_limit(app));
-            dialog(app, fields, json!({"model": crate::dialog_memory::generative_models()}))
+            dialog(app, fields, json!({"model": crate::dialog_memory::generative_models(), "onlyChanged": ["auto", "always", "never"]}))
+        }
+        // Flat colours from Nano Banana 3: bright and all different, or natural ones for reference.
+        "layer.makeFlatColors" => {
+            let _ = crate::ai_funds_ui::Ledger::of(app);
+            let (low, high) = (crate::ai_funds_ui::price(0.06), crate::ai_funds_ui::price(0.10));
+            let note = crate::i18n::fmt(
+                tl!(
+                    "Nano Banana 3 colors the visible line art, or the selected part of it. The picture is sent to Google and costs about {low} to {high}, twice that with the second look."
+                ),
+                &[("low", &low), ("high", &high)],
+            );
+            let (colors, reach, keep_layer, review) = crate::dialog_memory::flat_colors(app);
+            dialog(
+                app,
+                json!({
+                    "colors": colors, "prompt": "", "reach": reach, "keepLayer": keep_layer, "review": review, "__order": ["colors", "prompt", "review", "reach", "keepLayer"], "__note": note,
+                    "__labels": {
+                        "distinct": tl!("Distinct (easy to tell apart)"), "natural": tl!("Natural"), "prompt": tl!("Notes (optional)"),
+                        "reach": tl!("Reach under the colors above (px)"),
+                        "keepLayer": tl!("Also keep Nano Banana's own picture (a hidden layer)"),
+                        "review": tl!("Second look: Nano Banana 3 checks and fixes its colors (costs as much again)")
+                    }
+                }),
+                json!({"colors": ["distinct", "natural"]}),
+            )
+        }
+        // Split into Layers (user requests, 2026-12-09): Google's own layers, each drawn whole
+        // (the default), or the quicker map; priced first.
+        "layer.splitIntoLayers" => {
+            let (w, h, _) = doc?;
+            let _ = crate::ai_funds_ui::Ledger::of(app);
+            let range = |(low, high): (f64, f64)| {
+                if high > low {
+                    crate::i18n::fmt(tl!("{low} to {high}"), &[("low", &crate::ai_funds_ui::price(low)), ("high", &crate::ai_funds_ui::price(high))])
+                } else {
+                    crate::ai_funds_ui::price(low)
+                }
+            };
+            let complete = range(photocraft_engine::split_layers_cmds::price_layers());
+            let both = range(photocraft_engine::split_layers_cmds::price(true, (w, h)));
+            let one = crate::ai_funds_ui::price(photocraft_engine::split_layers_cmds::price(false, (w, h)).0);
+            let note = crate::i18n::fmt(
+                tl!(
+                    "Nano Banana 3 puts each figure and object on its own layer, made of your own pixels where it is seen. Complete layers: each is also drawn whole where something in front of it hides it, and the background behind them all, so a layer can be moved; about {complete}, a few minutes. Quick: only the background is drawn behind the figures; about {both} ({one} without filling behind), a minute or two. The picture is sent to Google. The layers shown now are hidden, not deleted."
+                ),
+                &[("complete", &complete), ("both", &both), ("one", &one)],
+            );
+            dialog(
+                app,
+                json!({
+                    "prompt": "", "method": "complete", "fillBehind": true, "__order": ["prompt", "method", "fillBehind"], "__note": note,
+                    "__labels": {
+                        "prompt": tl!("Notes (optional)"), "method": tl!("Layers"), "fillBehind": tl!("Fill in behind the figures"),
+                        "complete": tl!("Complete (hidden parts drawn in)"), "map": tl!("Quick (background only)")
+                    }
+                }),
+                json!({"method": ["complete", "map"]}),
+            )
+        }
+        // Lighting (user request 2026-12-09): where the shapes and the shadows' depth come from.
+        // Its own window (user request, 2026-12-09): it stays open while the line art and flat
+        // layers are picked in the Layers panel.
+        "layer.new.lighting" => {
+            crate::lighting_layers_ui::open_new(app);
+            Some(Ok(json!({})))
         }
         "file.scripts.loadFilesIntoStack" => Some(Ok(json!({"dialog": crate::stack_dialog::open(app)}))),
         // Photography automation (photo_cmds / lens_cmds): a folder (or the open documents).

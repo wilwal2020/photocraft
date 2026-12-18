@@ -184,6 +184,10 @@ pub struct JobsUi {
     /// The prompt of the Generative Fill last started (`None`: none typed), for its progress
     /// window.
     pub(crate) generative_prompt: Option<String>,
+    /// A job besides Edit › Generative Fill that gets its progress window: the Remove tool's
+    /// stroke filled by a generative model (user request, 2026-12-10: the window only played for
+    /// the one in Edit).
+    pub(crate) generative_job: Option<photocraft_engine::jobs::JobId>,
 }
 
 /// Run command `id`: in the background when background jobs are on and the command is a job
@@ -391,6 +395,7 @@ pub fn start_save(
     save: SaveFileFn,
     automation: bool,
 ) -> Result<Option<(String, Vec<String>)>, String> {
+    app.session.settle_line_work();
     let st = app.session.active().ok_or("no document")?;
     if let Some(j) = app.session.job_on(st.doc.id) {
         // The engine's wording for a command refused while a job runs.
@@ -486,15 +491,39 @@ fn close_after_saves(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Puts in the Line Weight masks an edit left to a thread, when they are done. A press or a key
+/// waits for them: the tool or command it starts then has the whole edit to work from.
+fn line_work(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    app.session.set_line_work_later(app.background_jobs);
+    if !app.session.line_work_pending() {
+        return;
+    }
+    let started = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. })));
+    if started {
+        app.session.settle_line_work();
+    } else if !app.session.poll_line_work() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
 /// Per frame: apply finished jobs and react to them; keep frames coming while jobs run; Esc
 /// cancels the job in view.
 pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     crate::ai_funds_ui::tick(app);
-    for e in app.session.poll_jobs() {
+    line_work(app, ctx);
+    let applying = web_time::Instant::now();
+    let events = app.session.poll_jobs();
+    let finished = events.first().map(|e| e.command.clone());
+    for e in events {
         let ended = crate::ai_funds_ui::Ended::of(&e);
         on_event(app, ctx, e);
         // What a Nano Banana generation cost, after the job's own status.
         crate::ai_funds_ui::after_job(app, &ended, photocraft_engine::generative::nano_banana::billed());
+    }
+    // A slow frame's log line names the command that made it: here, the job whose result was put
+    // in the document on this thread.
+    if let Some(command) = finished {
+        app.perf.stage.command(&format!("{command} (its result)"), applying.elapsed().as_secs_f64() * 1000.0);
     }
     // A focused open tab that ended (or was cancelled elsewhere) gives way to the documents.
     if app.jobs.focus.is_some_and(|j| !app.jobs.opens.iter().any(|o| o.job == j)) {
@@ -532,6 +561,9 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
 /// unapplied on an otherwise idle event loop (notably Wayland): its document would remain locked,
 /// making Undo and Redo appear unavailable.
 pub fn keep_polling(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
+    if app.session.line_work_pending() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
     if !app.session.has_jobs() {
         return false;
     }
@@ -984,7 +1016,7 @@ pub fn dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
             j
         }
     };
-    if j.command == "edit.generativeFill" {
+    if j.command == "edit.generativeFill" || app.jobs.generative_job == Some(j.id) {
         if generative::show(ctx, &j, app.jobs.generative_prompt.as_deref()) {
             cancel(app, j.id);
         }
@@ -1008,7 +1040,7 @@ pub fn dialog(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(percent(&j)).color(t.text_faint).size(11.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(elapsed(j.elapsed_ms)).color(t.text_faint).size(11.5));
+                ui.label(RichText::new(elapsed_and_left(&j)).color(t.text_faint).size(11.5));
             });
         });
         ui.add_space(12.0);
@@ -1046,6 +1078,31 @@ fn batch_interrupt_dialog(app: &mut PhotocraftApp, ctx: &egui::Context, id: JobI
     });
     if let Some(continue_next) = decision {
         app.session.decide_batch_interrupt_job(id, continue_next);
+    }
+}
+
+/// How long is left, in words ("About 35 s left"), for a job timed by earlier ones like it
+/// ([`photocraft_engine::timings`]); `None` for any other.
+fn left(j: &JobInfo) -> Option<String> {
+    let s = j.left_ms? / 1000.0;
+    if !s.is_finite() {
+        return None;
+    }
+    // In steps: it is an estimate, and a number that flickers reads as one that doesn't know.
+    Some(if s < 5.0 {
+        tl!("A few seconds left").to_string()
+    } else if s < 90.0 {
+        crate::i18n::fmt(tl!("About {n} s left"), &[("n", &format!("{:.0}", (s / 5.0).ceil() * 5.0))])
+    } else {
+        crate::i18n::fmt(tl!("About {n} min left"), &[("n", &format!("{:.0}", (s / 60.0).round()))])
+    })
+}
+
+/// The time the job has taken, and about how long is left when that is known.
+fn elapsed_and_left(j: &JobInfo) -> String {
+    match left(j) {
+        Some(left) => format!("{}  ·  {left}", elapsed(j.elapsed_ms)),
+        None => elapsed(j.elapsed_ms),
     }
 }
 

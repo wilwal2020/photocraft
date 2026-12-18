@@ -177,7 +177,12 @@ pub fn smart_region_beside(
             (fill, free) = (f, fr);
         }
     }
-    to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free))
+    // How inky each pixel is against the paper, for the soft edge along lines the margin let in.
+    let ink = match target {
+        Target::Transparent => strengths(&img, |p| difference(p, [0; 4])),
+        Target::WhiteAndTransparent => strengths(&img, darkness),
+    };
+    to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free), Some((&ink, margin)))
 }
 
 /// The Close Gap widths Auto Close Gap tries after `gap`, widest last (`AUTO_GAP_STEPS` px wider;

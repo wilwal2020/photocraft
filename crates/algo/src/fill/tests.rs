@@ -380,7 +380,7 @@ fn click_region_whole_page(img: &[[u8; 4]], area: Rect, seed: (i32, i32), o: &Fi
     follow_valleys(&mut fill, &free, &strength, w, h);
     scale(&mut fill, &strength, &free, w, h, o);
     cover_inner_ink(&mut fill, &free, w, h);
-    to_region(&fill, w, h, area, o.anti_alias, Some(&free))
+    to_region(&fill, w, h, area, o.anti_alias, Some(&free), Some((&strength, margin)))
 }
 
 /// Random line art: thick strokes (2–4 px, so no area touches another one corner to corner),
@@ -769,7 +769,7 @@ fn a_real_page_click_stage_timings() {
         scale(&mut fill, &cs, &free, cw, ch, &o);
         lap(5, &mut t);
         let carea = Rect::new(cx0 as i32, cy0 as i32, cx1 as i32, cy1 as i32);
-        let r = to_region(&fill, cw, ch, carea, true, Some(&free));
+        let r = to_region(&fill, cw, ch, carea, true, Some(&free), None);
         lap(6, &mut t);
         let whole = Instant::now();
         let r2 = click_region(&px, area, ((si % w) as i32, (si / w) as i32), &o);

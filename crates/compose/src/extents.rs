@@ -397,6 +397,8 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
             }
             acc
         }
+        // Blurred transparency spreads what is beneath past its edges.
+        LayerContent::Adjustment(a) if crate::composite::changes_alpha(a) => return None,
         LayerContent::Adjustment(_) => Rect::EMPTY,
         _ => layer_bounds(layer, canvas),
     };
@@ -542,7 +544,10 @@ pub fn change_bounds_in(layers: &[Layer], k: usize, ancestors: &Ancestors, depth
 /// backdrop wherever they draw, and a knockout reveals what lies beneath it: both stay `None`.
 pub fn adjustment_reach(layers: &[Layer], k: usize, ancestors: &Ancestors, depth: photocraft_color::SampleType, canvas: Rect) -> Option<Rect> {
     let layer = layers.get(k)?;
-    if layers.get(k + 1).is_some_and(|above| above.clipped) || layer.advanced.knockout != photocraft_doc::Knockout::None {
+    if matches!(&layer.content, LayerContent::Adjustment(a) if crate::composite::changes_alpha(a))
+        || layers.get(k + 1).is_some_and(|above| above.clipped)
+        || layer.advanced.knockout != photocraft_doc::Knockout::None
+    {
         return None;
     }
     let mask = adjustment_quantum(depth).is_none().then(|| adjustment_mask_bounds(layer)).flatten();

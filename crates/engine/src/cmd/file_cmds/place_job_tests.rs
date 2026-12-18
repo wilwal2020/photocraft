@@ -583,3 +583,43 @@ fn the_flatten_size_error_names_the_place_command() {
     let JobOutcome::Failed(err) = &e.outcome else { panic!("{e:?}") };
     assert!(err.contains("file.placeLinked"), "{err}");
 }
+
+/// CMYK PDFs are read as CMYK (user request): placed, their inks stay in a CMYK document and
+/// become the colour they print as in an RGB one, and where the page is empty both are clear.
+#[test]
+fn a_cmyk_pdf_is_placed_in_documents_of_either_mode() {
+    let content = "0 1 1 0 k 0 0 50 50 re f 0 0 0 1 k 0 50 50 50 re f";
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<<>>/Contents 4 0 R>>".to_string(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()),
+    ];
+    let (mut pdf, mut at) = ("%PDF-1.4\n".to_string(), Vec::new());
+    for (i, o) in objects.iter().enumerate() {
+        at.push(pdf.len());
+        pdf += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    }
+    let xref = pdf.len();
+    pdf += "xref\n0 5\n0000000000 65535 f \n";
+    at.iter().for_each(|a| pdf += &format!("{a:010} 00000 n \n"));
+    pdf += &format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF");
+    let dir = tmp("cmyk-pdf");
+    let path = join(&dir, "inks.pdf");
+    std::fs::write(&path, pdf).unwrap();
+    for (mode, smart) in [("rgb", true), ("rgb", false), ("cmyk", true), ("cmyk", false)] {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 100, "height": 100, "mode": mode, "resolution": 72})).unwrap();
+        s.execute("file.placeEmbedded", json!({"path": path, "smartObject": smart})).unwrap();
+        let d = s.active().unwrap();
+        let surf = d.doc.layer(d.active_layer.unwrap()).unwrap().surface().unwrap();
+        let (ink, black, empty) = (surf.pixel(25, 75), surf.pixel(25, 25), surf.pixel(75, 50));
+        assert!(empty.last().unwrap().abs() < 0.01 && *ink.last().unwrap() > 0.99, "{mode} {smart}: {ink:?} {empty:?}");
+        if mode == "cmyk" {
+            assert_eq!((&ink[..4], &black[..4]), (&[0.0, 1.0, 1.0, 0.0][..], &[0.0, 0.0, 0.0, 1.0][..]), "{smart}: the file's own inks");
+        } else {
+            assert!(ink[0] > 0.8 && ink[1] < 0.3 && ink[2] < 0.3, "{smart}: red: {ink:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

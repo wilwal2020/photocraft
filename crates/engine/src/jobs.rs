@@ -95,6 +95,8 @@ pub struct JobCtx {
 
 #[derive(Default)]
 struct Shared {
+    /// The job's timed steps, when it has any ([`JobCtx::plan`]), and when they began.
+    steps: Mutex<Option<(crate::timings::Run, f64)>>,
     /// [`CANCEL_REQUESTED`], [`WORK_FINISHED`] and [`COMMITTED`] bits. One atomic orders a cancel
     /// against [`JobCtx::commit`] and against the worker finishing, so exactly one of them wins.
     state: AtomicU8,
@@ -152,9 +154,10 @@ impl JobCtx {
     }
 
     /// Report progress in `0.0..=1.0` with a short status (empty keeps the previous one).
-    /// Progress never goes backwards: a lower value than already reported is ignored.
+    /// Progress never goes backwards: a lower value than already reported is ignored. A job with
+    /// timed steps ([`Self::plan`]) goes by those, not by `fraction`.
     pub fn progress(&self, fraction: f32, message: &str) {
-        if fraction.is_finite() {
+        if fraction.is_finite() && self.steps().is_none() {
             self.shared.progress.fetch_max(fraction.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
         if !message.is_empty() {
@@ -163,6 +166,50 @@ impl JobCtx {
                 message.clone_into(&mut m);
             }
         }
+    }
+
+    fn steps(&self) -> std::sync::MutexGuard<'_, Option<(crate::timings::Run, f64)>> {
+        self.shared.steps.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `f` on the job's timed steps, with the seconds since they began.
+    fn with_steps<R>(&self, f: impl FnOnce(&mut crate::timings::Run, f64) -> R) -> Option<R> {
+        self.steps().as_mut().map(|(run, since)| f(run, (now_ms() - *since) / 1000.0))
+    }
+
+    /// The steps this job goes through, with the time each is expected to take: from now on its
+    /// progress is the share of that time that has passed ([`crate::timings`]).
+    pub fn plan(&self, plan: crate::timings::Plan) {
+        *self.steps() = Some((crate::timings::Run::new(plan), now_ms()));
+    }
+
+    /// From here on the job reports its progress itself again ([`Self::progress`]).
+    pub fn unplan(&self) {
+        *self.steps() = None;
+    }
+
+    /// The planned step `what` begins (the one before it is done), with a status message (empty
+    /// keeps the previous one).
+    pub fn begin(&self, what: &str, message: &str) {
+        self.with_steps(|run, now| run.begin(what, now));
+        self.progress(0.0, message);
+    }
+
+    /// [`Self::begin`], then `f` with this job's cancellation. A step that fails isn't kept as a
+    /// time to go by.
+    pub fn timed<R, E>(&self, what: &str, message: &str, f: impl FnOnce(&Interrupt) -> std::result::Result<R, E>) -> std::result::Result<R, E> {
+        self.begin(what, message);
+        let cancel = || self.cancelled();
+        let r = f(&Interrupt::cancel_only(&cancel));
+        if r.is_err() {
+            self.with_steps(|run, _| run.failed());
+        }
+        r
+    }
+
+    /// Seconds left by the job's timed steps; `None` for a job without them.
+    pub fn seconds_left(&self) -> Option<f64> {
+        self.with_steps(|run, now| run.left(now))
     }
 
     /// Has the job been cancelled? Long loops check this and stop early.
@@ -341,8 +388,11 @@ impl JobCtx {
         if self.cancelled() { Err(EngineError::Cancelled) } else { Ok(()) }
     }
 
-    /// Progress reported so far (`0.0..=1.0`).
+    /// Progress so far (`0.0..=1.0`): what was reported, or by the job's timed steps.
     pub fn fraction(&self) -> f32 {
+        if let Some(f) = self.with_steps(|run, now| run.fraction(now)).filter(|f| f.is_finite()) {
+            self.shared.progress.fetch_max(f.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
         f32::from_bits(self.shared.progress.load(Ordering::Relaxed))
     }
 
@@ -449,6 +499,9 @@ pub struct JobInfo {
     pub progress: f32,
     pub message: String,
     pub elapsed_ms: f64,
+    /// About how long is left, for a job whose steps have been timed before ([`crate::timings`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<f64>,
     /// The command's result (done), including partial outputs from a cancelled batch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -579,6 +632,7 @@ impl Running {
             progress: self.ctx.fraction(),
             message: self.ctx.message(),
             elapsed_ms: now_ms() - self.started_ms,
+            left_ms: self.ctx.seconds_left().map(|s| s * 1000.0),
             result: None,
             error: None,
             error_kind: None,
@@ -772,6 +826,8 @@ pub fn run<T: Send + 'static>(
         health()?;
         let generation = photocraft_raster::spill::read_error_generation();
         let value = work(ctx)?;
+        // The last timed step is done; the time to apply the result isn't part of it.
+        ctx.with_steps(|run, now| run.end(now));
         photocraft_raster::spill::check_since(generation).map_err(EngineError::Other)?;
         health()?;
         Ok(value)
@@ -1739,6 +1795,15 @@ impl Session {
         let live_commit = self.live_commit.take();
         self.sync_scratch_state();
         let spec = crate::commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // Only a query may run while an edit's line work is on its way (the panels' own, each
+        // frame); anything that changes the document or writes it to a file waits for it, but for
+        // the next step of the drag it comes from (`edit` takes that).
+        let next_step = id.starts_with("layer.") && self.line_work_follows(params.get("coalesce").and_then(Value::as_str));
+        if next_step {
+            self.poll_line_work();
+        } else if spec.journal || ["edit.", "file.", "history.", "document."].iter().any(|p| id.starts_with(p)) {
+            self.settle_line_work();
+        }
         // Params are named fields: anything but an object (or null, meaning none) is a caller
         // mistake, not "use every default".
         if !(params.is_object() || params.is_null()) {
@@ -2031,6 +2096,9 @@ impl Session {
 
     fn finish_job_step(&mut self, mut job: Running, r: Result<Payload>) {
         let apply = job.apply.take();
+        // The steps that were done count, whatever became of the job (a later one refused, say).
+        let times = job.ctx.with_steps(|run, _| run.take_done()).unwrap_or_default();
+        self.keep_times(times);
         // Keep the typed error beside its display text, so `wait_job` and `JobEvent` can still
         // report a hard budget's required/limit or an approval request's limits.
         let (outcome, error) = match r {

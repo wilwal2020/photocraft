@@ -149,6 +149,7 @@ impl PhotocraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.place_next_dropped(ctx);
+        crate::solid_fill_ui::wake(self, ctx);
         // The control transport wakes the UI on arrival (ctx.request_repaint); only poll while a
         // screenshot is pending. (Polling every 50 ms here made idle apps render at 20 fps.)
         if self.captures.any_pending() {
@@ -404,6 +405,7 @@ impl PhotocraftApp {
             gradient_ui::editor_window(self, &ctx);
             type_panels_ui::windows(self, &ctx);
             analysis_ui::windows(self, &ctx);
+            crate::lighting_layers_ui::window(self, &ctx);
             timeline_ui::windows(self, &ctx);
             workspace_ui::windows(self, &ctx);
         }

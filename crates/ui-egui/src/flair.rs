@@ -118,11 +118,7 @@ pub fn spring(t: f32) -> f32 {
 
 /// How hovered a control is, 0 to 1: it fades with Smooth Hover, else it is 0 or 1.
 pub fn hover(ctx: &Context, id: Id, hovered: bool) -> f32 {
-    if Flair::get(ctx).smooth_hover {
-        ctx.animate_bool_with_time(id.with("pc-fx-hover"), hovered, HOVER_S)
-    } else {
-        f32::from(u8::from(hovered))
-    }
+    if Flair::get(ctx).smooth_hover { ctx.animate_bool_with_time(id.with("pc-fx-hover"), hovered, HOVER_S) } else { f32::from(u8::from(hovered)) }
 }
 
 /// `a` turning into `b` as `t` goes from 0 to 1 (exactly `a` and `b` at the ends).
@@ -309,11 +305,8 @@ pub fn popup_motion(ui: &Ui, dialog: bool) {
     }
     let k = age / dur;
     let rect = state.rect();
-    let (e, pivot, scale_from, dy) = if dialog {
-        (spring(k), rect.center(), 0.96, 12.0)
-    } else {
-        (egui::emath::easing::cubic_out(k), rect.left_top(), 0.97, -6.0)
-    };
+    let (e, pivot, scale_from, dy) =
+        if dialog { (spring(k), rect.center(), 0.96, 12.0) } else { (egui::emath::easing::cubic_out(k), rect.left_top(), 0.97, -6.0) };
     let s = egui::lerp(scale_from..=1.0, e);
     let pivot = pivot.to_vec2();
     let t = TSTransform::from_translation(pivot + vec2(0.0, dy * (1.0 - e))) * TSTransform::from_scaling(s) * TSTransform::from_translation(-pivot);

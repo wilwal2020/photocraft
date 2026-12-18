@@ -375,6 +375,34 @@ fn a_sliding_pen_double_tap_or_a_double_click_in_one_frame_opens_the_picker() {
     assert!(!opened(&h));
 }
 
+/// User report, seventh, caught by the click log: a click on a Solid Color thumbnail, then a
+/// second whose few points of slide came in the same frame as its release. egui then reports the
+/// drag starting and stopping together, after the press was cleared, so the slide wasn't measured
+/// and the second click was lost. The rows keep the press from its own event.
+#[test]
+fn a_second_tap_that_slides_and_lifts_in_one_frame_still_opens_the_picker() {
+    let opened = |h: &Harness<'_, PhotocraftApp>| h.state().ui.dialogs.iter().any(|d| owns(&d.fields));
+    let (mut h, id) = harness(1.0);
+    let at = pos2(row(&h, id).row.left() + 46.0, row(&h, id).row.center().y);
+    h.run_steps(40);
+    h.hover_at(at);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(!opened(&h), "one click");
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let to = at + vec2(8.0, 2.0);
+    h.input_mut().events.push(Event::PointerMoved(to));
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.run_steps(3);
+    assert!(opened(&h), "the slid second tap completes the double-click");
+}
+
 /// User report: dragging in the Solid Color picker felt low-rate. Each colour was a new document
 /// to the canvas, recomposited in full (94 ms a frame on a 2000×3000 canvas); between the picker's
 /// previews only the fill layer's area changes, and only that is refreshed.
@@ -530,4 +558,43 @@ fn a_double_tap_whose_second_tap_lands_just_past_the_thumbnail_opens_the_picker(
         tap(&mut h, first + by);
         assert_eq!(opened(&h), opens, "second tap {name}");
     }
+}
+
+/// User's log: dragging in the picker over a whole-page fill made every frame 65–190 ms, a new
+/// full refresh per colour. While the last preview's refresh is that slow, a newer colour waits
+/// for it (the picker keeps up with the pointer), asks for the frame that will show it, and
+/// shows once the wait is over. A refresh under a frame changes nothing: each colour shows next.
+#[test]
+fn a_slow_preview_holds_newer_colours_until_it_is_drawn() {
+    let mut s = photocraft_engine::Session::new();
+    s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+    s.execute("layer.newFillLayer.solidColor", json!({"color": "#336699"})).unwrap();
+    let mut app = PhotocraftApp::new(s, crate::Services::default());
+    let dialog = open(&mut app).unwrap();
+    let pick = |app: &mut PhotocraftApp, color: &str| {
+        app.ui.dialog_mut(dialog).unwrap().fields.insert("color".into(), json!(color));
+        display_doc(app, 0).unwrap().1
+    };
+    // Fast refreshes: every colour is its own preview.
+    app.perf.composite_ms = 5.0;
+    app.perf.gpu_ms = Some(8.0);
+    let a = pick(&mut app, "#ff0000");
+    let b = pick(&mut app, "#00ff00");
+    assert_ne!(a, b, "a fast refresh holds nothing back");
+    assert!(app.solid_fill_preview.as_ref().unwrap().wake_ms.is_none());
+
+    // The shown preview took 120 ms of GPU time to draw.
+    app.perf.gpu_ms = Some(120.0);
+    assert_eq!(pick(&mut app, "#00ff00"), b, "the shown colour reads its refresh's cost");
+    let held = pick(&mut app, "#0000ff");
+    assert_eq!(held, b, "a newer colour waits while the last one is drawn");
+    assert_eq!(pick(&mut app, "#ffff00"), b, "and so does the next");
+    let wake = app.solid_fill_preview.as_ref().unwrap().wake_ms.expect("the frame that shows it is asked for");
+    assert!(wake > crate::canvas::gpu_canvas::now_ms(), "{wake}");
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    let shown = pick(&mut app, "#ffff00");
+    assert_ne!(shown, b, "the latest colour shows once the wait is over");
+    let st = app.solid_fill_preview.as_ref().unwrap();
+    assert_eq!(st.key, shown);
+    assert!(st.wake_ms.is_none());
 }

@@ -31,6 +31,8 @@ impl PhotocraftApp {
         let undone =
             matches!(id, "edit.undo" | "edit.stepBackward").then(|| self.session.active().and_then(|st| st.history.undo_label().map(str::to_string))).flatten();
         let generative = (id == "edit.generativeFill").then(|| params.clone());
+        let flat_colors = (id == "layer.makeFlatColors").then(|| params.clone());
+        let ai_remove = id == "paint.remove" && photocraft_engine::retouch_cmds::remove_uses_ai(&params);
         let prompt = matches!(id, "edit.generativeFill" | "paint.remove").then(|| params.get("prompt").and_then(Value::as_str).map(str::to_string)).flatten();
         let result = self.run_command(id, params);
         if gate.is_some() {
@@ -38,8 +40,17 @@ impl PhotocraftApp {
         }
         if let (Ok(_), Some(p)) = (&result, &generative) {
             crate::dialog_memory::used_generative_fill(self, p);
-            // Its progress window shows what was asked for.
+        }
+        if let (Ok(_), Some(p)) = (&result, &flat_colors) {
+            crate::dialog_memory::used_flat_colors(self, p);
+        }
+        // Generative Fill's progress window, also for the Remove tool filling by a generative
+        // model; it shows what was asked for.
+        if let Ok(r) = &result
+            && (generative.is_some() || ai_remove)
+        {
             self.jobs.generative_prompt = prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+            self.jobs.generative_job = r.get("job").and_then(Value::as_u64).map(photocraft_engine::jobs::JobId);
         }
         // Generative Fill's and the Remove tool's prompt go to the recent list (user request).
         if let (Ok(_), Some(prompt)) = (&result, &prompt) {
@@ -140,6 +151,12 @@ impl PhotocraftApp {
             return r;
         }
         let t0 = gpu_canvas::now_ms();
+        // The slow-frame log names a played action, not only `actions.play` (user request,
+        // 2026-12-16).
+        let detail = match id {
+            "actions.play" => photocraft_engine::actions_cmds::playback_plan(&self.session, &params).map_or_else(|_| String::new(), |(a, _)| format!("\"{}\"", a.name)),
+            _ => String::new(),
+        };
         // The OS clipboard is read only on an explicit paste, never in the background (privacy, CPU).
         if matches!(id, "edit.paste" | "edit.pasteSpecial.pasteInPlace" | "file.newFromClipboard") {
             let paste_as = if id == "edit.paste" {
@@ -263,10 +280,12 @@ impl PhotocraftApp {
         self.perf.command_ms = gpu_canvas::now_ms() - t0;
         self.perf.command_cost.insert(id.to_string(), self.perf.command_ms);
         if self.perf.command_ms >= 1.0 {
-            self.perf.frame_commands.push((id.to_string(), self.perf.command_ms));
+            let label = if detail.is_empty() { id.to_string() } else { format!("{id} {detail}") };
+            self.perf.frame_commands.push((label, self.perf.command_ms));
         }
         if self.run_depth == 1 {
             self.perf.stage.command(id, self.perf.command_ms);
+            self.perf.stage.command_detail = detail;
         }
         match &r {
             Ok(_) => {

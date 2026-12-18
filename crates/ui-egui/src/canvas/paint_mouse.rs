@@ -547,7 +547,13 @@ pub fn canvas_buttons(app: &mut PhotocraftApp, response: &Response, tool: Tool) 
             app.fill_chord = false;
         }
         app.secondary_erase = false;
-        return Buttons { started: resize_start, dragged: right_drag && right_dragged, stopped: right_drag && right_stopped, clicked: false, right_click: menu_click };
+        return Buttons {
+            started: resize_start,
+            dragged: right_drag && right_dragged,
+            stopped: right_drag && right_stopped,
+            clicked: false,
+            right_click: menu_click,
+        };
     }
     Buttons {
         started: response.drag_started_by(PointerButton::Primary) || right_start || resize_start,

@@ -85,8 +85,12 @@ struct PartEntry {
     bounds: Option<(u16, u16, u16, u16)>,
 }
 
+/// Keyed by tile, part and the pixel compared against (hashed; [`PartEntry::default`] holds it
+/// whole). Without the pixel, a fill layer's mask asked both what isn't black and what isn't white
+/// (`transform_cmds::hidden_part`) kept replacing one answer with the other and never hit: 13 ms a
+/// mask on a 2313 x 3000 page, four times per Ctrl-click's snapping (log, 2026-12-15).
 struct PartCache {
-    entries: HashMap<(usize, u64), PartEntry>,
+    entries: HashMap<(usize, u64, u64), PartEntry>,
     sweep_at: usize,
 }
 
@@ -140,6 +144,7 @@ pub fn differing_within(s: &Surface, area: Rect, pixel: &[f32]) -> Rect {
     let mut default = vec![0u8; fmt.bytes_per_pixel()];
     photocraft_raster::encode_pixel(&fmt, &s.default_pixel(), &mut default);
     let untiled_differs = default != dp;
+    let pixel_key = dp.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
     let (a, b) = (TileCoord::containing(area.x0, area.y0), TileCoord::containing(area.x1 - 1, area.y1 - 1));
     let mut c = part_cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.entries.len() > c.sweep_at {
@@ -162,7 +167,7 @@ pub fn differing_within(s: &Surface, area: Rect, pixel: &[f32]) -> Rect {
                     let local = |v: i32, base: i32| (v - base).clamp(0, TILE_SIZE) as u16;
                     let part = (local(inside.x0, o.x0), local(inside.y0, o.y0), local(inside.x1, o.x0), local(inside.y1, o.y0));
                     let packed = u64::from(part.0) | u64::from(part.1) << 16 | u64::from(part.2) << 32 | u64::from(part.3) << 48;
-                    let key = (Arc::as_ptr(t) as usize, packed);
+                    let key = (Arc::as_ptr(t) as usize, packed, pixel_key);
                     let hit = c.entries.get(&key).filter(|e| e.tile.upgrade().is_some_and(|u| Arc::ptr_eq(&u, t)) && *e.default == *dp).map(|e| e.bounds);
                     let found = match hit {
                         Some(found) => found,
@@ -204,6 +209,22 @@ mod tests {
         assert_eq!(differing_within(&blank, canvas, &[1.0]), Rect::EMPTY);
         assert_eq!(differing_within(&blank, canvas, &[0.0]), canvas);
         assert_eq!(differing_within(&blank, Rect::EMPTY, &[0.0]), Rect::EMPTY);
+    }
+
+    #[test]
+    fn asking_one_tile_about_two_pixels_keeps_both_answers() {
+        // A fill layer's mask is asked what isn't black and what isn't white, in turn: each answer
+        // stays cached rather than replacing the other.
+        let mut m = Surface::with_default(photocraft_color::PixelFormat::GRAY8, &[0.0]);
+        m.fill_rect(Rect::new(0, 0, 64, 64), &[1.0]);
+        m.fill_rect(Rect::new(16, 16, 48, 48), &[0.0]);
+        let canvas = Rect::new(0, 0, 64, 64);
+        let (black, white) = (differing_within(&m, canvas, &[0.0]), differing_within(&m, canvas, &[1.0]));
+        assert_eq!((black, white), (canvas, Rect::new(16, 16, 48, 48)));
+        let tile = Arc::as_ptr(m.tile(photocraft_geom::TileCoord::new(0, 0)).unwrap()) as usize;
+        let kept = part_cache().lock().unwrap().entries.keys().filter(|k| k.0 == tile).count();
+        assert_eq!(kept, 2, "both answers are cached");
+        assert_eq!((differing_within(&m, canvas, &[0.0]), differing_within(&m, canvas, &[1.0])), (black, white));
     }
 
     #[test]

@@ -24,9 +24,11 @@ use crate::tone::{self, HistSource, Histograms};
 use crate::widgets::{self, hue_color};
 
 mod basic;
+mod blur;
 mod chromatic;
 mod curves;
 mod gradient_map;
+mod greys;
 mod hue_saturation;
 mod levels;
 mod lighting;
@@ -194,6 +196,8 @@ pub fn editor(ui: &mut egui::Ui, kind: &str, v: &mut Value, cx: &EditorCx) -> Ed
         "shading2" => shading::shading(ui, v, cx.mem, true, &cx.presets),
         "lighting" => lighting::lighting(ui, v, cx.mem, &cx.presets),
         "chromaticAberration" => chromatic::chromatic(ui, v, cx.mem, &cx.presets),
+        "blur" => blur::blur(ui, v, cx.mem),
+        "cleanGreys" => greys::greys(ui, v),
         "selectiveColor" => selective_color(ui, v, cx),
         _ => Edit::default(),
     }

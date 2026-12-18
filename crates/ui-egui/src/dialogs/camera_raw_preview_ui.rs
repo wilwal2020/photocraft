@@ -128,9 +128,11 @@ pub(crate) fn interact(
     let rect = state.image_rect(viewport, size);
     // Reuse the canvas wheel policy: retain the modifiers of the wheel event while egui
     // smooths it, even if Alt is released before the final part of the notch arrives.
+    // The wheel zooms here whatever Zoom with Scroll Wheel says, as in Liquify's preview (user
+    // request); Alt + wheel pans, Shift + wheel steps through the zoom levels.
     let cr_hovered = response.hovered();
     let cr_wheel = ui.scope_id().with("cr-wheel");
-    let wheel = crate::wheel_nav::read(ui.ctx(), false, true, animated_zoom, cr_wheel, cr_hovered);
+    let wheel = crate::wheel_nav::read(ui.ctx(), true, true, animated_zoom, cr_wheel, cr_hovered);
     if cr_hovered {
         ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         match wheel {
@@ -330,6 +332,38 @@ mod tests {
         view.fit();
         assert_eq!(view.image_rect(viewport, size), initial);
     }
+    #[test]
+    fn the_wheel_zooms_at_the_pointer() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let size = vec2(1600.0, 1200.0);
+        let at = pos2(200.0, 150.0);
+        let mut state = CameraRawPreviewState::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let draw = |ui: &mut Ui| {
+                interact(ui, &mut state, screen, size, &mut false, false);
+            };
+            ctx.run_ui(input, draw).textures_delta.clear();
+            state.image_rect(screen, size)
+        };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        let before = frame(vec![egui::Event::PointerMoved(at)]);
+        let notch = |up: f32| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, up),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let point = |r: Rect| (at - r.min) / r.size();
+        let closer = frame(vec![notch(1.0)]);
+        assert!((closer.width() / before.width() - 1.1).abs() < 1e-3, "{before:?} {closer:?}");
+        assert!((point(closer) - point(before)).length() < 1e-3, "the point under the pointer stays: {before:?} {closer:?}");
+        let back = frame(vec![notch(-1.0)]);
+        assert!((back.width() - before.width()).abs() < 0.1);
+    }
+
     #[test]
     fn shift_alt_wheel_snaps_zoom_in_camera_raw() {
         let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));

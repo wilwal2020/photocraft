@@ -120,7 +120,7 @@ fn layer_supported(l: &Layer, clipped: &[Layer], depth: u32) -> bool {
             cmyk_pixels(l) && separable(l.blend)
         }
         LayerContent::Group(g) => {
-            g.artboard.is_none()
+            g.artboard.as_ref().is_none_or(|ab| board_ink(ab).is_some())
                 && (separable(l.blend) || l.blend == BlendMode::PassThrough)
                 // A pass-through group with clipped layers mixes them through its isolated rendering.
                 && !(passes_through(l) && clipped.iter().any(|c| c.visible))
@@ -129,6 +129,16 @@ fn layer_supported(l: &Layer, clipped: &[Layer], depth: u32) -> bool {
         LayerContent::Adjustment(a) => ink_adjustment(a) && separable(l.blend),
     };
     content && clipped.iter().filter(|c| c.visible).all(|c| plain(c) && (cmyk_pixels(c) || adjusts_inks(c)) && separable(c.blend))
+}
+
+/// What an artboard's background is in inks: white is bare paper, transparent nothing at all.
+/// `None` for a colour, which the RGB compositor separates.
+fn board_ink(ab: &photocraft_doc::Artboard) -> Option<Cmyka> {
+    match ab.background {
+        photocraft_doc::ArtboardBackground::White => Some([0.0, 0.0, 0.0, 0.0, 1.0]),
+        photocraft_doc::ArtboardBackground::Transparent => Some([0.0; 5]),
+        _ => None,
+    }
 }
 
 /// Adjustments whose CMYK result is defined ink by ink, applied here on ink values: Invert and
@@ -543,6 +553,31 @@ fn composite_stack(layers: &[Layer], backdrop: &mut CmykBuffer, cx: &Ctx) {
 }
 
 fn composite_layer(l: &Layer, clipped: &[Layer], backdrop: &mut CmykBuffer, cx: &Ctx) {
+    let LayerContent::Group(photocraft_doc::Group { artboard: Some(ab), .. }) = &l.content else {
+        return composite_layer_plain(l, clipped, backdrop, cx);
+    };
+    // An artboard: its background and the group, only inside the board.
+    let board = ab.rect.intersect(&backdrop.rect);
+    if board.is_empty() {
+        return;
+    }
+    let (bw, w) = (board.width() as usize, backdrop.rect.width() as usize);
+    let x = (board.x0 - backdrop.rect.x0) as usize;
+    let y = (board.y0 - backdrop.rect.y0) as usize;
+    let ink = board_ink(ab).unwrap_or_default();
+    let mut sub = CmykBuffer::transparent(board);
+    for (to, from) in sub.px.chunks_exact_mut(bw).zip(backdrop.px.chunks_exact(w).skip(y)) {
+        for (to, from) in to.iter_mut().zip(&from[x..x + bw]) {
+            *to = normal(*from, ink, 1.0);
+        }
+    }
+    composite_layer_plain(l, clipped, &mut sub, cx);
+    for (from, to) in sub.px.chunks_exact(bw).zip(backdrop.px.chunks_exact_mut(w).skip(y)) {
+        to[x..x + bw].copy_from_slice(from);
+    }
+}
+
+fn composite_layer_plain(l: &Layer, clipped: &[Layer], backdrop: &mut CmykBuffer, cx: &Ctx) {
     let rect = backdrop.rect;
     if empty_in(l, rect) {
         return;

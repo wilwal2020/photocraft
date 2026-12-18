@@ -949,8 +949,9 @@ fn a_stroked_soft_shapes_frame_matches_the_hard_shapes() {
     }
 }
 
-/// A fill layer's frame is where its mask shows it: the canvas for a mask that reads white past
-/// what is painted on it (a black hole), the painted white for one that reads black.
+/// A fill layer's frame: a mask whose colour reaches the canvas edges round a black hole frames the
+/// hole (user request, 2026-12-12: it moves what the mask hides), one that reads black frames the
+/// painted white.
 #[test]
 fn a_fill_layers_frame_is_where_its_mask_shows_it() {
     let mut s = Session::new();
@@ -965,7 +966,7 @@ fn a_fill_layers_frame_is_where_its_mask_shows_it() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(frame(&s), Rect::new(0, 0, 64, 64));
+    assert_eq!(frame(&s), Rect::new(16, 16, 40, 48));
     s.edit("patch", |doc, a| {
         let m = doc.layer_mut(a.unwrap()).unwrap().mask.as_mut().unwrap();
         m.surface = photocraft_raster::Surface::new(photocraft_color::PixelFormat::GRAY8);
@@ -974,6 +975,40 @@ fn a_fill_layers_frame_is_where_its_mask_shows_it() {
     })
     .unwrap();
     assert_eq!(frame(&s), Rect::new(16, 16, 40, 48));
+}
+
+/// A Solid Color layer whose mask hides everything still transforms, as in Photoshop (user
+/// request, 2026-12-12): the box is the canvas, and making it smaller shows the colour round the
+/// black. Transformed again, the box frames the black part, and the colour round it stays.
+#[test]
+fn an_all_black_fill_mask_transforms_and_uncovers_the_colour() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+    s.execute("layer.newFillLayer.solidColor", json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+    s.edit("hide all", |doc, a| {
+        let m = doc.layer_mut(a.unwrap()).unwrap().mask.as_mut().unwrap();
+        m.surface = photocraft_raster::Surface::with_default(photocraft_color::PixelFormat::GRAY8, &[0.0]);
+        Ok(())
+    })
+    .unwrap();
+    let frame = |s: &Session| {
+        let st = s.active().unwrap();
+        transform_bounds(&st.doc, st.doc.layer(st.active_layer.unwrap()).unwrap())
+    };
+    let at = |s: &Session, x: i32, y: i32| {
+        let st = s.active().unwrap();
+        st.doc.layer(st.active_layer.unwrap()).unwrap().mask.as_ref().unwrap().surface.pixel(x, y)[0]
+    };
+    assert_eq!(frame(&s), Rect::new(0, 0, 64, 64), "the canvas");
+    s.execute("edit.transform", json!({"scaleX": 50.0, "scaleY": 50.0})).unwrap();
+    assert!(at(&s, 32, 32) < 0.05, "the middle still hidden");
+    assert!(at(&s, 4, 4) > 0.95 && at(&s, 60, 60) > 0.95, "the colour shows round it");
+    assert!(at(&s, -10, -10) > 0.95, "past the canvas too");
+    assert_eq!(frame(&s), Rect::new(16, 16, 48, 48), "again: the black part");
+    s.execute("edit.transform", json!({"scaleX": 50.0, "scaleY": 50.0})).unwrap();
+    assert!(at(&s, 32, 32) < 0.05, "the middle still hidden");
+    assert!(at(&s, 20, 20) > 0.95 && at(&s, 4, 4) > 0.95, "the colour round the smaller black part");
+    assert_eq!(frame(&s), Rect::new(24, 24, 40, 40));
 }
 
 /// Free Transform of a layer's own transparency (⌘-click its thumbnail) takes all of it and leaves

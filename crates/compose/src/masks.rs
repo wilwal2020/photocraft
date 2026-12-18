@@ -191,6 +191,21 @@ pub fn has_second_mask(layer: &Layer) -> bool {
     layer.drawn_second_mask().is_some()
 }
 
+/// The second mask an adjustment layer reads an amount from ([`Layer::amount_mask`]), its
+/// feather worked in: read with [`photocraft_doc::LayerMask::values_into`].
+pub fn second_amount(layer: &Layer, canvas: Rect) -> Option<std::borrow::Cow<'_, photocraft_doc::LayerMask>> {
+    let m = layer.amount_mask()?;
+    if feather_sigma(m.feather) <= 0.0 {
+        return Some(std::borrow::Cow::Borrowed(m));
+    }
+    // The cached feathered mask of a layer with this mask alone.
+    let mut alone = Layer::new("", photocraft_doc::LayerContent::Adjustment(photocraft_doc::Adjustment::Invert));
+    alone.id = layer.id;
+    alone.mask = Some(m.clone());
+    let surface = combined_mask(&alone, canvas)?;
+    Some(std::borrow::Cow::Owned(photocraft_doc::LayerMask { surface, density: 1.0, feather: 0.0, ..m.clone() }))
+}
+
 /// The pixel masks drawn: the layer mask and the second one, those switched on.
 fn drawn_pixel_masks(layer: &Layer) -> Vec<&photocraft_doc::LayerMask> {
     layer.mask.iter().filter(|m| m.enabled).chain(layer.drawn_second_mask()).collect()

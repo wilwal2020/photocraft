@@ -69,13 +69,13 @@ fn a_finished_generation_shows_its_cost_in_kroner() {
     let mut app = app_with(&ledger(10.0, Some(100.0)));
     app.ui.status = "Remove".into();
     after_job(&mut app, &ended("Remove", true, true), 0.0504);
-    assert_eq!(app.ui.status, "Remove · Nano Banana 2.1 cost 0.50 kr");
+    assert_eq!(app.ui.status, "Remove · Nano Banana cost 0.50 kr");
     let l = Ledger::of(&app);
     assert_eq!((l.generations, l.generations_since, l.last_usd), (1, 1, Some(0.0504)));
     assert!((l.left_kr().unwrap() - 99.496).abs() < 1e-9);
     // A job Google had nothing to do with says nothing about cost.
     after_job(&mut app, &ended("Gaussian Blur", true, false), 0.0504);
-    assert_eq!(app.ui.status, "Remove · Nano Banana 2.1 cost 0.50 kr");
+    assert_eq!(app.ui.status, "Remove · Nano Banana cost 0.50 kr");
     assert_eq!(Ledger::of(&app).generations, 1);
 }
 
@@ -85,7 +85,7 @@ fn a_failed_generation_still_says_what_google_billed() {
     let mut app = app_with(&ledger(10.0, None));
     app.ui.status = "Remove: Google's picture doesn't line up with the page".into();
     after_job(&mut app, &ended("Remove", false, false), 0.0336);
-    assert_eq!(app.ui.status, "Remove: Google's picture doesn't line up with the page (Nano Banana 2.1 cost 0.34 kr)");
+    assert_eq!(app.ui.status, "Remove: Google's picture doesn't line up with the page (Nano Banana cost 0.34 kr)");
     let l = Ledger::of(&app);
     assert_eq!((l.generations, l.generations_since), (1, 0), "no balance typed: counted in all only");
     assert!((l.total_usd - 0.0336).abs() < 1e-12);
@@ -100,7 +100,7 @@ fn answers_count_as_they_arrive_and_late_ones_join_the_next_generation() {
     assert_eq!(absorb(&mut app, 0.05), 0.0, "nothing new");
     assert!((Ledger::of(&app).left_kr().unwrap() - 49.5).abs() < 1e-9);
     after_job(&mut app, &ended("Generative Fill", true, true), 0.10);
-    assert_eq!(app.ui.status, "Generative Fill · Nano Banana 2.1 cost 1.00 kr");
+    assert_eq!(app.ui.status, "Generative Fill · Nano Banana cost 1.00 kr");
     assert!((Ledger::of(&app).left_kr().unwrap() - 49.0).abs() < 1e-9);
 }
 

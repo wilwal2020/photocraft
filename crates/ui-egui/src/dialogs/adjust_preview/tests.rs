@@ -321,6 +321,41 @@ fn a_clipped_target_previews_through_the_layer_and_matches_the_command() {
     assert!(on_layer(&mut app, 0) && display_doc(&mut app, 0).is_some());
 }
 
+/// User report (2026-12-10): Curves on a Solid Color layer's mask was laggy, each change
+/// flattening the whole document on the CPU. A layer mask target now previews as the layer path
+/// does: the command on the mask alone, composited by the canvas, equal to what OK makes.
+#[test]
+fn a_layer_mask_target_previews_its_mask_without_the_proxy() {
+    let (mut doc, _) = document(ColorMode::Rgb, SampleType::U8, false);
+    let mut fill = Layer::new("Color Fill", LayerContent::Fill(photocraft_doc::Fill::Solid(Color::rgb(0.2, 0.5, 0.9))));
+    let mut m = LayerMask::hide_all();
+    m.surface.fill_rect(Rect::from_xywh(10, 6, 12, 10), &[0.6]);
+    fill.mask = Some(m);
+    let id = fill.id;
+    doc.layers.push(fill);
+    let mut app = app_with(doc, id);
+    app.ui.mask_target = true;
+    let committed = app.session.active().unwrap().doc.clone();
+    let dialog = crate::adjust_dialog::open(&mut app, "image.adjustments.curves").unwrap();
+    app.ui.dialog_mut(dialog).unwrap().fields.insert("points".into(), json!([[0, 40], [128, 200], [255, 255]]));
+    assert!(on_layer(&mut app, 0), "no CPU proxy");
+    let (shown, key) = display_doc(&mut app, 0).unwrap();
+    let fields = crate::filter_dialog::params_of(&app.ui.dialog_mut(dialog).unwrap().fields);
+    let params = app.with_mask_target("image.adjustments.curves", fields);
+    assert_eq!(params["target"], json!("mask"));
+    let want = destructive(&committed, id, "curves", &params).unwrap();
+    let mask = |d: &Document, x: i32, y: i32| d.layer(id).unwrap().mask.as_ref().unwrap().surface.pixel(x, y)[0];
+    for (x, y) in [(12, 8), (2, 2), (30, 25)] {
+        assert!((mask(&shown, x, y) - mask(&want, x, y)).abs() < 1e-6, "({x}, {y}): {} against {}", mask(&shown, x, y), mask(&want, x, y));
+    }
+    assert!(mask(&shown, 2, 2) > 0.1, "the hidden area rose with the curve, past the stored tiles");
+    assert!(max_diff(&shown, &want) <= 1e-6);
+    assert!(shown.layer(PREVIEW_LAYER).is_none(), "no preview layer: the mask itself");
+    let rev = app.session.active().unwrap().revision;
+    assert_eq!(switch_region(&app, committed.id, rev, 0, key), Some(committed.bounds()));
+    assert!(Arc::ptr_eq(&app.session.active().unwrap().doc, &committed), "previewing leaves the document alone");
+}
+
 /// Targets the layer path can't reproduce keep the CPU proxy preview.
 #[test]
 fn ineligible_dialogs_keep_the_proxy_preview() {
@@ -459,5 +494,103 @@ fn captured_subset_preview_stays_on_the_command_path_when_the_panel_changes() {
         app.session.execute("channel.target", json!({"colors":[0,2]})).unwrap();
         app.ui.dialog_mut(id).unwrap().fields.insert("target".into(), json!("pixels"));
         assert!(on_layer(&mut app, 0), "explicit composite target overrides the panel too");
+    }
+}
+
+/// Timing probe (run by hand): Curves on a Color Fill's mask, the old path (the command then a
+/// CPU flatten of everything) against the mask path (the command alone).
+#[test]
+#[ignore = "timing probe"]
+fn mask_curves_timing_probe() {
+    let (w, h) = (4000u32, 3000u32);
+    let mut doc = Document::with_background("t", Size::new(w, h), ColorMode::Rgb, SampleType::U8, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    for i in 0..12 {
+        let mut l = Layer::raster(format!("paint {i}"), doc.pixel_format());
+        if let Some(sf) = l.surface_mut() {
+            fill_noise(sf, Rect::from_xywh(0, 0, w, h), i, 0.3);
+        }
+        doc.layers.push(l);
+    }
+    let mut fill = Layer::new("Color Fill", LayerContent::Fill(photocraft_doc::Fill::Solid(Color::rgb(0.2, 0.5, 0.9))));
+    let mut m = LayerMask::hide_all();
+    m.surface.fill_rect(Rect::from_xywh(400, 300, 2500, 2000), &[0.6]);
+    fill.mask = Some(m);
+    let id = fill.id;
+    doc.layers.push(fill);
+    let params = json!({"points": [[0, 40], [128, 200], [255, 255]], "target": "mask"});
+    let run = || {
+        crate::filter_dialog::preview_document_for_target(
+            &doc,
+            Some(id),
+            "image.adjustments.curves",
+            &params,
+            1,
+            None,
+            photocraft_engine::channel_cmds::ChannelTarget::Composite,
+            &[],
+            &Default::default(),
+            None,
+        )
+        .unwrap()
+    };
+    let _ = run();
+    let t = std::time::Instant::now();
+    for _ in 0..3 {
+        let _ = run();
+    }
+    let cmd = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+    let d = run();
+    let t = std::time::Instant::now();
+    for _ in 0..3 {
+        let _ = photocraft_compose::flatten(&d);
+    }
+    let flat = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+    eprintln!("command on the mask: {cmd:.1} ms; CPU flatten after it: {flat:.1} ms");
+}
+
+/// Timing (ignored; run with --nocapture): a filter's live preview at 100 % on a 4000 × 3000
+/// document with 12 painted layers: the filter on the active layer, then the CPU flatten.
+#[test]
+#[ignore]
+fn filter_preview_timing_probe() {
+    let (w, h) = (4000u32, 3000u32);
+    let mut doc = Document::with_background("t", Size::new(w, h), ColorMode::Rgb, SampleType::U8, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    for i in 0..12 {
+        let mut l = Layer::raster(format!("paint {i}"), doc.pixel_format());
+        if let Some(sf) = l.surface_mut() {
+            fill_noise(sf, Rect::from_xywh(0, 0, w, h), i, 0.3);
+        }
+        doc.layers.push(l);
+    }
+    let id = doc.layers.last().map(|l| l.id);
+    for (cmd, params) in [
+        ("filter.blur.gaussianBlur", json!({"radius": 8})),
+        ("filter.blur.gaussianBlur", json!({"radius": 60})),
+        ("filter.sharpen.unsharpMask", json!({"amount": 100, "radius": 2, "threshold": 0})),
+        ("filter.noise.addNoise", json!({"amount": 10})),
+    ] {
+        let run = || {
+            crate::filter_dialog::preview_document_for_target(
+                &doc,
+                id,
+                cmd,
+                &params,
+                1,
+                None,
+                photocraft_engine::channel_cmds::ChannelTarget::Composite,
+                &[],
+                &Default::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let _ = run();
+        let t = std::time::Instant::now();
+        let d = run();
+        let f = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let _ = photocraft_compose::flatten(&d);
+        let flat = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("{cmd} {params}: filter {f:.0} ms; CPU flatten after it {flat:.0} ms");
     }
 }

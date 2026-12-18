@@ -75,9 +75,10 @@ pub fn painting(app: &PhotocraftApp) -> bool {
 /// Eraser (not Block mode, whose square follows the zoom), committed through `stroke_params`.
 pub fn resizes(app: &PhotocraftApp, id: &str) -> bool {
     matches!(id, "tools.decreaseBrushSize" | "tools.increaseBrushSize")
-        && app.drag.as_ref().is_some_and(|d| {
-            matches!(d.tool, crate::Tool::Brush | crate::Tool::Pencil | crate::Tool::Eraser) && !crate::eraser_ui::block_mode(app, d.tool)
-        })
+        && app
+            .drag
+            .as_ref()
+            .is_some_and(|d| matches!(d.tool, crate::Tool::Brush | crate::Tool::Pencil | crate::Tool::Eraser) && !crate::eraser_ui::block_mode(app, d.tool))
 }
 
 /// Brush key `id` waits for the stroke being painted to end.
@@ -88,7 +89,7 @@ pub fn waits(app: &PhotocraftApp, id: &str) -> bool {
 /// The Fill tool's brush in use (Paint Unfilled Area, the Smart Fill brush): `[` / `]` size it
 /// rather than the painting brush.
 fn fill_brush(app: &PhotocraftApp) -> bool {
-    app.active_tool() == crate::Tool::Fill && app.ui.tool_options.fill_tool.brush()
+    (app.active_tool() == crate::Tool::Fill && app.ui.tool_options.fill_tool.brush()) || crate::fill_tool_ui::smart_select(app, app.active_tool())
 }
 
 /// Runs brush key `id` (`run`: the dispatch); a size key during a stroke marks where the stroke
@@ -96,6 +97,19 @@ fn fill_brush(app: &PhotocraftApp) -> bool {
 /// (the Smart Fill brush's stroke marks it too, `fill_tool_ui::finish`).
 pub fn run(app: &mut PhotocraftApp, id: &str, run: impl FnOnce(&mut PhotocraftApp)) {
     let size_key = matches!(id, "tools.decreaseBrushSize" | "tools.increaseBrushSize");
+    if size_key && crate::fill_tool_ui::smart_select(app, app.active_tool()) {
+        // Smart Select's own brush.
+        let o = &mut app.ui.tool_options.wand_fill.smart;
+        let before = o.size;
+        o.size = photocraft_engine::brush_key_cmds::size_step(before, id == "tools.increaseBrushSize").min(2000.0);
+        let after = o.size;
+        if after != before
+            && let Some(d) = app.drag.as_mut().filter(|d| d.tool == crate::Tool::MagicWand)
+        {
+            d.resize(before, after);
+        }
+        return;
+    }
     if size_key && fill_brush(app) {
         let o = app.ui.tool_options.fill_tool.current_mut();
         let before = o.size;

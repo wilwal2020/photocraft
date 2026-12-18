@@ -10,9 +10,11 @@ use photocraft_doc::adjust::{CurvePoint, HueRange, LevelsChannel, ToneSpace, lut
 
 use crate::Buffer;
 
+pub mod blur;
 mod channels;
 pub mod chromatic;
 mod color;
+pub mod greys;
 pub mod lighting;
 pub mod shading;
 mod tone;
@@ -320,6 +322,15 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
         Adjustment::ChromaticAberration(c) => {
             let canvas = buf.rect;
             chromatic::apply_chromatic(c, buf, canvas);
+        }
+        // The same: the buffer is the canvas, and there is no mask to leave out.
+        Adjustment::Blur(b) => {
+            let canvas = buf.rect;
+            blur::apply_blur(b, buf, blur::Masks::default(), canvas, transfer, depth == Some(SampleType::F32));
+        }
+        Adjustment::CleanGreys(g) => {
+            let canvas = buf.rect;
+            greys::apply_greys(g, buf, None, canvas, transfer);
         }
         // Not evaluated: identity (still round-trips through PSD).
         Adjustment::ColorLookup { .. } | Adjustment::Unsupported { .. } => {}

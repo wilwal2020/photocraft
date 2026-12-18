@@ -120,6 +120,9 @@ pub const F_FX_MASK: u32 = 2_097_152;
 /// `blend_back` with 0/1 coverage).
 pub const F_AMOUNT_COVER: u32 = 4_194_304;
 
+/// `AdjMix` of a Blur with Blur Transparency: B's alpha comes too (`compose::blend_back_alpha`).
+pub const F_ALPHA: u32 = 16_777_216;
+
 /// A layer's Blend If ranges for `F_BLEND_IF`: Gray, then the colour channels, each as
 /// [this layer, underlying layer]; every range as two floats, `black low × 256 + black high` and
 /// `white low × 256 + white high` (exact in f32), so entry `e`, side `s` starts at float
@@ -341,7 +344,7 @@ impl<'a> Planner<'a> {
                     // Shading and Lighting at full strength everywhere (`adjust::apply_in` with
                     // no amounts), whatever their mask.
                     Some(program) => self.amount_pass(program, b, BlendMode::Normal, 1.0, 1.0, None),
-                    None => self.adjust(adj, b)?,
+                    None => self.adjust(adj, Some(layer), false, b)?,
                 }
             }
             _ => self.content(layer)?,
@@ -548,7 +551,7 @@ impl<'a> Planner<'a> {
                 return Ok(self.emit(p));
             }
             let before = self.retain(backdrop);
-            let mut adjusted = self.adjust(adj, backdrop)?;
+            let mut adjusted = self.adjust(adj, Some(layer), true, backdrop)?;
             for c in visible_clipped {
                 adjusted = self.atop(c, adjusted)?;
             }
@@ -558,6 +561,10 @@ impl<'a> Planner<'a> {
             p.mode = layer.blend;
             (p.opacity, p.fill) = adjustment_fill(layer, opacity);
             p.mask = self.mask_use(layer);
+            if matches!(adj, Adjustment::Blur(b) if b.changes_alpha()) {
+                p.flags = F_ALPHA;
+                (p.opacity, p.fill) = (opacity, 1.0);
+            }
             return Ok(self.emit(p));
         }
 
@@ -834,7 +841,7 @@ impl<'a> Planner<'a> {
                 return Ok(self.amount_mix(program, layer, base, opacity, 1.0));
             }
             let before = self.retain(base);
-            let adjusted = self.adjust(adj, base)?;
+            let adjusted = self.adjust(adj, Some(layer), true, base)?;
             let mut p = Pass::new(Kernel::AdjMix, 0);
             p.a = Some(before);
             p.b = Some(adjusted);
@@ -920,12 +927,211 @@ impl<'a> Planner<'a> {
         self.emit(p)
     }
 
-    /// adjust::apply_with on a slot (consumes it).
-    fn adjust(&mut self, adj: &Adjustment, src: Slot) -> Result<Slot, Unsupported> {
+    /// The second mask `layer` reads an amount from: Blur its strength, Clean Greys how much its
+    /// Complete Clean does.
+    fn amount_use(&self, layer: &'a Layer) -> Option<MaskUse<'a>> {
+        let m = photocraft_compose::masks::second_amount(layer, self.cx.canvas)?;
+        let (density, default) = (m.density, m.surface.default_pixel().first().copied().unwrap_or(1.0));
+        let surface = match m {
+            std::borrow::Cow::Borrowed(m) => SurfaceRef::Doc(&m.surface),
+            std::borrow::Cow::Owned(m) => SurfaceRef::Derived(std::sync::Arc::new(m.surface)),
+        };
+        Some(MaskUse { layer: layer.id, role: Role::Amount, surface, density, default })
+    }
+
+    /// Blur on a slot (consumes it): the steps of `compose::adjust::blur`. Its taps reach past the
+    /// pixel; the executor draws chunks grown by that reach (`encode::chunk_apron`). `masked`: the
+    /// layer's mask weighs the pixels in (Exclude Masked Areas).
+    fn blur(&mut self, b: &photocraft_doc::adjust::Blur, layer: Option<&'a Layer>, masked: bool, src: Slot) -> Slot {
+        use super::lower::{BLUR_FILL, BLUR_PREPARE, BLUR_RESOLVE, BLUR_STREAK, BLUR_TAPS, tap_rows, transfer_exponent};
+        use photocraft_compose::adjust::blur::{BOOST, CURVE, full_size, in_linear, kernel};
+        use photocraft_doc::adjust::BlurKind;
+        let b = b.sanitized();
+        let c = self.cx.canvas;
+        let canvas = [c.x0 as f32, c.y0 as f32, c.x1 as f32, c.y1 as f32];
+        let on = |v: bool| if v { 1.0 } else { 0.0 };
+        let mask = layer.filter(|_| masked && b.exclude_masked).and_then(|l| self.mask_use(l));
+        let amount = layer.and_then(|l| self.amount_use(l));
+        let boost = if b.kind == BlurKind::Lens { b.highlight_boost * BOOST } else { 0.0 };
+        let linear = in_linear(&b, self.cx.transfer);
+        let gamma = transfer_exponent(self.cx.transfer);
+        let pass = |kind: i32| {
+            let mut p = Pass::new(Kernel::Blur, 0);
+            p.adjust_kind = kind;
+            p.params[2] = canvas;
+            p
+        };
+        // p1 of the passes that read the strength.
+        // The amount curve goes last in their LUT rows.
+        let curve: Option<[f32; 4096]> = amount.as_ref().and_then(|_| b.amount_table(CURVE)).and_then(|t| t.try_into().ok());
+        let strength = [on(amount.is_some()) + on(curve.is_some()), b.focal_distance, b.amount_scale(), full_size(&b)];
+        let gather = |me: &mut Self, from: Slot, taps: &[kernel::Tap], range: Option<f32>, amount: Option<MaskUse<'a>>| {
+            let mut p = pass(BLUR_TAPS);
+            p.a = Some(from);
+            p.b = range.is_some().then(|| me.retain(src));
+            p.params[0] = [taps.len() as f32, range.unwrap_or(0.0), 0.0, 0.0];
+            p.params[1] = if amount.is_some() { strength } else { [0.0; 4] };
+            // Under a strength mask a tap reads up to four pixels, and their strength.
+            p.cost = 1 + taps.len() as u32 / if amount.is_some() { 2 } else { 8 };
+            let shape = curve.filter(|_| amount.is_some());
+            p.mask = amount;
+            p.lut = Some(tap_rows(taps).into_iter().chain(shape).collect());
+            me.emit(p)
+        };
+        let passes = kernel::passes(&b, c);
+        let alphas: &[bool] = if b.changes_alpha() { &[false, true] } else { &[false] };
+        let mut done = Vec::new();
+        for &alpha in alphas {
+            let mut p = pass(BLUR_PREPARE);
+            p.a = Some(self.retain(src));
+            p.mask = mask.clone();
+            p.params[0] = [b.edge_threshold, b.highlight_threshold, boost, on(alpha)];
+            p.params[1] = [on(linear), gamma, 0.0, 0.0];
+            let mut f = self.emit(p);
+            if mask.is_some() && b.fill_reach > 0.0 && !alpha {
+                let mut near = self.retain(f);
+                for taps in kernel::fill_passes(b.fill_reach) {
+                    near = gather(self, near, &taps, None, None);
+                }
+                let mut p = pass(BLUR_FILL);
+                p.a = Some(f);
+                p.b = Some(near);
+                p.c = Some(self.retain(src));
+                p.mask = mask.clone();
+                p.params[0] = [b.edge_threshold, 0.0, 0.0, 0.0];
+                f = self.emit(p);
+            }
+            for step in &passes {
+                f = match step {
+                    kernel::BlurPass::Taps { taps, range } => gather(self, f, taps, *range, amount.clone()),
+                    kernel::BlurPass::Streak(s) => {
+                        let mut p = pass(BLUR_STREAK);
+                        p.a = Some(f);
+                        let kind = match s.kind {
+                            BlurKind::Spin => 1.0,
+                            BlurKind::Zoom => 2.0,
+                            _ => 0.0,
+                        };
+                        p.params[0] = [kind, s.length, s.step, s.corner];
+                        p.params[1] = strength;
+                        p.params[3] = [s.center[0], s.center[1], s.dir[0], s.dir[1]];
+                        p.mask = amount.clone();
+                        p.lut = curve.map(|c| vec![c]);
+                        p.cost = 1 + (s.length / s.step) as u32 / 2;
+                        self.emit(p)
+                    }
+                };
+            }
+            done.push(f);
+        }
+        let mut p = pass(BLUR_RESOLVE);
+        p.a = Some(src);
+        p.b = done.first().copied();
+        p.c = done.get(1).copied();
+        p.mask = amount;
+        p.lut = curve.map(|c| vec![c]);
+        p.params[0] = [b.noise, on(b.noise_gaussian), on(b.noise_mono), on(boost > 0.0 || b.noise > 0.0)];
+        p.params[1] = strength;
+        p.params[3] = [on(linear), gamma, on(b.changes_alpha()), 0.0];
+        self.emit(p)
+    }
+
+    /// Clean Greys on a slot (consumes it): the steps of `compose::adjust::greys`, the last with
+    /// `layer`'s second mask, which says how much Complete Clean does.
+    fn greys(&mut self, g: &photocraft_doc::adjust::CleanGreys, layer: Option<&'a Layer>, src: Slot) -> Slot {
+        use super::lower::{GREYS_DIVIDE, GREYS_LINE, GREYS_PREPARE, GREYS_RESOLVE, GREYS_RIM, GREYS_STROKE, GREYS_TONE};
+        use photocraft_compose::adjust::{Transfer, greys};
+        let g = g.sanitized();
+        let c = self.cx.canvas;
+        let linear = if self.cx.transfer == Transfer::Gamma(1.0) { 1.0 } else { 0.0 };
+        let pass = |kind: i32| {
+            let mut p = Pass::new(Kernel::Blur, 0);
+            p.adjust_kind = kind;
+            p.params[0] = [g.darkest, linear, 0.0, 0.0];
+            p.params[2] = [c.x0 as f32, c.y0 as f32, c.x1 as f32, c.y1 as f32];
+            p
+        };
+        let mut now = None;
+        // The lightness and the closings the later steps read again.
+        let mut kept = None;
+        for step in greys::steps(&g) {
+            let p = match step {
+                greys::Step::Prepare => {
+                    let mut p = pass(GREYS_PREPARE);
+                    p.a = Some(self.retain(src));
+                    p
+                }
+                greys::Step::Line { dir, radii, ops } => {
+                    let mut p = pass(GREYS_LINE);
+                    p.a = now;
+                    p.params[0] = radii.map(|v| v as f32);
+                    p.params[1] = ops.map(|v| v as f32);
+                    p.params[3] = [dir[0] as f32, dir[1] as f32, 0.0, 0.0];
+                    p.cost = 1 + radii.into_iter().max().unwrap_or(0) as u32 / 4;
+                    p
+                }
+                greys::Step::Tone => {
+                    let mut p = pass(GREYS_TONE);
+                    kept = now.map(|s| self.retain(s));
+                    p.a = now;
+                    p
+                }
+                greys::Step::Rim => {
+                    let mut p = pass(GREYS_RIM);
+                    p.a = now;
+                    p.b = kept.map(|s| self.retain(s));
+                    p
+                }
+                greys::Step::Divide => {
+                    let mut p = pass(GREYS_DIVIDE);
+                    p.a = now;
+                    p.b = kept.take();
+                    p
+                }
+                greys::Step::Stroke { counts, stride, open } => {
+                    let mut p = pass(GREYS_STROKE);
+                    p.a = now;
+                    let n = counts.map(|v| v as f32);
+                    p.params[0] = [n[0], n[1], n[2], n[3]];
+                    p.params[1] = [n[4], n[5], n[6], n[7]];
+                    p.params[3] = [stride as f32, if open { 1.0 } else { 0.0 }, 0.0, 0.0];
+                    p.cost = 1 + counts.into_iter().sum::<i32>() as u32 / 4;
+                    p
+                }
+                greys::Step::Resolve => {
+                    let mut p = pass(GREYS_RESOLVE);
+                    p.a = Some(src);
+                    p.b = now;
+                    // Read only with Complete Clean on (`Layer::amount_mask`).
+                    p.mask = layer.and_then(|l| self.amount_use(l));
+                    let [gone, whole] = greys::faint_range(&g);
+                    // 1 fades faint marks, 2 more is Complete Clean.
+                    let fade = if g.faint > 0.0 { 1.0 } else { 0.0 } + if g.complete { 2.0 } else { 0.0 };
+                    p.params[0] = [fade, linear, gone, whole];
+                    let [stroke, mark] = greys::complete_range(&g);
+                    p.params[3] = [stroke[0], stroke[1], mark[0], mark[1]];
+                    p.params[1] = [greys::gamma(&g), if g.keep_colors { 1.0 } else { 0.0 }, if g.strength < 0.0 { 1.0 } else { 0.0 }, greys::complete_cut(&g)];
+                    p
+                }
+            };
+            now = Some(self.emit(p));
+        }
+        now.unwrap_or(src)
+    }
+
+    /// adjust::apply_with on a slot (consumes it). `layer` is the adjustment layer, whose masks
+    /// Blur reads; `masked` off judges it without its layer mask, as Blend If does.
+    fn adjust(&mut self, adj: &Adjustment, layer: Option<&'a Layer>, masked: bool, src: Slot) -> Result<Slot, Unsupported> {
         // Shading and Lighting are planned by `amount_mix` (their mask is the amount); what
         // reaches here (Dissolve) composites on the CPU.
         if matches!(adj, Adjustment::Shading(_) | Adjustment::Lighting(_)) {
             return Err(Unsupported(format!("{} with Dissolve (composited on the CPU)", adj.label())));
+        }
+        if let Adjustment::Blur(b) = adj {
+            return Ok(if b.is_identity() { src } else { self.blur(b, layer, masked, src) });
+        }
+        if let Adjustment::CleanGreys(g) = adj {
+            return Ok(self.greys(g, layer, src));
         }
         if let Adjustment::ChromaticAberration(c) = adj
             && let Some((params, blur)) = super::lower::chromatic_program(c, self.cx.canvas, self.cx.mode)

@@ -157,6 +157,41 @@ fn mask_double_click_launches_select_and_mask_with_preference() {
     assert_eq!(w["settings"]["output"].as_str(), Some("layerMask"), "the Select and Mask workspace opens on the mask: {w}");
 }
 
+/// User report (2026-12-13): ⌥-click shows just the mask, and a double ⌥-click also opened the
+/// mask's editor. Clicks with a modifier key have meanings of their own; only a plain double-click
+/// opens the editor, whichever one the preference picks.
+#[test]
+fn a_double_click_with_a_modifier_key_does_not_open_the_masks_editor() {
+    for select_and_mask in [true, false] {
+        for keys in [Modifiers::ALT, Modifiers::SHIFT, Modifiers::COMMAND] {
+            let mut s = session();
+            let id = s.execute("layer.new.layer", json!({})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("layer.layerMask.revealAll", json!({})).unwrap();
+            s.execute("prefs.set", json!({"values": {"tools.doubleClickLayerMaskLaunchesSelectAndMask": select_and_mask}})).unwrap();
+            let mut h = harness(s, 1.0);
+            let masks = crate::mask_thumbs_ui::recorded(&h.ctx, id).unwrap().0;
+            let at = masks.iter().find(|(kind, _)| *kind == crate::mask_thumbs_ui::MaskKind::Pixel).unwrap().1.center();
+            let shown = |h: &Harness<'_, PhotocraftApp>| photocraft_engine::mask_view_cmds::current(h.state().session.active().unwrap()).is_some();
+            wait(&mut h, 1.0);
+            h.hover_at(at);
+            h.event(Event::ModifiersChanged(keys));
+            h.step();
+            for click in 1..=2 {
+                for pressed in [true, false] {
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: keys });
+                    h.step();
+                }
+                h.run_steps(3);
+                assert_eq!(shown(&h), keys == Modifiers::ALT && click == 1, "click {click} with {keys:?}");
+            }
+            h.event(Event::ModifiersChanged(Modifiers::NONE));
+            h.run_steps(3);
+            assert!(h.state().distort.describe()["selectAndMask"].is_null(), "{keys:?}: no Select and Mask");
+            assert!(h.state().ui.dock.collapsed.contains(&crate::dock::Group::Properties), "{keys:?}: no mask properties");
+        }
+    }
+}
+
 #[test]
 fn edit_type_command_rejects_missing_or_non_type_layers_without_changes() {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
@@ -302,4 +337,57 @@ fn double_clicking_an_adjustment_thumbnail_fronts_properties_in_a_shared_tab_gro
     assert!(crate::panel_docking::panel_active(&layout.layout, "properties"), "Properties came to the front");
     assert!(!crate::panel_docking::panel_active(&layout.layout, "color"));
     assert!(!app.ui.mask_target, "on the adjustment's settings, not its mask");
+}
+
+/// Make Flat Colors' layout: a group of closed groups, each holding a masked Color Fill. With one
+/// group opened, a double-click anywhere on its fill's thumbnail (or just past its edge) opens
+/// the Color Picker, at the display scales the user may have.
+#[test]
+fn a_flat_color_fill_in_an_opened_group_double_clicks_to_its_color_picker() {
+    use photocraft_doc::{Color, Fill, Layer, LayerMask};
+    for ppp in [1.0, 1.25, 1.5] {
+        let mut s = session();
+        s.execute("layer.new.layer", json!({"name": "Lines"})).unwrap();
+        let mut ids = Vec::new();
+        {
+            let st = s.active_mut().unwrap();
+            let mut doc = (*st.doc).clone();
+            let mut inner = Vec::new();
+            for i in 0..6 {
+                let mut l = Layer::new(format!("Color Fill {i}"), LayerContent::Fill(Fill::Solid(Color::rgb(0.2, 0.4, 0.1 * i as f32))));
+                l.mask = Some(LayerMask::hide_all());
+                ids.push(l.id.0);
+                let mut g = Layer::group(format!("Group {i}"), vec![l]);
+                if let LayerContent::Group(gc) = &mut g.content {
+                    gc.expanded = i == 2;
+                }
+                inner.push(g);
+            }
+            doc.layers.insert(0, Layer::group("Flat Colors", inner));
+            st.doc = std::sync::Arc::new(doc);
+            st.revision += 1;
+        }
+        let id = ids[2];
+        let mut h = harness(s, ppp);
+        wait(&mut h, 0.5);
+        let t = row(&h, id).thumbnail.expect("thumbnail");
+        let spots = [
+            ("centre", t.center()),
+            ("left edge", pos2(t.left() + 1.0, t.center().y)),
+            ("right edge", pos2(t.right() - 1.0, t.center().y)),
+            ("top", pos2(t.center().x, t.top() + 1.0)),
+            ("bottom", pos2(t.center().x, t.bottom() - 1.0)),
+            ("just left", pos2(t.left() - 1.0, t.center().y)),
+        ];
+        for (what, at) in spots {
+            // From another layer each time.
+            h.state_mut().run("layer.select", json!({"layer": ids[0]})).unwrap();
+            wait(&mut h, 1.0);
+            double_click(&mut h, at);
+            assert!(picker_on(&h, id), "ppp {ppp}, {what}: the Color Picker opened");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(4);
+            h.state_mut().ui.dialogs.clear();
+        }
+    }
 }

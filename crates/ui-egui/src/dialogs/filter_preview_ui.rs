@@ -72,29 +72,62 @@ pub(crate) fn window(app: &PhotocraftApp, dialog: u64, ui: &mut egui::Ui, f: &mu
         cache = Cache { view: Some(view), ..Default::default() };
     }
 
-    // Unfiltered proxy: built once per document revision and factor (cheap at the proxy factor).
-    let orig_key = TexKey::Original(doc_id, revision, base_k);
-    if cache.original.as_ref().map(|c| &c.key) != Some(&orig_key) {
-        let proxy = crate::proxy::proxy_document(&st.doc, base_k);
-        let tex = upload(ui.ctx(), app, "filter-preview-original", &proxy);
-        cache.original = Some(CachedTex { key: orig_key, tex, size: [proxy.size.width, proxy.size.height] });
-    }
-    // Filtered proxy: rebuilt whenever the worker publishes a new result.
-    match &filtered {
-        Some((key, filtered_doc)) => {
-            let fkey = TexKey::Filtered(key.clone());
-            if cache.filtered.as_ref().map(|c| &c.key) != Some(&fkey) {
-                let tex = upload(ui.ctx(), app, "filter-preview-filtered", filtered_doc);
-                cache.filtered = Some(CachedTex { key: fkey, tex, size: [filtered_doc.size.width, filtered_doc.size.height] });
+    // A picture made in the background is in: the one it replaces stood until now.
+    if let Some(p) = cache.pending.take() {
+        match p.rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).try_recv() {
+            Ok(image) => put(&mut cache, ui.ctx(), p.key.clone(), p.size, image),
+            Err(std::sync::mpsc::TryRecvError::Empty) => cache.pending = Some(p.clone()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("the filter window's preview could not be made");
+                cache.failed = Some(p.key.clone());
             }
         }
+    }
+    // Filtered proxy: rebuilt whenever the worker publishes a new result. First, as it is the one
+    // shown; the unfiltered one, built once per document revision and factor, until there is one.
+    let mut wanted = Vec::with_capacity(2);
+    match &filtered {
+        Some((key, filtered_doc)) => wanted.push((TexKey::Filtered(key.clone()), filtered_doc.clone(), 1)),
         None => cache.filtered = None,
     }
+    let orig_key = TexKey::Original(doc_id, revision, base_k);
+    if cache.original.as_ref().map(|c| &c.key) != Some(&orig_key) {
+        wanted.push((orig_key, st.doc.clone(), base_k.max(1)));
+    }
+    for (key, doc, k) in wanted {
+        let held = if matches!(key, TexKey::Filtered(_)) { &cache.filtered } else { &cache.original };
+        if held.as_ref().map(|c| &c.key) == Some(&key) || cache.failed.as_ref() == Some(&key) {
+            continue;
+        }
+        let size = [doc.size.width.div_ceil(k), doc.size.height.div_ceil(k)];
+        if cache.pending.is_some() {
+            continue;
+        }
+        let picture = Picture::of(ui.ctx(), app, doc, k);
+        // Flattening a page of many layers takes over half a second: on the UI thread the app
+        // stood still that long when a filter's window opened and after each slider step.
+        if !app.background_jobs || u64::from(size[0]) * u64::from(size[1]) < BACKGROUND_PIXELS {
+            put(&mut cache, ui.ctx(), key, size, picture.make());
+        } else {
+            // One at a time: a newer one starts when this one is in.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let ctx = ui.ctx().clone();
+            let made = std::thread::Builder::new().name("filter-window-preview".into()).spawn(move || {
+                let _ = tx.send(picture.make());
+                ctx.request_repaint();
+            });
+            match made {
+                Ok(_) => cache.pending = Some(Pending { key, size, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)) }),
+                Err(e) => log::warn!("couldn't start the filter window's preview: {e}"),
+            }
+        }
+    }
+    let pending = cache.pending.as_ref().map(|p| p.size);
     let orig = cache.original.as_ref().map(|c| (c.tex.clone(), c.size));
     let filt = cache.filtered.as_ref().map(|c| (c.tex.clone(), c.size));
     ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
 
-    let Some([img_w, img_h]) = filt.as_ref().map(|(_, s)| *s).or_else(|| orig.as_ref().map(|(_, s)| *s)) else { return };
+    let Some([img_w, img_h]) = filt.as_ref().map(|(_, s)| *s).or_else(|| orig.as_ref().map(|(_, s)| *s)).or(pending) else { return };
     if img_w == 0 || img_h == 0 {
         return;
     }
@@ -257,23 +290,63 @@ fn document_size(proxy: [u32; 2], k: u32) -> Vec2 {
     if doc.x.is_finite() && doc.y.is_finite() && doc.x > 0.0 && doc.y > 0.0 { doc } else { vec2(proxy[0] as f32, proxy[1] as f32) }
 }
 
-/// A composite as monitor pixels, matching the canvas (`canvas::display_image`).
-fn upload(ctx: &egui::Context, app: &PhotocraftApp, name: &str, doc: &Document) -> egui::TextureHandle {
-    // Reduce only the display texture when a full-resolution result exceeds the device limit.
-    // The cached document and the window's document-pixel zoom coordinates stay at full size.
-    let factor = texture_factor(doc.size.width, doc.size.height, ctx.input(|i| i.max_texture_side));
-    let (width, height) = (doc.size.width.div_ceil(factor), doc.size.height.div_ceil(factor));
-    if let Some(st) = app.session.active()
-        && let Some(pixels) =
-            crate::channel_view::render(doc, &st.channel_view, doc.bounds(), factor, crate::channel_view::Look::of(&app.session), st.active_layer)
-    {
-        let image = egui::ColorImage::new([width as usize, height as usize], pixels);
-        return ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+/// From how many pixels a picture is made in the background.
+const BACKGROUND_PIXELS: u64 = 512 * 512;
+
+/// What a composite is made from, so it can be made on another thread.
+struct Picture {
+    doc: std::sync::Arc<Document>,
+    /// Its proxy's factor: the document reduced by it is what is shown (1: as it is).
+    k: u32,
+    /// The texture's own reduction, when the device takes no larger one.
+    factor: u32,
+    view: Option<(photocraft_engine::channel_cmds::ChannelView, crate::channel_view::Look, Option<photocraft_doc::LayerId>)>,
+    display: Option<std::sync::Arc<photocraft_engine::display_color::CanvasDisplay>>,
+}
+
+impl Picture {
+    fn of(ctx: &egui::Context, app: &PhotocraftApp, doc: std::sync::Arc<Document>, k: u32) -> Self {
+        // Reduce only the display texture when a full-resolution result exceeds the device limit.
+        // The cached document and the window's document-pixel zoom coordinates stay at full size.
+        let factor = texture_factor(doc.size.width.div_ceil(k), doc.size.height.div_ceil(k), ctx.input(|i| i.max_texture_side));
+        let view = app.session.active().map(|st| (st.channel_view.clone(), crate::channel_view::Look::of(&app.session), st.active_layer));
+        let (display, _) = crate::canvas::canvas_display(app, &doc, None);
+        Self { doc, k, factor, view, display }
     }
-    let buf = if factor == 1 { photocraft_compose::flatten(doc) } else { photocraft_compose::render_reduced(doc, width, height) };
-    let (display, _) = crate::canvas::canvas_display(app, doc, None);
-    let img = crate::canvas::display_image(display.as_deref(), &buf);
-    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+
+    /// The composite as monitor pixels, matching the canvas (`canvas::display_image`).
+    fn make(&self) -> egui::ColorImage {
+        let proxy = (self.k > 1).then(|| crate::proxy::proxy_document(&self.doc, self.k));
+        let (doc, factor) = (proxy.as_ref().unwrap_or(&self.doc), self.factor);
+        let (width, height) = (doc.size.width.div_ceil(factor), doc.size.height.div_ceil(factor));
+        if let Some((view, look, active)) = &self.view
+            && let Some(pixels) = crate::channel_view::render(doc, view, doc.bounds(), factor, *look, *active)
+        {
+            return egui::ColorImage::new([width as usize, height as usize], pixels);
+        }
+        let buf = if factor == 1 { photocraft_compose::flatten(doc) } else { photocraft_compose::render_reduced(doc, width, height) };
+        crate::canvas::display_image(self.display.as_deref(), &buf)
+    }
+}
+
+/// Show `image` (of a document of `size` pixels) for `key`.
+fn put(cache: &mut Cache, ctx: &egui::Context, key: TexKey, size: [u32; 2], image: egui::ColorImage) {
+    let filtered = matches!(key, TexKey::Filtered(_));
+    let name = if filtered { "filter-preview-filtered" } else { "filter-preview-original" };
+    let made = Some(CachedTex { key, tex: ctx.load_texture(name, image, egui::TextureOptions::LINEAR), size });
+    if filtered {
+        cache.filtered = made;
+    } else {
+        cache.original = made;
+    }
+}
+
+/// A picture being made in the background. (Shared so egui can keep it; only [`window`] reads it.)
+#[derive(Clone)]
+struct Pending {
+    key: TexKey,
+    size: [u32; 2],
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<egui::ColorImage>>>,
 }
 
 /// The reduction that fits a `w`×`h` image inside a `max_side` texture (1: it already fits).
@@ -302,6 +375,9 @@ struct CachedTex {
 struct Cache {
     filtered: Option<CachedTex>,
     original: Option<CachedTex>,
+    pending: Option<Pending>,
+    /// The picture that could not be made: not tried again.
+    failed: Option<TexKey>,
     view: Option<(photocraft_engine::channel_cmds::ChannelView, bool, Option<photocraft_doc::LayerId>)>,
 }
 
@@ -327,7 +403,7 @@ mod tests {
                     .unwrap();
             }
             let doc = &app.session.active().unwrap().doc;
-            let texture = upload(&ctx, &app, "full-resolution-preview", doc);
+            let texture = ctx.load_texture("full-resolution-preview", Picture::of(&ctx, &app, doc.clone(), 1).make(), egui::TextureOptions::LINEAR);
             let mut delta = ctx.tex_manager().write().take_delta();
             let egui::ImageData::Color(image) = &delta.set.get(&texture.id()).unwrap()[0].image;
             let pixels = image.pixels.clone();
@@ -369,7 +445,8 @@ mod tests {
                 )
                 .unwrap();
                 let ctx = egui::Context::default();
-                let texture = upload(&ctx, &app, "alpha-preview", &preview);
+                let preview = std::sync::Arc::new(preview);
+                let texture = ctx.load_texture("alpha-preview", Picture::of(&ctx, &app, preview.clone(), 1).make(), egui::TextureOptions::LINEAR);
                 let mut delta = ctx.tex_manager().write().take_delta();
                 let egui::ImageData::Color(image) = &delta.set.get(&texture.id()).unwrap()[0].image;
                 let pixels = image.pixels.clone();
@@ -382,6 +459,40 @@ mod tests {
                 assert!(pixels.iter().any(|p| p.r() > 0 && p.r() < 255), "the blurred edge is visible");
             }
         }
+    }
+
+    #[test]
+    fn a_large_picture_is_made_in_the_background_and_the_old_one_stands_meanwhile() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.background_jobs = true;
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        let id = crate::filter_dialog::open(&mut app, "filter.blur.gaussianBlur").unwrap();
+        let mut fields = app.ui.dialogs.last().unwrap().fields.clone();
+        let ctx = egui::Context::default();
+        let cache_id = egui::Id::unique(("filter-preview-ui", id));
+        let cache = || ctx.data(|d| d.get_temp::<Cache>(cache_id).unwrap());
+        let mut frame = |app: &PhotocraftApp| ctx.run_ui(Default::default(), |ui| window(app, id, ui, &mut fields)).textures_delta.clear();
+        let mut settle = |app: &PhotocraftApp, old: Option<egui::TextureId>| {
+            for _ in 0..2000 {
+                frame(app);
+                let now = cache();
+                if now.pending.is_none() && now.original.as_ref().map(|c| c.tex.id()) != old {
+                    return now.original.unwrap();
+                }
+                assert_eq!(now.original.as_ref().map(|c| c.tex.id()), old, "the picture before it stands");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the picture never came");
+        };
+        let first = settle(&app, None);
+        assert_eq!(first.size, [800, 600]);
+        app.session
+            .edit("Fixture", |doc, _| {
+                doc.name.push('x');
+                Ok(())
+            })
+            .unwrap();
+        assert!(settle(&app, Some(first.tex.id())).key != first.key, "then the new one");
     }
 
     #[test]

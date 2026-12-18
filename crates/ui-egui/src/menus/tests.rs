@@ -131,6 +131,19 @@ fn color_to_alpha_sits_in_filter_other_after_offset() {
     assert!(!others.iter().any(|p| p.as_str() == "Other…"), "no second submenu spelled Other…: {others:?}");
 }
 
+/// User request: Bleed Maker's bleed as Filter › Other › Bleed.
+#[test]
+fn bleed_sits_in_filter_other_and_needs_a_layer() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 32, "height": 32})).unwrap();
+    let find = |app: &PhotocraftApp| menu_items(app).into_iter().find(|i| i.id == "filter.other.bleed").expect("Bleed is in the menus");
+    let item = find(&app);
+    assert_eq!((item.path.as_slice(), item.label.as_str()), (["Filter".to_string(), "Other".to_string()].as_slice(), "Bleed…"));
+    assert!(!item.enabled, "a Background has no edge to bleed past");
+    app.run("layer.new.layer", json!({})).unwrap();
+    assert!(find(&app).enabled);
+}
+
 #[test]
 fn menu_bar_labels_have_horizontal_padding_and_open_menus() {
     use egui_kittest::{Harness, kittest::Queryable};

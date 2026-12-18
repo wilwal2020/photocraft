@@ -19,13 +19,21 @@ use crate::Buffer;
 pub const MAX_STACK_REACH: i32 = 1024;
 
 /// How far the composite at a pixel can read from it through the visible Chromatic Aberration
-/// layers of `layers` (nested in groups too), in pixels: their reaches added up, since one above
-/// another reads what the lower one read. 0 without any.
+/// Blur and Clean Greys layers of `layers` (nested in groups too), in pixels: their reaches added up, since
+/// one above another reads what the lower one read. 0 without any.
 pub fn stack_reach(layers: &[Layer]) -> i32 {
+    stack_reach_of(layers, true)
+}
+
+/// [`stack_reach`], counting the Chromatic Aberration layers only with `chromatic` (a document
+/// without colour channels, where they change nothing, leaves them out).
+pub fn stack_reach_of(layers: &[Layer], chromatic: bool) -> i32 {
     crate::visible_layers(layers)
         .iter()
         .filter_map(|l| match &l.content {
-            LayerContent::Adjustment(Adjustment::ChromaticAberration(c)) => Some(c.reach()),
+            LayerContent::Adjustment(Adjustment::ChromaticAberration(c)) if chromatic => Some(c.reach()),
+            LayerContent::Adjustment(Adjustment::Blur(b)) => Some(b.reach()),
+            LayerContent::Adjustment(Adjustment::CleanGreys(g)) => Some(super::greys::reach(g)),
             _ => None,
         })
         .fold(0i32, i32::saturating_add)

@@ -405,8 +405,14 @@ pub(super) fn layer_row(
     // Link chains and pixel / vector mask thumbnails (#153). With thumbnails off the labels and
     // disclosure controls remain interactive.
     let masks = if ts > 0.0 { crate::mask_thumbs_ui::paint(app, ctx, ui, &painter, doc, l, &mut x, rect.center().y, ts, actions) } else { Default::default() };
-    let tapped = resp.clicked() || crate::layer_row_ui::slid_tap(ctx, &resp);
-    let rc = RowCtx { l, doc, row, rect, ts, thumb, resp: &resp, tapped, masks: &masks };
+    let slid = crate::layer_row_ui::unclicked_release(ctx, &resp);
+    let tapped = resp.clicked() || slid.is_some_and(|s| s.tap());
+    if (resp.drag_stopped() || slid.is_some()) && !tapped {
+        crate::layer_row_ui::log_untapped_release(l.id.0, slid);
+    }
+    // A longer slide that came up on its own row may still complete a double-click.
+    let slid = slid.filter(|s| tapped || rect.contains(s.to));
+    let rc = RowCtx { l, doc, row, rect, ts, thumb, resp: &resp, tapped, slid, masks: &masks };
     paint_target_brackets(app, &painter, &t, &rc);
     // Right-hand indicators first; the name gets what is left and ends in "…" (#144).
     let fx_open = app.session.active().is_none_or(|d| !d.fx_collapsed.contains(&l.id));
@@ -511,8 +517,10 @@ struct RowCtx<'a> {
     ts: f32,
     thumb: Rect,
     resp: &'a egui::Response,
-    /// A click, or a pen tap that slid a little (`layer_row_ui::slid_tap`).
+    /// A click, or a pen tap that slid a little (`layer_row_ui::unclicked_release`).
     tapped: bool,
+    /// A press egui didn't count as a click, come up on this row: where it went down.
+    slid: Option<crate::layer_row_ui::SlidPress>,
     masks: &'a crate::mask_thumbs_ui::MaskRects,
 }
 
@@ -733,7 +741,8 @@ fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &Ro
     let (l, doc, resp, masks, ts, thumb, rect) = (rc.l, rc.doc, rc.resp, rc.masks, rc.ts, rc.thumb, rc.rect);
     // Both clicks on the same part of this layer's row within Windows' double-click time count
     // (`layer_row_ui::second_click`).
-    let pos = resp.interact_pointer_pos();
+    // Where it went down for a press that slid (Windows counts a double-click at the press).
+    let pos = rc.slid.map(|s| s.from).or_else(|| resp.interact_pointer_pos());
     let on = |r: Rect| pos.is_some_and(|p| r.expand(2.0).contains(p));
     let part = match pos.and_then(|p| masks.hit(p)) {
         _ if name_rect.is_some_and(|n| on(Rect::from_x_y_ranges(n.x_range(), rect.y_range()))) => 1,
@@ -745,7 +754,7 @@ fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &Ro
     };
     // The part the double-click is on is the first click's: a pen's second tap may land just
     // past the thumbnail it double-taps.
-    if let Some(part) = crate::layer_row_ui::second_click_at(ctx, rc.tapped, l.id.0, part, pos) {
+    if let Some(part) = crate::layer_row_ui::second_click_at(ctx, rc.tapped, rc.slid.is_some(), l.id.0, part, pos) {
         let mask = match part {
             2 => Some(crate::mask_thumbs_ui::MaskKind::Pixel),
             3 => Some(crate::mask_thumbs_ui::MaskKind::Second),
@@ -759,6 +768,10 @@ fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &Ro
                 // One rename at a time: starting this one commits any other (#314).
                 actions.push(done);
             }
+        } else if mask.is_some() && ctx.input(|i| i.modifiers.any()) {
+            // ⌥, ⇧ and ⌘ give each click on a mask its own meaning (view it, switch it off, load
+            // it: `click_command`, `load_params`), so two of them aren't the plain double-click
+            // that opens the mask's editor (user report 2026-12-12).
         } else if let Some(kind) = mask {
             match kind {
                 crate::mask_thumbs_ui::MaskKind::Pixel => actions.push(("ui.maskTarget".into(), json!(true))),
@@ -785,7 +798,10 @@ fn handle_row_double_click(app: &mut PhotocraftApp, ctx: &egui::Context, rc: &Ro
             // this layer is active, when it runs.
             let active = app.session.active().and_then(|st| st.active_layer) == Some(l.id);
             if !active || crate::menus::is_enabled(app, id) {
+                log::info!("layers row double-click: layer {} runs {id}", l.id.0);
                 actions.push((id.into(), Value::Null));
+            } else {
+                log::info!("layers row double-click: layer {} skips {id}, which is disabled", l.id.0);
             }
         }
     }

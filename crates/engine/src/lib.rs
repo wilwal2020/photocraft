@@ -55,11 +55,17 @@ pub mod proof_sim;
 pub mod save_types;
 mod scratch;
 pub mod second_mask_cmds;
+pub mod depth_map_cmds;
+pub mod greys_cmds;
+pub mod flat_color_cmds;
+pub mod split_layers_cmds;
+pub mod lighting_cmds;
 pub mod select_mask_edits;
 pub mod shell_commands;
 pub mod shortcut_sets;
 pub mod snap;
 pub mod timelapse_cmds;
+pub mod timings;
 pub use variables_cmds::{export_data_sets_with, import_data_sets_text};
 pub use video_cmds::render_video_with;
 
@@ -93,6 +99,7 @@ pub use cmd::automate_cmds;
 pub use cmd::background_cmds;
 pub use cmd::brush_cmds;
 pub use cmd::brush_key_cmds;
+pub use cmd::bleed_cmds;
 pub use cmd::brush_preset_cmds;
 pub use cmd::channel_cmds;
 pub use cmd::color_cmds;
@@ -325,6 +332,10 @@ pub struct Session {
     pub printer_source: Option<print_cmds::PrinterSource>,
     /// Background jobs (see [`jobs`]).
     jobs: jobs::Jobs,
+    /// Line Weight and Line Thinning masks being made again after an edit
+    /// ([`Session::settle_line_work`]), and whether they may be.
+    line_work: Option<line_weight_cmds::Later>,
+    line_work_later: bool,
     /// Color Sampler points dropped by the last canvas-size change (crop, Canvas Size, Image Size,
     /// rotation), for the status message. Read with [`Session::take_samplers_removed`].
     samplers_removed: usize,

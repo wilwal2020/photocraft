@@ -597,6 +597,13 @@ pub struct BrushSettings {
     pub tip: TipShape,
     /// Degrees, counter-clockwise.
     pub angle: f32,
+    /// Degrees the view turns the whole tip by for this stroke (Brush › Turn Tip with View off):
+    /// the tip is set up with its own angle, flips and jitter, then turned by this much, so it
+    /// keeps its angle on screen. A tip that follows the stroke (Angle Control: Direction or
+    /// Initial Direction) turns with it already and isn't turned again; a click, which goes
+    /// nowhere, is. Set per stroke, never part of a saved brush.
+    #[serde(skip_serializing_if = "no_turn")]
+    pub view_turn: f32,
     /// 0..1 (1 = circle).
     pub roundness: f32,
     pub flip_x: bool,
@@ -654,6 +661,7 @@ impl Default for BrushSettings {
             mode: BlendMode::Normal,
             tip: TipShape::Round,
             angle: 0.0,
+            view_turn: 0.0,
             roundness: 1.0,
             flip_x: false,
             flip_y: false,
@@ -680,7 +688,20 @@ impl Default for BrushSettings {
     }
 }
 
+/// Whether `turn` ([`BrushSettings::view_turn`]) does nothing.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+fn no_turn(turn: &f32) -> bool {
+    *turn == 0.0
+}
+
 impl BrushSettings {
+    /// Whether the tip turns with the stroke (Shape Dynamics › Angle Control: Direction or
+    /// Initial Direction).
+    pub fn follows_stroke(&self) -> bool {
+        let sd = &self.shape_dynamics;
+        sd.enabled && matches!(sd.angle.control, Control::Direction | Control::InitialDirection)
+    }
+
     /// Resize the primary tip and keep an enabled Dual Brush tip at the same relative size.
     /// An explicit Dual Brush size edit should bypass this and retain the requested diameter.
     ///

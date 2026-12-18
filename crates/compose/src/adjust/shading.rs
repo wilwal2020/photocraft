@@ -561,6 +561,10 @@ pub fn apply_shading(s: &Shading, buf: &mut Buffer, amounts: Option<&[f32]>, tra
     if p.is_identity() {
         return;
     }
+    // Each colour at each amount shades the same way, and flat colours under a painted shadow
+    // repeat a few pairs over whole areas: the results are kept by colour and amount (user's
+    // "dup merge" of a group with three Shading layers: 2.6 s, nearly all of it this loop).
+    let mut memo = Memo::new();
     for (i, px) in buf.px.iter_mut().enumerate() {
         if px[3] <= 0.0 {
             continue;
@@ -569,25 +573,107 @@ pub fn apply_shading(s: &Shading, buf: &mut Buffer, amounts: Option<&[f32]>, tra
         if a <= 0.0 {
             continue;
         }
-        let src = [px[0], px[1], px[2]].map(|v| transfer.decode(v));
-        let (lin, k) = p.shade_lin_weighted(src, a);
-        let mut shaded = lin.map(|v| transfer.encode(v));
-        let (at, turn) = (p.bent(a), p.hue_bent(a));
-        if at.is_some() || turn.is_some() {
-            let end = p.shade_lin(src, 1.0).map(|v| transfer.encode(v));
-            shaded = bend(shaded, [px[0], px[1], px[2]], end, at.unwrap_or([a, a]), turn.unwrap_or(a), a, k, p.keep(src), false, p.s.literal_curve);
-        }
-        let out = p.mood(shaded, a);
+        let key = [px[0].to_bits(), px[1].to_bits(), px[2].to_bits(), a.to_bits()];
+        let out = memo.get(key).unwrap_or_else(|| {
+            let out = shade_px(&p, [px[0], px[1], px[2]], a, transfer);
+            memo.put(key, out);
+            out
+        });
         px[0] = out[0];
         px[1] = out[1];
         px[2] = out[2];
     }
 }
 
+/// Results of [`shade_px`] by colour and amount bits, the last one per slot. A key's amount is
+/// above 0 (the loop skips the rest), so the empty slots' zero keys never match.
+struct Memo {
+    keys: Vec<[u32; 4]>,
+    vals: Vec<[f32; 3]>,
+}
+
+impl Memo {
+    const SLOTS: usize = 4096;
+
+    fn new() -> Self {
+        Self { keys: vec![[0; 4]; Self::SLOTS], vals: vec![[0.0; 3]; Self::SLOTS] }
+    }
+
+    fn slot(k: [u32; 4]) -> usize {
+        let h = k.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, &v| (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3));
+        ((h ^ (h >> 29)) as usize) & (Self::SLOTS - 1)
+    }
+
+    fn get(&self, k: [u32; 4]) -> Option<[f32; 3]> {
+        let i = Self::slot(k);
+        (self.keys[i] == k).then(|| self.vals[i])
+    }
+
+    fn put(&mut self, k: [u32; 4], v: [f32; 3]) {
+        let i = Self::slot(k);
+        self.keys[i] = k;
+        self.vals[i] = v;
+    }
+}
+
+/// One pixel's colour (`rgb`, encoded by `transfer`) shaded at amount `a` (above 0, stepped).
+fn shade_px(p: &Prepared, rgb: [f32; 3], a: f32, transfer: Transfer) -> [f32; 3] {
+    let src = rgb.map(|v| transfer.decode(v));
+    let (lin, k) = p.shade_lin_weighted(src, a);
+    let mut shaded = lin.map(|v| transfer.encode(v));
+    let (at, turn) = (p.bent(a), p.hue_bent(a));
+    if at.is_some() || turn.is_some() {
+        let end = p.shade_lin(src, 1.0).map(|v| transfer.encode(v));
+        shaded = bend(shaded, rgb, end, at.unwrap_or([a, a]), turn.unwrap_or(a), a, k, p.keep(src), false, p.s.literal_curve);
+    }
+    p.mood(shaded, a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use photocraft_geom::Rect;
+
+    /// The results kept by colour and amount are the ones each pixel gives alone: flat colours
+    /// under painted amounts (repeats), every pixel its own colour (no repeats, slots overwritten),
+    /// stepped amounts, transparent and unshaded pixels left as they are.
+    #[test]
+    fn kept_results_are_each_pixels_own() {
+        let w = 300;
+        let rect = Rect::new(0, 0, w, 200);
+        let flats = [[0.93, 0.70, 0.52, 1.0], [0.2, 0.6, 0.8, 1.0], [0.5, 0.5, 0.5, 0.4], [0.1, 0.1, 0.1, 0.0]];
+        for (name, s) in [
+            ("default", Shading::default()),
+            ("stepped", Shading { steps: 3, ..Shading::default() }),
+            ("bent", Shading { saturation: 1.0, hue_shift: 90.0, depth: 1.0, mood_amount: 0.4, ..Shading::default() }),
+        ] {
+            for unique in [false, true] {
+                let mut buf = Buffer::filled(rect, [0.0; 4]);
+                for (i, px) in buf.px.iter_mut().enumerate() {
+                    *px = if unique {
+                        let v = i as f32 / 60_000.0;
+                        [v, 1.0 - v, (v * 7.0).fract(), 1.0]
+                    } else {
+                        flats[(i / 37) % flats.len()]
+                    };
+                }
+                let amounts: Vec<f32> = (0..buf.px.len()).map(|i| [0.0, 0.25, 0.5, 1.0, 0.37][(i / 11) % 5]).collect();
+                let before = buf.clone();
+                apply_shading(&s, &mut buf, Some(&amounts), Transfer::Srgb);
+                let p = Prepared::new(&s);
+                for (i, (got, was)) in buf.px.iter().zip(&before.px).enumerate() {
+                    let a = p.stepped(amounts[i]);
+                    let want = if was[3] <= 0.0 || a <= 0.0 {
+                        *was
+                    } else {
+                        let o = shade_px(&p, [was[0], was[1], was[2]], a, Transfer::Srgb);
+                        [o[0], o[1], o[2], was[3]]
+                    };
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{name} unique {unique} pixel {i}");
+                }
+            }
+        }
+    }
 
     fn lch(srgb: [f32; 3]) -> [f32; 3] {
         let [l, a, b] = lin_to_oklab(srgb.map(photocraft_color::convert::srgb_to_linear));

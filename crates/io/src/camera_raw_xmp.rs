@@ -282,6 +282,12 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
     load_with(params, bytes, &profiles::installed)
 }
 
+/// Lists the creative profiles installed on this computer, so [`load`] needn't when a preset
+/// names one. May take seconds (see `profiles`): for a background thread.
+pub fn prefetch_profiles() {
+    profiles::prefetch();
+}
+
 /// [`load`], finding the file of a profile named without its tables with `find_profile(uuid,
 /// name)` (its bytes, or `None`).
 pub fn load_with(params: &mut CameraRaw, bytes: &[u8], find_profile: &dyn Fn(&str, &str) -> Option<Vec<u8>>) -> Result<LoadReport, String> {

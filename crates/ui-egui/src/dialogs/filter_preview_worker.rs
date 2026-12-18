@@ -11,7 +11,8 @@ use photocraft_engine::jobs::JobCtx;
 use crate::filter_dialog::FilterPreviewKey;
 
 pub(crate) struct Computed {
-    pub result: Option<(std::sync::Arc<photocraft_doc::Document>, photocraft_compose::Buffer)>,
+    /// The preview document and, unless the GPU canvas composites it, its CPU composite.
+    pub result: Option<(std::sync::Arc<photocraft_doc::Document>, Option<photocraft_compose::Buffer>)>,
     pub ms: f64,
 }
 

@@ -160,12 +160,30 @@ pub struct FillSettings {
 /// The Close Gap buttons' gaps, px: Clip Studio's five levels instead of a number.
 pub const GAP_LEVELS: [f32; 5] = [2.0, 4.0, 6.0, 10.0, 16.0];
 
+/// The Magic Wand's sub tools, as the Fill tool has its own (user request, 2026-12-11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WandTool {
+    /// A click selects the area under it.
+    #[default]
+    Wand,
+    /// Smart Select: a rough brush stroke over what to select; on release it selects the areas it
+    /// mostly covered or was painted into, to their lines, as the Smart Fill brush fills them
+    /// (`select.smart`).
+    Smart,
+}
+
 /// The Magic Wand's share of the Fill tool's options (`ToolOptions::wand_fill`): with Close Gap,
 /// Area Scaling or a reference other than the editing layer or all layers it selects what the
-/// fill would fill. Off, it is Photoshop's wand.
+/// fill would fill. Off, it is Photoshop's wand. Smart Select's settings are kept here too, apart
+/// from the wand's and the Smart Fill brush's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WandFill {
+    /// The sub tool in use.
+    pub sub_tool: WandTool,
+    /// Smart Select's own settings (its colour, mode and opacity are unused).
+    pub smart: FillSettings,
     /// px; 0 = off.
     pub close_gap: f32,
     /// px; negative shrinks.
@@ -178,7 +196,14 @@ pub struct WandFill {
 
 impl Default for WandFill {
     fn default() -> Self {
-        Self { close_gap: 0.0, area_scaling: 0.0, scaling_mode: "darkest".into(), reference: String::new() }
+        Self {
+            sub_tool: WandTool::Wand,
+            smart: FillSettings::default(),
+            close_gap: 0.0,
+            area_scaling: 0.0,
+            scaling_mode: "darkest".into(),
+            reference: String::new(),
+        }
     }
 }
 
@@ -346,7 +371,143 @@ pub fn tick(app: &mut PhotocraftApp) {
 /// Whether a press with `tool` acts at once, on the press (a click fill, the wand), instead of on
 /// the release as a click: the canvas then keeps the drag going for [`drag_to`].
 pub fn acts_on_press(app: &PhotocraftApp, tool: Tool) -> bool {
-    (tool == Tool::Fill && app.ui.tool_options.fill_tool.sub_tool == SubTool::Click) || tool == Tool::MagicWand
+    (tool == Tool::Fill && app.ui.tool_options.fill_tool.sub_tool == SubTool::Click) || (tool == Tool::MagicWand && !smart_select(app, tool))
+}
+
+/// Whether `tool` is the Magic Wand with Smart Select, the selecting Smart Fill brush.
+pub fn smart_select(app: &PhotocraftApp, tool: Tool) -> bool {
+    tool == Tool::MagicWand && app.ui.tool_options.wand_fill.sub_tool == WandTool::Smart
+}
+
+/// The end of a Smart Select stroke over `points` (document pixels; `sizes` as [`finish`] takes
+/// them), selecting in `mode` (replace | add | subtract | intersect).
+pub fn finish_smart_select(app: &mut PhotocraftApp, points: &[[f64; 3]], sizes: &[(usize, f32)], mode: &str) {
+    app.trail = None;
+    let o = &app.ui.tool_options.wand_fill.smart;
+    let size_at = |i: usize| sizes.iter().rev().find(|(at, _)| *at <= i).map_or(o.size, |(_, s)| *s);
+    let pts: Vec<[f64; 3]> = points.iter().enumerate().map(|(i, q)| [q[0], q[1], f64::from(size_at(i))]).collect();
+    let exclude: Vec<&str> =
+        [(o.exclude_layer, "layer"), (o.exclude_text, "text"), (o.exclude_locked, "locked")].into_iter().filter(|(on, _)| *on).map(|(_, k)| k).collect();
+    let reference = if app.paste_goes_to_mask() { "layer" } else { o.reference.as_str() };
+    let p = json!({
+        "smart": pts,
+        "size": o.size,
+        "mode": mode,
+        "reference": reference,
+        "exclude": exclude,
+        "tolerance": o.tolerance,
+        "closeGap": o.close_gap,
+        "thinLines": o.thin_lines,
+        "areaScaling": o.area_scaling,
+        "scalingMode": o.scaling_mode,
+        "antiAlias": o.anti_alias,
+        "imageBorder": o.image_border,
+        "targetColor": o.target_color,
+        "loops": o.fill_loops,
+        "autoGap": o.auto_gap,
+    });
+    match app.run("select.smart", p) {
+        Ok(r) if r["added"] == json!(false) => {
+            app.ui.status = tl!("Nothing to select there").into();
+            app.ui.status_error = false;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+}
+
+/// A Smart Select stroke in progress: its footprint, in the accent colour.
+pub fn draw_smart_select_drag(app: &mut PhotocraftApp, painter: &egui::Painter, xf: &ViewXform, points: &[[f64; 3]]) {
+    let Some(st) = app.session.active() else { return };
+    let size = [st.doc.size.width, st.doc.size.height];
+    let quad = xf.doc_quad(st.doc.bounds());
+    let colour = crate::theme::Tokens::get(painter.ctx()).accent.gamma_multiply(0.5);
+    let diameter = app.ui.tool_options.wand_fill.smart.size;
+    let trail = app.trail.get_or_insert_with(|| crate::stroke_trail::Trail::new(size).pooled());
+    trail.feed(points, diameter);
+    trail.draw(painter, quad, colour);
+}
+
+/// Smart Select's pointer: its brush's circle with the centre cross.
+pub fn smart_select_cursor(app: &PhotocraftApp, painter: &egui::Painter, p: Pos2, zoom: f32) -> egui::CursorIcon {
+    let r = (app.ui.tool_options.wand_fill.smart.size * zoom / 2.0).max(1.0);
+    crate::tool_cursor::circle(painter, p, r, true)
+}
+
+/// The Magic Wand's sub tool buttons: the wand and Smart Select.
+pub fn wand_sub_tools(app: &mut PhotocraftApp, ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let f = &mut app.ui.tool_options.wand_fill;
+    for (sub, icon, tip) in [
+        (WandTool::Wand, "wand-sparkles", tl!("Magic Wand: click an area to select it")),
+        (
+            WandTool::Smart,
+            "sparkles",
+            tl!("Smart Select: paint roughly over what to select, past its lines if you like; on release it selects it to its lines"),
+        ),
+    ] {
+        if icons::button(ui, icon, 24.0, f.sub_tool == sub, tip).clicked() {
+            f.sub_tool = sub;
+        }
+    }
+    ui.spacing_mut().item_spacing.x = 8.0;
+}
+
+/// Smart Select's options: what decides the area, as the Smart Fill brush has them, kept apart
+/// from its (`WandFill::smart`); the layers it leaves out and the canvas edge in the gear menu.
+pub fn smart_select_options(app: &mut PhotocraftApp, ui: &mut Ui) {
+    use crate::panels::opt_label;
+    let o = &mut app.ui.tool_options.wand_fill.smart;
+    opt_label(ui, tl!("Refer"));
+    let refs = [
+        ("layer".to_string(), tl!("Editing Layer")),
+        ("all".to_string(), tl!("All Layers")),
+        ("selected".to_string(), tl!("Selected Layers")),
+        ("folder".to_string(), tl!("Layers in Folder")),
+        ("reference".to_string(), tl!("Reference Layers")),
+    ];
+    widgets::dropdown(ui, "smart-select-reference", tl!("Reference Layers"), &mut o.reference, &refs, 124.0);
+    let r = icons::button(ui, "settings", 24.0, false, tl!("Smart Select Options"));
+    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(220.0);
+        ui.label(tl!("Exclude")).on_hover_text(tl!("Layers Smart Select doesn't read"));
+        ui.add_enabled_ui(o.reference != "layer", |ui| {
+            widgets::checkbox(ui, &mut o.exclude_layer, tl!("Editing layer"));
+            widgets::checkbox(ui, &mut o.exclude_text, tl!("Text layers"));
+            widgets::checkbox(ui, &mut o.exclude_locked, tl!("Locked layers"));
+        });
+        ui.separator();
+        widgets::checkbox(ui, &mut o.image_border, tl!("Image Border")).on_hover_text(tl!("The canvas edge closes gaps as a line does"));
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(tl!("Ignore Thin Lines"));
+            widgets::value_field(ui, &mut o.thin_lines, 0.0..=photocraft_algo::fill::MAX_THIN, "px", 58.0).on_hover_text(tl!(
+                "Lines up to this wide (hatching, speed lines, tone dots) don't stop the selection: it runs on under them to the bolder lines. 0 is off"
+            ));
+        });
+    });
+    widgets::vline(ui, 22.0);
+    opt_label(ui, tl!("Tolerance"));
+    widgets::value_field(ui, &mut o.tolerance, 0.0..=100.0, "%", 58.0);
+    close_gap_buttons(ui, &mut o.close_gap, "smart-select");
+    opt_label(ui, tl!("Area Scaling"));
+    widgets::value_field(ui, &mut o.area_scaling, -100.0..=100.0, "px", 58.0).on_hover_text(tl!("Grow the selection under the lines, or shrink it"));
+    let modes = [("darkest".to_string(), tl!("To Darkest Pixel")), ("round".to_string(), tl!("Round")), ("square".to_string(), tl!("Square"))];
+    widgets::dropdown(ui, "smart-select-scaling", "Scaling", &mut o.scaling_mode, &modes, 118.0);
+    widgets::vline(ui, 22.0);
+    opt_label(ui, tl!("Target"));
+    let targets = [("transparent".to_string(), tl!("Transparent")), ("whiteAndTransparent".to_string(), tl!("White and Transparent"))];
+    widgets::dropdown(ui, "smart-select-target", "Select Target", &mut o.target_color, &targets, 150.0);
+    opt_label(ui, tl!("Size"));
+    widgets::value_field(ui, &mut o.size, 1.0..=2000.0, "px", 62.0);
+    widgets::checkbox(ui, &mut o.fill_loops, tl!("Select Loops"))
+        .on_hover_text(tl!("Draw round something to select it: a stroke that comes back to where it began selects what it encloses"));
+    widgets::checkbox(ui, &mut o.auto_gap, tl!("Auto Close Gap"))
+        .on_hover_text(tl!("When the selection runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more"));
+    widgets::checkbox(ui, &mut o.anti_alias, tl!("Anti-alias"));
 }
 
 /// Whether the right button drives the Fill tool (the Smart Fill brush with its right button set
@@ -373,7 +534,13 @@ pub fn brush_patch(app: &PhotocraftApp) -> serde_json::Map<String, Value> {
         return p;
     }
     let o = app.ui.tool_options.fill_tool.current();
-    let mut b = photocraft_paint::BrushSettings { size: o.size.max(1.0), opacity: (o.opacity / 100.0).clamp(0.01, 1.0), mode: o.mode, aliased: !o.anti_alias, ..Default::default() };
+    let mut b = photocraft_paint::BrushSettings {
+        size: o.size.max(1.0),
+        opacity: (o.opacity / 100.0).clamp(0.01, 1.0),
+        mode: o.mode,
+        aliased: !o.anti_alias,
+        ..Default::default()
+    };
     b.smoothing.enabled = false;
     // The closest dabs the brush lays (1 % of the tip, half a pixel at least; user request: "a lower
     // spacing"): a hard round tip at the default 10 % shows its dabs along the edge.
@@ -750,11 +917,11 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                 widgets::value_field(ui, &mut o.size, 1.0..=2000.0, "px", 62.0);
             }
             if sub_tool == SubTool::Smart {
-                widgets::checkbox(ui, &mut o.fill_loops, tl!("Fill Loops"))
-                    .on_hover_text(tl!("Draw round something to fill it: a stroke that comes back to where it began fills what it encloses, as the Remove tool does"));
-                widgets::checkbox(ui, &mut o.auto_gap, tl!("Auto Close Gap")).on_hover_text(tl!(
-                    "When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more"
+                widgets::checkbox(ui, &mut o.fill_loops, tl!("Fill Loops")).on_hover_text(tl!(
+                    "Draw round something to fill it: a stroke that comes back to where it began fills what it encloses, as the Remove tool does"
                 ));
+                widgets::checkbox(ui, &mut o.auto_gap, tl!("Auto Close Gap"))
+                    .on_hover_text(tl!("When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more"));
             }
         }
     }
@@ -892,7 +1059,7 @@ fn more_menu(tool: &mut FillToolOptions, ui: &mut Ui) {
 
 /// Whether `tool` is the Fill tool with a sub tool that drags.
 pub fn drags(app: &PhotocraftApp, tool: Tool) -> bool {
-    tool == Tool::Fill && app.ui.tool_options.fill_tool.sub_tool != SubTool::Click
+    (tool == Tool::Fill && app.ui.tool_options.fill_tool.sub_tool != SubTool::Click) || smart_select(app, tool)
 }
 
 #[cfg(test)]

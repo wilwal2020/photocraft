@@ -114,6 +114,10 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
             crate::fill_tool_ui::after_chord_stroke(app, &d.points);
         }
         Tool::Fill => crate::fill_tool_ui::finish(app, &d.points, &d.sizes, d.erase),
+        Tool::MagicWand if crate::fill_tool_ui::smart_select(app, Tool::MagicWand) => {
+            let mode = selection_mode(app, d.modifiers);
+            crate::fill_tool_ui::finish_smart_select(app, &d.points, &d.sizes, mode);
+        }
         Tool::MagicWand => app.fill_drag = None,
         Tool::RectMarquee | Tool::EllipseMarquee => {
             // Exactly what the drag showed (`marquee_preview_px`); a click deselects.

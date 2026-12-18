@@ -73,3 +73,25 @@ fn a_damaged_block_leaves_a_fill_layer() {
     assert!(warnings.is_empty());
     assert_eq!(d.layers[1].line_weight.as_ref().unwrap().source, d.layers[0].id);
 }
+
+/// A Lighting group saved as a PSD and opened again keeps its settings, and its layers keep
+/// their roles (in their XMP).
+#[test]
+fn lighting_settings_and_roles_survive_a_psd() {
+    use photocraft_doc::lighting::{LightKind, RigLight, role_of, role_xmp};
+    let mut d = Document::new("Light", Size::new(40, 20), ColorMode::Rgb, SampleType::U8);
+    let mut shadow = Layer::new("Shadow", LayerContent::Fill(Fill::Solid(Color::BLACK)));
+    shadow.mask = Some(LayerMask::hide_all());
+    shadow.xmp = Some(role_xmp("shadow").into());
+    let mut g = Layer::group("Lighting", vec![shadow]);
+    let mut rig = photocraft_doc::LightRig { hard: false, tones: 2, ..Default::default() };
+    rig.lights.push(RigLight { angle: 33.0, ..RigLight::of(LightKind::Rim, 9) });
+    g.lighting = Some(Box::new(rig.clone()));
+    d.layers.push(g);
+    let back = crate::import("light.psd", &bytes(&d)).unwrap().document;
+    let g = back.layers.iter().find(|l| l.name == "Lighting").unwrap();
+    assert_eq!(g.lighting.as_deref(), Some(&rig.sanitized()));
+    assert!(g.psd_blocks.iter().all(|(k, _)| *k != super::LIGHTING_KEY));
+    let shadow = g.children().unwrap().iter().find(|l| l.name == "Shadow").unwrap();
+    assert_eq!(role_of(shadow.xmp.as_deref()), Some("shadow"));
+}

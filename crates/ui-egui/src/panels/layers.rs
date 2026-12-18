@@ -290,8 +290,11 @@ pub(super) fn layers(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             let clipped_hidden = super::layer_row::clipped_to_hidden(&doc.layers);
             // Sliding Selection (Preferences › Interface › Interaction Effects): with one layer
             // selected, its highlight glides under the rows from the layer selected before.
-            let mut slider =
-                if selection.len() == 1 { crate::flair::Slider::begin(ui, egui::Id::unique(("layer-selection", app.session.active_generation()))) } else { None };
+            let mut slider = if selection.len() == 1 {
+                crate::flair::Slider::begin(ui, egui::Id::unique(("layer-selection", app.session.active_generation())))
+            } else {
+                None
+            };
             // The selected row, when the pointer is on it: it keeps its hover fill until the
             // highlight arrives (user report: hover, then a moment with no effect on the click,
             // then the highlight).

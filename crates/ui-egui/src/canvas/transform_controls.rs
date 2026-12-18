@@ -60,6 +60,10 @@ impl PhotocraftApp {
 /// Move tool › Show Transform Controls: the boxes Free Transform would open on the selected
 /// layers, joined into one.
 pub(super) fn transform_controls_rect(app: &PhotocraftApp, xf: &ViewXform) -> Option<Rect> {
+    // A Lighting group's ring has the Move tool to itself (user request, 2026-12-10).
+    if crate::light_ring::owns_move(app) {
+        return None;
+    }
     let st = app.session.active()?;
     let layers = transform_controls_layers(app);
     let b = layers.iter().map(|l| photocraft_engine::transform_cmds::transform_frame(&st.doc, l)).filter(|b| !b.is_empty()).reduce(|a, b| a.union(&b))?;

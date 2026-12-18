@@ -752,6 +752,11 @@ pub(super) fn draw_drag_preview(app: &mut PhotocraftApp, painter: &egui::Painter
         crate::fill_tool_ui::draw_drag(app, painter, xf, &points);
         return;
     }
+    if crate::fill_tool_ui::smart_select(app, d.tool) {
+        let points = d.points.clone();
+        crate::fill_tool_ui::draw_smart_select_drag(app, painter, xf, &points);
+        return;
+    }
     let last = d.points.last().map(|p| [p[0], p[1]]).unwrap_or(d.start);
     let marquee = marquee_preview_px(&app.ui.tool_options, d, app.point_zoom());
     if let Some(r) = marquee {

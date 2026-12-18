@@ -440,26 +440,59 @@ const DOUBLE_CLICK_S: f64 = 0.5;
 
 /// How far a press may slide before it comes up and still count as a click of a double-click (a
 /// pen tapping on a tablet; egui's click allows 6 px), as the clip line's `SLIDE`.
-const TAP_SLIDE: f32 = 12.0;
+pub(crate) const TAP_SLIDE: f32 = 12.0;
 
-/// A press on `resp` that slid past egui's click distance but came up within [`TAP_SLIDE`] of
-/// where it went down: egui reports it as a short drag, a pen tap as a click.
-pub(crate) fn slid_tap(ctx: &egui::Context, resp: &egui::Response) -> bool {
+/// A press on `resp` that came up this frame without egui counting it as a click: where it went
+/// down, where it came up and how far that is. egui reports a press that slid past its 6 pt click
+/// distance as a drag (or, when the slide and the release come in one frame, as nothing at all);
+/// a pen tap, or a quick click with a sensitive mouse, slides like that. The press is kept from its
+/// own event: by the release egui has cleared its press origin (user report, seventh, caught by
+/// the click log: the second click of a double-click on a Solid Color thumbnail was lost so).
+pub(crate) fn unclicked_release(ctx: &egui::Context, resp: &egui::Response) -> Option<SlidPress> {
     let id = egui::Id::unique("pc-layer-row-press");
-    if resp.drag_started()
-        && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
-    {
-        ctx.data_mut(|d| d.insert_temp(id, (resp.id, origin)));
-    }
-    if !resp.drag_stopped() {
-        return false;
-    }
-    let pressed = ctx.data_mut(|d| {
-        let v = d.get_temp::<(egui::Id, egui::Pos2)>(id);
-        d.remove::<(egui::Id, egui::Pos2)>(id);
-        v
+    let (pressed, released) = ctx.input(|i| {
+        let at = |down: bool| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } if *pressed == down => Some(*pos),
+                _ => None,
+            })
+        };
+        (at(true), at(false))
     });
-    pressed.zip(resp.interact_pointer_pos()).is_some_and(|((w, origin), up)| w == resp.id && origin.distance(up) <= TAP_SLIDE)
+    // A press and its release in one frame are egui's click (or nothing to slide).
+    if let Some(p) = pressed.filter(|_| released.is_none())
+        && resp.interact_rect.contains(p)
+    {
+        ctx.data_mut(|d| d.insert_temp(id, (resp.id, p)));
+    }
+    // The row's own drag, or a release egui made nothing of (no click, no drag stopped): not a
+    // click or drag of a widget on the row (its eye, a mask thumbnail, the fx badge).
+    let nothing = released.is_some() && !ctx.input(|i| i.pointer.any_click()) && ctx.drag_stopped_id().is_none();
+    if !resp.drag_stopped() && !nothing {
+        return None;
+    }
+    let kept = ctx.data(|d| d.get_temp::<(egui::Id, egui::Pos2)>(id)).filter(|(w, _)| *w == resp.id)?;
+    ctx.data_mut(|d| d.remove::<(egui::Id, egui::Pos2)>(id));
+    if resp.clicked() {
+        return None;
+    }
+    let up = released.or_else(|| resp.interact_pointer_pos())?;
+    Some(SlidPress { from: kept.1, to: up, slide: kept.1.distance(up) })
+}
+
+/// [`unclicked_release`]'s press.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlidPress {
+    pub from: egui::Pos2,
+    pub to: egui::Pos2,
+    pub slide: f32,
+}
+
+impl SlidPress {
+    /// Slid little enough to be a click by itself (a pen tap).
+    pub(crate) fn tap(&self) -> bool {
+        self.slide <= TAP_SLIDE
+    }
 }
 
 /// When this frame and the one before it ran, in egui's time (s): the previous frame's start and
@@ -530,13 +563,13 @@ const QUEUED_S: f64 = 0.1;
 /// makes the layer active, which can change what the panels around the Layers panel show and move
 /// the row before the second click comes (user report: a double-click on a Solid Color
 /// thumbnail sometimes didn't open the Color Picker). A third click starts over. Reported again:
-/// a pen tap that slides a few points is a click here (`tapped` includes [`slid_tap`]), and two
+/// a pen tap that slides a few points is a click here (`tapped` includes a [`release_slide`] within [`TAP_SLIDE`]), and two
 /// clicks that land in one slow frame (egui then reports one click) are a double-click too.
 /// Both clicks hold the same modifier keys: a ⌘-click (which loads a mask as a selection) and a
 /// plain click after it are two clicks (user report: they opened the mask's settings).
 #[cfg(test)]
 pub(crate) fn second_click(ctx: &egui::Context, tapped: bool, layer: u64, part: u8) -> bool {
-    second_click_at(ctx, tapped, layer, part, None).is_some()
+    second_click_at(ctx, tapped, false, layer, part, None).is_some()
 }
 
 /// How far apart the two taps of a double-tap may land and still count as one part of the row:
@@ -549,8 +582,14 @@ const DOUBLE_TAP_NEAR: f32 = 8.0;
 /// Color thumbnail with a pen sometimes did nothing; one tap on the thumbnail and one just past
 /// its edge were a click on the thumbnail and one on the row). Returns the part the double-click
 /// is on: the first click's.
-pub(crate) fn second_click_at(ctx: &egui::Context, tapped: bool, layer: u64, part: u8, pos: Option<egui::Pos2>) -> Option<u8> {
-    if !tapped {
+///
+/// `second_only`: a press that slid further than a tap before it came up (on its own row). As in
+/// Windows, which counts a double-click when the second button goes down, it completes a
+/// double-click begun by a click on the same part; it never begins one (user report, seventh: the
+/// click log showed a second click on a Solid Color thumbnail lost as a slide). `part` and `pos`
+/// are then where it went down.
+pub(crate) fn second_click_at(ctx: &egui::Context, tapped: bool, second_only: bool, layer: u64, part: u8, pos: Option<egui::Pos2>) -> Option<u8> {
+    if !tapped && !second_only {
         return None;
     }
     let id = egui::Id::unique("pc-layer-row-click");
@@ -564,7 +603,11 @@ pub(crate) fn second_click_at(ctx: &egui::Context, tapped: bool, layer: u64, par
     });
     let near = |a: Option<egui::Pos2>| a.zip(pos).is_some_and(|(a, b)| a.distance(b) <= DOUBLE_TAP_NEAR);
     let paired = last.filter(|&(t, l, p, at)| l == layer && (p == part || (p >> 5 == part >> 5 && near(at))) && now >= t && earliest - t < DOUBLE_CLICK_S);
-    let double = if same_frame { Some(part) } else { paired.map(|(_, _, p, _)| p) };
+    let double = if same_frame && tapped { Some(part) } else { paired.map(|(_, _, p, _)| p) };
+    log_click(ctx, layer, part, pos, (earliest, now), last, same_frame, double, !tapped);
+    if !tapped && double.is_none() {
+        return None;
+    }
     ctx.data_mut(|d| {
         if double.is_some() {
             d.remove::<(f64, u64, u8, Option<egui::Pos2>)>(id);
@@ -573,6 +616,66 @@ pub(crate) fn second_click_at(ctx: &egui::Context, tapped: bool, layer: u64, par
         }
     });
     double.map(|p| p & 0x1f)
+}
+
+/// Every click on a Layers panel row, to the app's log: where it landed, its timing and why it
+/// did or didn't complete a double-click with the click before (user report, sixth: a
+/// double-click on a Solid Color thumbnail sometimes still doesn't open the Color Picker, and no
+/// test reproduces it; the log catches the user's own misses).
+#[allow(clippy::too_many_arguments)]
+fn log_click(
+    ctx: &egui::Context,
+    layer: u64,
+    part: u8,
+    pos: Option<egui::Pos2>,
+    (earliest, now): (f64, f64),
+    last: Option<(f64, u64, u8, Option<egui::Pos2>)>,
+    same_frame: bool,
+    double: Option<u8>,
+    slid: bool,
+) {
+    let at = pos.map_or_else(|| "?".to_string(), |p| format!("{:.1},{:.1}", p.x, p.y));
+    let before = match last {
+        None => "no click before".to_string(),
+        Some((t, l, p, a)) => {
+            let why = if l != layer {
+                "another layer"
+            } else if p >> 5 != part >> 5 {
+                "other modifier keys"
+            } else if p != part && !a.zip(pos).is_some_and(|(a, b)| a.distance(b) <= DOUBLE_TAP_NEAR) {
+                "another part of the row"
+            } else if now < t {
+                "clock went back"
+            } else if earliest - t >= DOUBLE_CLICK_S {
+                "too slow"
+            } else {
+                "pairs"
+            };
+            let a = a.map_or_else(|| "?".to_string(), |p| format!("{:.1},{:.1}", p.x, p.y));
+            format!("click before: layer {l} part {} at {a}, {:.3} s earlier (counted {:.3} s): {why}", p & 0x1f, now - t, earliest - t)
+        }
+    };
+    let c = ctx.data(|d| d.get_temp::<FrameClock>(clock_id())).unwrap_or_default();
+    let result = match double {
+        Some(p) => format!("double-click on part {p}"),
+        None => "single click".to_string(),
+    };
+    log::info!(
+        "layers row {}: layer {layer} part {} keys {} at {at}; t {now:.3}; {before}; one frame {same_frame}; frame clock prev {:.3}-{:.3} now {:.3} → {result}",
+        if slid { "slid press" } else { "click" },
+        part & 0x1f,
+        part >> 5,
+        c.prev_start,
+        c.prev_end,
+        c.start,
+    );
+}
+
+/// A press on a Layers panel row that came up without counting as a click (it slid too far, or
+/// egui saw a drag): logged with [`log_click`]'s clicks, since a missed double-click may be one.
+pub(crate) fn log_untapped_release(layer: u64, slid: Option<SlidPress>) {
+    let slide = slid.map_or_else(|| "an unknown distance".to_string(), |s| format!("{:.1} pt", s.slide));
+    log::info!("layers row release, not a click: layer {layer}, slid {slide} (a tap allows {TAP_SLIDE})");
 }
 
 pub fn begin(ctx: &egui::Context) {

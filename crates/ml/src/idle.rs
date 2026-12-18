@@ -1,9 +1,9 @@
 //! Unloading a model nobody has used for a while.
 //!
-//! A loaded model keeps its weights and working memory on the GPU: LaMa about 1.2 GB, the diffusion
-//! model about 4 GB. Kept for the rest of a run, that left an 8 GB GPU with too little for the
-//! canvas, which then spilled into system memory: showing or hiding a layer and painting crawled
-//! after one diffusion fill (user report). A [`Keeper`] notes each use; once a model has loaded, a
+//! A loaded model keeps its weights and working memory on the GPU: LaMa about 1.2 GB, OSOR about
+//! 3 GB. Kept for the rest of a run, that left an 8 GB GPU with too little for the canvas, which
+//! then spilled into system memory: showing or hiding a layer and painting crawled after one fill
+//! with the (since removed) Stable Diffusion model (user report). A [`Keeper`] notes each use; once a model has loaded, a
 //! thread checks every few seconds and drops it after its idle time. The next use loads it again.
 //! A model dropped this way isn't preloaded again until it is used.
 

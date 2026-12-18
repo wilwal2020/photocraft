@@ -25,13 +25,15 @@ struct Key {
     flip_x: bool,
     flip_y: bool,
     full: bool,
+    /// The on-screen size step the outline was traced for ([`screen_step`]).
+    screen: f32,
 }
 
 impl Key {
-    fn of(b: &BrushSettings, full: bool) -> Self {
-        Self { tip: b.tip.clone(), angle: b.angle, roundness: b.roundness, hardness: b.hardness, flip_x: b.flip_x, flip_y: b.flip_y, full }
+    fn of(b: &BrushSettings, full: bool, screen: f32) -> Self {
+        Self { tip: b.tip.clone(), angle: b.angle, roundness: b.roundness, hardness: b.hardness, flip_x: b.flip_x, flip_y: b.flip_y, full, screen }
     }
-    fn matches(&self, b: &BrushSettings, full: bool) -> bool {
+    fn matches(&self, b: &BrushSettings, full: bool, screen: f32) -> bool {
         self.tip == b.tip
             && self.angle == b.angle
             && self.roundness == b.roundness
@@ -39,7 +41,24 @@ impl Key {
             && self.flip_x == b.flip_x
             && self.flip_y == b.flip_y
             && self.full == full
+            && self.screen == screen
     }
+}
+
+/// The on-screen tip diameter an outline is traced for: `diameter` rounded up to a step of a
+/// quarter more, so zooming or resizing retraces only now and then and the trace is never coarser
+/// than the screen (user report, 2026-12-08: the cursor was less detailed than Photoshop's).
+fn screen_step(diameter: f32) -> f32 {
+    const STEP: f32 = 1.25;
+    if !diameter.is_finite() || diameter <= 1.0 {
+        return 1.0;
+    }
+    STEP.powf((diameter.ln() / STEP.ln()).ceil()).min(1e6)
+}
+
+/// The tip's diameter on screen along its longer axis, from [`tip_axes`] (or [`pen_axes`]).
+fn screen_diameter(axes: [Vec2; 2]) -> f32 {
+    2.0 * axes[0].length().max(axes[1].length())
 }
 
 /// The screen vectors of one tip radius (`size / 2` document pixels) along the document's x and
@@ -61,7 +80,8 @@ pub(crate) fn upright_angle(xf: &crate::canvas::ViewXform, angle: f32) -> f32 {
 }
 
 /// Whether `tool`'s cursor shows the tip upright on screen in view `xf` (the Brush with Turn Tip
-/// with View off, in a rotated or flipped view). Strokes paint with the brush's own angle.
+/// with View off, in a rotated or flipped view). Its strokes paint with the same angle
+/// (`strokes::stroke_params`).
 pub(crate) fn keeps_screen_angle(app: &crate::PhotocraftApp, tool: crate::state::Tool, xf: &crate::canvas::ViewXform) -> bool {
     tool == crate::state::Tool::Brush && !app.ui.tool_options.brush_tip_turns_with_view && (xf.rotation != 0.0 || xf.flip)
 }
@@ -117,9 +137,10 @@ fn on_screen(rings: &[Vec<[f32; 2]>], axes: [Vec2; 2]) -> Vec<Vec<Vec2>> {
 /// Preferences › Cursors "Normal Brush Tip" (the 50 % contour, not the full tip).
 pub(crate) fn cursor(painter: &Painter, at: Pos2, brush: &BrushSettings, radius: f32, axes: [Vec2; 2], normal: bool, centre: bool) -> CursorIcon {
     let anisotropic = (axes[0].length_sq() - axes[1].length_sq()).abs() > 0.001 || axes[0].dot(axes[1]).abs() > 0.001;
-    let outline = rings(painter.ctx(), brush, !normal).or_else(|| {
+    let screen = screen_diameter(axes);
+    let outline = rings(painter.ctx(), brush, !normal, screen).or_else(|| {
         // A round tip becomes an ellipse under projection (or a non-square pixel aspect).
-        anisotropic.then(|| photocraft_paint::outline::tip_outline(brush, !normal).map(Arc::new)).flatten()
+        anisotropic.then(|| photocraft_paint::outline::tip_outline_at(brush, !normal, screen_step(screen)).map(Arc::new)).flatten()
     });
     if let Some(rings) = outline {
         let pts = on_screen(&rings, axes);
@@ -133,22 +154,24 @@ pub(crate) fn cursor(painter: &Painter, at: Pos2, brush: &BrushSettings, radius:
     crate::tool_cursor::circle(painter, at, r, centre)
 }
 
-/// The tip outline in radius units, cached across frames; `None` when the plain circle says it all
-/// (a plain round tip) or the tip has no traceable shape.
-pub(crate) fn rings(ctx: &egui::Context, brush: &BrushSettings, full: bool) -> Option<Arc<Vec<Vec<[f32; 2]>>>> {
+/// The tip outline in radius units, traced for a tip `screen` pixels across on screen and cached
+/// across frames; `None` when the plain circle says it all (a plain round tip) or the tip has no
+/// traceable shape.
+pub(crate) fn rings(ctx: &egui::Context, brush: &BrushSettings, full: bool, screen: f32) -> Option<Arc<Vec<Vec<[f32; 2]>>>> {
     // A round tip at full roundness is a circle at any angle (Turn Tip with View off gives it one
     // in a rotated view): the exact circle, as unrotated (user report, 2026-11-25).
     if matches!(brush.tip, TipShape::Round) && brush.roundness >= 1.0 {
         return None;
     }
+    let screen = screen_step(screen);
     let id = egui::Id::unique("photocraft-tip-outline");
     if let Some(c) = ctx.data(|d| d.get_temp::<Cached>(id))
-        && c.key.matches(brush, full)
+        && c.key.matches(brush, full, screen)
     {
         return c.rings;
     }
-    let traced = photocraft_paint::outline::tip_outline(brush, full).map(Arc::new);
-    ctx.data_mut(|d| d.insert_temp(id, Cached { key: Key::of(brush, full), rings: traced.clone() }));
+    let traced = photocraft_paint::outline::tip_outline_at(brush, full, screen).map(Arc::new);
+    ctx.data_mut(|d| d.insert_temp(id, Cached { key: Key::of(brush, full, screen), rings: traced.clone() }));
     traced
 }
 
@@ -214,13 +237,13 @@ mod tests {
         brush.pose.override_rotation = true;
         brush.pose.rotation = 90.0;
         let ctx = egui::Context::default();
-        let cached = rings(&ctx, &brush, true).unwrap();
+        let cached = rings(&ctx, &brush, true, 40.0).unwrap();
         for (rotation, flip, aspect) in [(0.0, false, 1.0), (30.0, true, 2.0)] {
             let xf = view(rotation, flip, aspect);
             let axes = pen_axes(&xf, &brush, Some(crate::stylus::PenSample::default()));
             assert!(close(axes[0], xf.map_vec(Vec2::new(0.0, -10.0))));
             assert!(close(axes[1], xf.map_vec(Vec2::new(10.0, 0.0))));
-            assert!(Arc::ptr_eq(&cached, &rings(&ctx, &brush, true).unwrap()));
+            assert!(Arc::ptr_eq(&cached, &rings(&ctx, &brush, true, 40.0).unwrap()));
         }
     }
 
@@ -243,7 +266,7 @@ mod tests {
         let ctx = egui::Context::default();
         let outline = |xf: &ViewXform, angle: f32| {
             let brush = BrushSettings { size: 40.0, roundness: 0.3, angle, ..Default::default() };
-            on_screen(&rings(&ctx, &brush, true).unwrap(), tip_axes(xf, brush.size)).concat()
+            on_screen(&rings(&ctx, &brush, true, 80.0).unwrap(), tip_axes(xf, brush.size)).concat()
         };
         let near = |p: Vec2, set: &[Vec2]| set.iter().map(|q| (p - *q).length()).fold(f32::MAX, f32::min);
         for angle in [0.0f32, 30.0, -60.0] {
@@ -303,7 +326,7 @@ mod tests {
         let ctx = egui::Context::default();
         for angle in [0.0, 30.0, -112.0] {
             let b = BrushSettings { size: 300.0, hardness: 1.0, angle, ..BrushSettings::default() };
-            assert!(rings(&ctx, &b, false).is_none(), "angle {angle}: the plain circle");
+            assert!(rings(&ctx, &b, false, 600.0).is_none(), "angle {angle}: the plain circle");
         }
         for hardness in [1.0, 0.9, 0.5, 0.0] {
             let b = BrushSettings { size: 300.0, hardness, angle: 30.0, roundness: 0.6, ..BrushSettings::default() };
@@ -312,6 +335,27 @@ mod tests {
             let want = photocraft_paint::half_coverage_radius(150.0, hardness) / 150.0;
             assert!((reach - want).abs() < 0.01, "hardness {hardness}: {reach} vs {want}");
         }
+    }
+
+    /// User report (2026-12-08): the cursor was less detailed than Photoshop's. The outline is
+    /// traced for the tip's size on screen, in steps of a quarter, never smaller than it shows.
+    #[test]
+    fn outlines_are_traced_for_their_size_on_screen() {
+        for d in [2.0f32, 37.0, 100.0, 999.0, 5000.0] {
+            let s = screen_step(d);
+            assert!(s >= d && s < d * 1.26, "{d} -> {s}");
+        }
+        assert_eq!(screen_step(100.0), screen_step(101.0));
+        for d in [f32::NAN, f32::INFINITY, -3.0, 0.0] {
+            assert_eq!(screen_step(d), 1.0);
+        }
+        assert_eq!(screen_diameter([Vec2::new(30.0, 0.0), Vec2::new(0.0, -50.0)]), 100.0);
+        let ctx = egui::Context::default();
+        let brush = BrushSettings { size: 40.0, roundness: 0.3, ..Default::default() };
+        let small = rings(&ctx, &brush, true, 20.0).unwrap();
+        let big = rings(&ctx, &brush, true, 2000.0).unwrap();
+        assert!(big[0].len() > small[0].len(), "{} vs {}", big[0].len(), small[0].len());
+        assert!(Arc::ptr_eq(&big, &rings(&ctx, &brush, true, 1990.0).unwrap()), "same step, cached");
     }
 
     #[test]

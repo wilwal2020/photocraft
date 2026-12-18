@@ -1,7 +1,8 @@
 //! GPU health in the shell (#243, #4): when the wgpu device is lost or reports an error, the
 //! GPU canvas is dropped and every document keeps drawing through the CPU compositor and egui
 //! textures, with a recovery warning. After an error Retry GPU builds a new GPU canvas on the same
-//! device (#6577); after a loss the CPU canvas stays for the rest of the session. Also runs the desktop app's
+//! device (#6577); after a loss, or a panic in the GPU work (a bug: unsaved documents are written
+//! to crash recovery at once, and the window stays open), the CPU canvas stays for the rest of the session. Also runs the desktop app's
 //! "started" hook once the first frames have rendered (the crash-safe startup marker), and
 //! provides the Help › System Info text (including the monitor profile in use).
 //!
@@ -25,6 +26,8 @@ pub const ERROR_MESSAGE: &str = "GPU error; using the CPU renderer.";
 const STARTED_MAX_FRAMES: u64 = 120;
 /// How long a window whose device was lost waits for crash-recovery files before it closes.
 const RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the window, still usable after a panic in GPU work, waits for crash-recovery files.
+const PANIC_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The device eframe draws the window with, and whether it was lost.
 #[derive(Default)]
@@ -103,6 +106,9 @@ pub const OOM_AUTO_RETRIES: u32 = 3;
 pub fn check(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if let Some(fault) = app.gpu.as_ref().and_then(|g| g.fault()) {
         fall_back(app, &fault);
+        if fault.is_panic() {
+            save_after_panic(app, &fault);
+        }
         if fault.is_out_of_memory() && app.gpu_oom_retries < OOM_AUTO_RETRIES && can_retry_now(app) {
             app.gpu_oom_retries += 1;
             if retry_now(app) {
@@ -139,6 +145,25 @@ pub fn check(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ctx.request_repaint();
         }
     }
+}
+
+/// GPU work panicked on a device that isn't lost: the window can still draw, so it stays open on
+/// the CPU canvas. Unsaved documents go to crash recovery now, in case the same bug ends the
+/// process next; one that could not be saved is named in the notice (autosave tries again).
+fn save_after_panic(app: &mut PhotocraftApp, fault: &photocraft_gpu::Fault) {
+    // Without a crash-recovery service (the web) there is nothing to write.
+    if app.services.autosave.is_none() {
+        return;
+    }
+    let not_saved = crate::prefs_ui::save_recovery_now(app, PANIC_SAVE_TIMEOUT);
+    if not_saved.is_empty() {
+        log::info!("unsaved documents saved for recovery after a panic in GPU work");
+        return;
+    }
+    for line in &not_saved {
+        log::error!("not in crash recovery: {line}");
+    }
+    queue_fallback_notice(app, format!("{fault}. Could not be saved for recovery: {}.", not_saved.join("; ")));
 }
 
 /// The window's device is gone: save, stop drawing, close and ask for a restart (see the module).
@@ -230,10 +255,10 @@ pub fn queue_fallback_notice(app: &mut PhotocraftApp, reason: impl Into<String>)
 }
 
 /// Whether Retry GPU can build a new GPU canvas now: the canvas was dropped after an error (out
-/// of memory, validation) on a device that still works. After a loss, or a GPU start that
-/// failed, only a restart can try the GPU again.
+/// of memory, validation) on a device that still works. After a loss, a panic in the GPU work (it
+/// would run into the same bug) or a GPU start that failed, only a restart can try the GPU again.
 fn can_retry_now(app: &PhotocraftApp) -> bool {
-    app.gpu_render_state.is_some() && app.gpu_fault.as_ref().is_some_and(|f| !f.is_lost())
+    app.gpu_render_state.is_some() && app.gpu_fault.as_ref().is_some_and(|f| !f.is_lost() && !f.is_panic())
 }
 
 /// Build a new GPU canvas on the device the dropped one used, with a fresh health flag, and send

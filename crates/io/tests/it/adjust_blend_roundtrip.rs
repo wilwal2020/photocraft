@@ -174,6 +174,26 @@ fn adjustments() -> Vec<(Adjustment, bool)> {
             }),
             true,
         ),
+        // PhotoCraft's Blur (reads neighbouring pixels and its mask).
+        (Adjustment::Blur(photocraft_doc::adjust::Blur { radius: 2.5, exclude_masked: false, ..Default::default() }), true),
+        (Adjustment::Blur(photocraft_doc::adjust::Blur { radius: 4.0, ..Default::default() }), true),
+        (
+            Adjustment::Blur(photocraft_doc::adjust::Blur {
+                kind: photocraft_doc::adjust::BlurKind::Motion,
+                distance: 12.0,
+                angle: 35.0,
+                edge_threshold: 0.5,
+                linear: true,
+                noise: 0.1,
+                ..Default::default()
+            }),
+            true,
+        ),
+        // PhotoCraft's Clean Greys (reads neighbouring pixels).
+        (
+            Adjustment::CleanGreys(photocraft_doc::adjust::CleanGreys { darkest: 0.2, line_width: 6.0, faint: 0.3, complete: true, intensity: 0.75, dots: 5.0, strength: 0.25, keep_colors: false }),
+            true,
+        ),
     ];
     // Compile-time guard: a new Adjustment kind must be added to the list above.
     for (a, _) in &all {
@@ -198,6 +218,8 @@ fn adjustments() -> Vec<(Adjustment, bool)> {
             | Adjustment::Shading(_)
             | Adjustment::Lighting(_)
             | Adjustment::ChromaticAberration(_)
+            | Adjustment::Blur(_)
+            | Adjustment::CleanGreys(_)
             | Adjustment::Unsupported { .. } => {}
         }
     }

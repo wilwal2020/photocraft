@@ -2089,3 +2089,31 @@ fn adjustment_zero_fill_preserves_colliding_brightness() {
     let d = special_fill_doc(base, BlendMode::Difference, 0.0, Some(source));
     assert_eq!(render1(&d, 0, 0), base);
 }
+
+/// Artboards keep the inks of what is on them: a transparent board shows what lies behind it, a
+/// white one is bare paper, and neither shows its layers past its edge.
+#[test]
+fn artboards_composite_in_inks() {
+    let black = [0.0, 0.0, 0.0, 1.0, 1.0];
+    let red = [0.0, 1.0, 1.0, 0.0, 1.0];
+    let board = |x: i32, background| {
+        let mut l = Layer::group("board", vec![layer(&[(Rect::new(x - 5, 0, x + 10, 300), black)])]);
+        let LayerContent::Group(g) = &mut l.content else { panic!("a group") };
+        g.artboard = Some(photocraft_doc::Artboard { background, ..photocraft_doc::Artboard::new(Rect::new(x, 10, x + 280, 290)) });
+        l
+    };
+    let mut d = doc(600, 300);
+    d.layers = vec![
+        layer(&[(Rect::new(100, 100, 400, 200), red)]),
+        board(10, photocraft_doc::ArtboardBackground::Transparent),
+        board(300, photocraft_doc::ArtboardBackground::White),
+    ];
+    assert!(supports(&d));
+    let out = render_cmyk(&d, d.bounds()).unwrap();
+    let at = |x: usize, y: usize| out.px[y * 600 + x];
+    assert_eq!((at(7, 50), at(12, 5), at(12, 50), at(50, 50)), ([0.0; 5], [0.0; 5], black, [0.0; 5]));
+    assert_eq!((at(150, 150), at(305, 150), at(350, 150)), (red, black, [0.0, 0.0, 0.0, 0.0, 1.0]));
+    let LayerContent::Group(g) = &mut d.layers[2].content else { panic!("a group") };
+    g.artboard.as_mut().unwrap().background = photocraft_doc::ArtboardBackground::Black;
+    assert!(!supports(&d), "a coloured board is separated by the RGB compositor");
+}

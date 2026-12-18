@@ -170,7 +170,7 @@ fn transform_selection(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let sel = d.doc.selection.as_ref().ok_or_else(|| EngineError::Other("no selection".into()))?;
-    let b = sel.content_bounds();
+    let b = photocraft_compose::bounds::content_bounds(sel);
     let rect = match p.get("rect").and_then(Value::as_array) {
         Some(a) if a.len() == 4 => {
             let v: Vec<f64> = a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
@@ -213,16 +213,33 @@ fn transform_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let selected = s.edit(step_name, |doc, _| {
         if let Some(sel) = &doc.selection {
-            crate::transform_cmds::check_budget(sel.content_bounds(), &h, "selection", sel.format())?;
-            doc.selection = Some(crate::transform_cmds::warp_gray(sel, &h, interp)?).filter(|s| !s.content_bounds().is_empty());
+            let content = photocraft_compose::bounds::content_bounds(sel);
+            crate::transform_cmds::check_budget(content, &h, "selection", sel.format())?;
+            let moved = match whole_pixel_move(&h) {
+                // Dragging the outline with a marquee moves it by whole pixels: the same values
+                // as the warp gives, copied a tile at a time rather than resampled (user log,
+                // 2026-12-16: 410 ms a release on a 2417 x 3000 page).
+                Some((dx, dy)) => sel.translated(dx, dy, content),
+                None => crate::transform_cmds::warp_gray(sel, &h, interp)?,
+            };
+            doc.selection = Some(moved).filter(|s| !photocraft_compose::bounds::content_bounds(s).is_empty());
         }
         Ok(doc.selection.is_some())
     })?;
     Ok(json!({"changed": true, "selected": selected, "bounds": bounds_json(s)}))
 }
 
+/// The whole-pixel offset `h` moves by, when it does nothing else.
+fn whole_pixel_move(h: &Homography) -> Option<(i32, i32)> {
+    let [a, b, tx, c, d, ty, g, hh, i] = h.0;
+    let exact = |v: f64, want: f64| (v - want).abs() < 1e-12;
+    let whole = |v: f64| (v - v.round()).abs() < 1e-9 && v.abs() < f64::from(i32::MAX / 2);
+    (exact(a, 1.0) && exact(b, 0.0) && exact(c, 0.0) && exact(d, 1.0) && exact(g, 0.0) && exact(hh, 0.0) && exact(i, 1.0) && whole(tx) && whole(ty))
+        .then(|| (tx.round() as i32, ty.round() as i32))
+}
+
 fn bounds_json(s: &Session) -> Value {
-    match s.active().and_then(|d| d.doc.selection.as_ref()).map(|s| s.content_bounds()) {
+    match s.active().and_then(|d| d.doc.selection.as_ref()).map(photocraft_compose::bounds::content_bounds) {
         Some(r) => json!([r.x0, r.y0, r.width() as i32, r.height() as i32]),
         None => Value::Null,
     }
@@ -320,6 +337,37 @@ mod tests {
                 assert_eq!(run(id, variant), bicubic, "{id} {variant}");
             }
         }
+    }
+
+    /// A whole-pixel move of the outline (a marquee drag) copies tiles instead of warping: the
+    /// selection comes out exactly as the warp makes it.
+    #[test]
+    fn a_whole_pixel_move_gives_what_the_warp_gives() {
+        use photocraft_raster::Surface;
+        let mut base = Surface::new(photocraft_color::PixelFormat::GRAY8);
+        base.fill_rect(Rect::new(30, 20, 400, 290), &[1.0]);
+        base.fill_rect(Rect::new(100, 60, 140, 300), &[0.0]);
+        for (i, x) in (35..390).step_by(7).enumerate() {
+            base.fill_rect(Rect::new(x, 25 + (i as i32 % 9), x + 3, 31 + (i as i32 % 13)), &[(i % 5) as f32 / 4.0]);
+        }
+        let mut white_past = Surface::with_default(photocraft_color::PixelFormat::GRAY8, &[1.0]);
+        white_past.fill_rect(Rect::new(0, 0, 300, 300), &[0.0]);
+        white_past.fill_rect(Rect::new(40, 40, 120, 90), &[0.6]);
+        for sel in [base, white_past] {
+            for (dx, dy) in [(3, 0), (-17, 5), (256, -256), (300, 1), (0, -1)] {
+                for interp in [Interp::Bilinear, Interp::Bicubic, Interp::Nearest] {
+                    let h = Homography([1.0, 0.0, f64::from(dx), 0.0, 1.0, f64::from(dy), 0.0, 0.0, 1.0]);
+                    assert_eq!(whole_pixel_move(&h), Some((dx, dy)));
+                    let warped = crate::transform_cmds::warp_gray(&sel, &h, interp).unwrap();
+                    let copied = sel.translated(dx, dy, photocraft_compose::bounds::content_bounds(&sel));
+                    let area = Rect::new(-300, -300, 800, 800);
+                    assert_eq!(copied.read_region(area), warped.read_region(area), "({dx}, {dy}) {interp:?}");
+                    assert_eq!(copied.default_pixel(), warped.default_pixel());
+                }
+            }
+        }
+        assert_eq!(whole_pixel_move(&Homography([1.0, 0.0, 2.5, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])), None);
+        assert_eq!(whole_pixel_move(&Homography([1.01, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])), None);
     }
 
     #[test]

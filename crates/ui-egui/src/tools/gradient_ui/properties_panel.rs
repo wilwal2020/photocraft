@@ -1,12 +1,12 @@
 //! Live-gradient Properties controls laid out as Photoshop's (Gradient Controls, then Opacity
 //! Controls, each with its own stops), sharing the editor's stop interaction.
 
-use super::{
-    Color32, EditorMode, Fill, GradientStyle, Layer, LayerId, Marker, PhotocraftApp, Rect, Sense, Sink, StripKind, Stroke, StrokeKind, Tokens, cmds, fill_of, gf,
-    json, paint_ramp, selection_after_edit, stops_editor_of, toggle_editor, vec2, widgets,
-};
 #[cfg(test)]
 use super::strip_key;
+use super::{
+    Color32, EditorMode, Fill, GradientStyle, Layer, LayerId, Marker, PhotocraftApp, Rect, Sense, Sink, StripKind, Stroke, StrokeKind, Tokens, cmds, fill_of,
+    gf, json, paint_ramp, selection_after_edit, stops_editor_of, toggle_editor, vec2, widgets,
+};
 use crate::{icons, props_layout, theme};
 
 const STYLES: [(GradientStyle, &str); 5] = [
@@ -220,7 +220,9 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&plus));
         }
         // The selected gradient fill layer's gradient, else the tool's.
-        super::preset_list::new_preset_popup(app, &plus, SALT, |app| super::selected_gradient(app).and_then(|l| fill_of(&l).map(preset_params)).unwrap_or_else(|| json!({})));
+        super::preset_list::new_preset_popup(app, &plus, SALT, |app| {
+            super::selected_gradient(app).and_then(|l| fill_of(&l).map(preset_params)).unwrap_or_else(|| json!({}))
+        });
     }
     if let Some((gi, ii)) = list.picked
         && let Err(e) = app.run("gradient.presets.select", json!({"preset": groups[gi].items[ii].name, "group": groups[gi].name}))
@@ -237,7 +239,14 @@ pub(super) fn presets(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 /// `gradient.presets.new`'s stops for a gradient fill.
 fn preset_params(f: &Fill) -> serde_json::Value {
     let Fill::Gradient { stops, opacity_stops, .. } = f else { return json!({}) };
-    let hex = |c: [f32; 3]| format!("#{:02x}{:02x}{:02x}", (c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+    let hex = |c: [f32; 3]| {
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8
+        )
+    };
     let mut p = json!({"stops": stops.iter().map(|(t, c)| { let c = c.to_rgb(); json!([t, hex([c[0], c[1], c[2]])]) }).collect::<Vec<_>>()});
     if !opacity_stops.is_empty() {
         p["transparency"] = json!(opacity_stops.iter().map(|(t, o)| json!([t, o * 100.0])).collect::<Vec<_>>());
@@ -444,7 +453,9 @@ mod tests {
         let past = h.state().session.active().unwrap().history.past_len();
         h.get_by_label("New Group").click();
         h.run_steps(3);
-        let groups = |h: &Harness<'_, PhotocraftApp>| h.state().session.presets.gradients.iter().map(|g| (g.name.clone(), g.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let groups = |h: &Harness<'_, PhotocraftApp>| {
+            h.state().session.presets.gradients.iter().map(|g| (g.name.clone(), g.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
         let g = groups(&h);
         assert_eq!(g.len(), 2, "{g:?}");
         assert_eq!(g[1].1, first, "the selected gradients moved in: {g:?}");
@@ -517,7 +528,8 @@ mod tests {
         if let Some(below) = below {
             h.key_press(egui::Key::ArrowDown);
             h.run_steps(2);
-            let row: Vec<&String> = first.iter().filter(|n| (h.get_by_label(n).rect().top() - h.get_by_label(&first[below]).rect().top()).abs() < 1.0).collect();
+            let row: Vec<&String> =
+                first.iter().filter(|n| (h.get_by_label(n).rect().top() - h.get_by_label(&first[below]).rect().top()).abs() < 1.0).collect();
             assert!(row.contains(&&selected(&h)[0].1), "Down: the row below");
         }
         // Drag the first gradient onto the right half of the third.
@@ -538,6 +550,118 @@ mod tests {
         assert_eq!(&now[..3], &[first[1].clone(), first[2].clone(), first[0].clone()], "{now:?}");
         assert!(window.is_some());
         assert_eq!(h.ctx.memory(|m| m.area_rect(egui::Id::unique("gradient-editor"))), window, "the window stays put");
+    }
+
+    /// The Gradient Editor's presets in a harness (the picker's list, salt "picker").
+    fn presets_harness(app: PhotocraftApp) -> Harness<'static, PhotocraftApp> {
+        let mut h = Harness::builder().with_size(vec2(700.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut PhotocraftApp| {
+                let ctx = ui.ctx().clone();
+                super::super::editor_window(app, &ctx);
+            },
+            app,
+        );
+        PhotocraftApp::setup_context(&h.ctx, theme::ThemeKind::ProMedium);
+        h.state_mut().ui.panels.gradient_editor = true;
+        h.state_mut().gradient.editor = EditorMode::Presets;
+        h.run_steps(3);
+        h
+    }
+
+    /// Press at `from`, move to `to` in steps, release there.
+    fn drag(h: &mut Harness<'_, PhotocraftApp>, from: egui::Pos2, to: egui::Pos2) {
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+        for k in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)));
+            h.run_steps(1);
+        }
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+    }
+
+    /// User report (2026-12-08): "you can't move the groups around". A group dragged by its row
+    /// goes above or below the row it is dropped on, past an open group's gradients too, and to
+    /// the end when dropped under the last; the order is the library's (`moveGroup`), so it is
+    /// saved with it.
+    #[test]
+    fn dragging_a_group_row_reorders_the_groups() {
+        let mut app = app();
+        app.session.presets.gradients.truncate(3);
+        let mut h = presets_harness(app);
+        let order = |h: &Harness<'_, PhotocraftApp>| h.state().session.presets.gradients.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let first = order(&h);
+        assert_eq!(first.len(), 3);
+        let row = |h: &Harness<'_, PhotocraftApp>, name: &str| h.get_by_label(name).rect();
+        // The third group onto the top half of the first (which is open): it goes first.
+        let (a, b) = (row(&h, &first[2]), row(&h, &first[0]));
+        drag(&mut h, a.center(), pos2(b.center().x, b.top() + 3.0));
+        assert_eq!(order(&h), vec![first[2].clone(), first[0].clone(), first[1].clone()], "{}", h.state().ui.status);
+        // The (open) first group dropped on its own gradients' area, below its row: no move.
+        let now = order(&h);
+        let a = row(&h, &now[0]);
+        drag(&mut h, a.center(), pos2(a.center().x, a.bottom() + 12.0));
+        assert_eq!(order(&h), now, "dropped on itself");
+        // The first group dropped among the open group's gradients: it goes after that group.
+        let open = now[1].clone();
+        h.get_by_label(&open).click();
+        h.run_steps(2);
+        let item = h.state().session.presets.gradients[1].items[0].name.clone();
+        let (a, s) = (row(&h, &now[0]), h.get_by_label(&item).rect());
+        drag(&mut h, a.center(), s.center());
+        assert_eq!(order(&h), vec![now[1].clone(), now[0].clone(), now[2].clone()], "dropped on {open}'s gradients");
+        // Under the last row: the end.
+        let now = order(&h);
+        let (a, last) = (row(&h, &now[0]), row(&h, &now[2]));
+        drag(&mut h, a.center(), pos2(last.center().x, last.bottom() + 4.0));
+        assert_eq!(order(&h), vec![now[1].clone(), now[2].clone(), now[0].clone()]);
+        assert!(h.state().session.presets.gradients.iter().all(|g| !g.items.is_empty()), "no gradient moved");
+    }
+
+    /// User report (2026-12-08): Shift-click selected "one and one more". As in Photoshop,
+    /// Shift selects the run from the last gradient clicked to this one, across groups in the
+    /// order drawn; Ctrl still adds or takes away one.
+    #[test]
+    fn shift_click_selects_a_range_and_ctrl_toggles_one() {
+        let mut app = app();
+        app.session.presets.gradients.truncate(2);
+        let mut h = presets_harness(app);
+        let groups = h.state().session.presets.gradients.clone();
+        let (g0, g1) = (groups[0].name.clone(), groups[1].name.clone());
+        let id = |g: usize, i: usize| (groups[g].name.clone(), groups[g].items[i].name.clone());
+        let selected = |h: &Harness<'_, PhotocraftApp>| super::super::preset_list::selection(&h.ctx, "picker").presets;
+        let item = |g: usize, i: usize| groups[g].items[i].name.clone();
+        assert!(groups[0].items.len() >= 3 && groups[1].items.len() >= 5, "{g0}, {g1}");
+        // The second group opened by a click on its row (which selects the group alone).
+        h.get_by_label(&g1).click();
+        h.run_steps(2);
+        assert!(selected(&h).is_empty());
+        h.get_by_label(&item(1, 1)).click();
+        h.run_steps(2);
+        h.get_by_label(&item(1, 4)).click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(2);
+        assert_eq!(selected(&h), vec![id(1, 1), id(1, 2), id(1, 3), id(1, 4)], "Shift: the run in between");
+        // Shift again from the same anchor, backwards: the run is from it to there.
+        h.get_by_label(&item(1, 0)).click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(2);
+        assert_eq!(selected(&h), vec![id(1, 0), id(1, 1)], "Shift from the anchor, the other way");
+        // Ctrl takes one away and adds one.
+        h.get_by_label(&item(1, 0)).click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(2);
+        assert_eq!(selected(&h), vec![id(1, 1)]);
+        h.get_by_label(&item(1, 3)).click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(2);
+        assert_eq!(selected(&h), vec![id(1, 1), id(1, 3)]);
+        // Across groups, in the order drawn: from a gradient in the first group into the second.
+        h.get_by_label(&item(0, 1)).click();
+        h.run_steps(2);
+        h.get_by_label(&item(1, 1)).click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(2);
+        let mut want: Vec<(String, String)> = (1..groups[0].items.len()).map(|i| id(0, i)).collect();
+        want.extend([id(1, 0), id(1, 1)]);
+        assert_eq!(selected(&h), want, "across {g0} and {g1}");
     }
 
     /// User request: the Gradient Editor imports gradients. Import… asks for a .grd file and its

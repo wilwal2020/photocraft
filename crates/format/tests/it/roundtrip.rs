@@ -1416,6 +1416,46 @@ fn chromatic_aberration_adjustment_round_trips() {
     assert_eq!(old, photocraft_doc::Adjustment::ChromaticAberration(ChromaticAberration { red_shift: 1.0, ..Default::default() }));
 }
 
+/// PhotoCraft's Blur adjustment layer keeps its settings and mask in `.pcraft` (user request,
+/// 2026-12-08), and a manifest missing a key loads it at its default.
+#[test]
+fn blur_adjustment_round_trips() {
+    use photocraft_doc::adjust::Blur;
+    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        let mut doc = rich_doc(ColorMode::Rgb, depth);
+        let mut layer = Layer::new("Blur 1", LayerContent::Adjustment(photocraft_doc::Adjustment::Blur(Blur { radius: 12.5, exclude_masked: false, kind: photocraft_doc::adjust::BlurKind::Lens, second_mask_amount: true, amount_curve: vec![photocraft_doc::adjust::CurvePoint { input: 0.25, output: 0.0 }, photocraft_doc::adjust::CurvePoint { input: 1.0, output: 0.5 }], noise: 0.25, ..Blur::default() })));
+        layer.opacity = 0.8;
+        let mut mask = photocraft_doc::LayerMask::reveal_all();
+        mask.surface.fill_rect(photocraft_geom::Rect::new(2, 2, 9, 7), &[0.0]);
+        layer.second_mask = Some(mask.clone());
+        layer.mask = Some(mask);
+        doc.insert_above(None, layer);
+        let back = load_from_bytes(&save_to_bytes(&doc, &SaveOptions::default()).unwrap()).unwrap();
+        assert_eq!(back, doc, "{depth:?}");
+    }
+    let old: photocraft_doc::Adjustment = serde_json::from_str(r#"{"Blur":{"radius":3.0}}"#).unwrap();
+    assert_eq!(old, photocraft_doc::Adjustment::Blur(Blur { radius: 3.0, ..Blur::default() }));
+}
+
+/// Clean Greys keeps its settings in `.pcraft` (user request, 2026-12-13), missing ones at their
+/// defaults.
+#[test]
+fn clean_greys_round_trips() {
+    use photocraft_doc::Adjustment::CleanGreys as Layered;
+    use photocraft_doc::adjust::CleanGreys;
+    let mut doc = rich_doc(ColorMode::Rgb, SampleType::U8);
+    let g = CleanGreys { darkest: 0.21, line_width: 14.0, faint: 0.4, complete: true, intensity: 0.8, dots: 7.0, strength: -0.5, keep_colors: false };
+    let mut layer = Layer::new("Clean Greys 1", LayerContent::Adjustment(Layered(g)));
+    // Complete Clean's mask.
+    let mut mask = photocraft_doc::LayerMask::hide_all();
+    mask.surface.fill_rect(photocraft_geom::Rect::new(2, 2, 9, 7), &[1.0]);
+    (layer.mask, layer.second_mask) = (Some(photocraft_doc::LayerMask::reveal_all()), Some(mask));
+    doc.insert_above(None, layer);
+    assert_eq!(load_from_bytes(&save_to_bytes(&doc, &SaveOptions::default()).unwrap()).unwrap(), doc);
+    let old: photocraft_doc::Adjustment = serde_json::from_str(r#"{"CleanGreys":{"faint":0.5}}"#).unwrap();
+    assert_eq!(old, Layered(CleanGreys { faint: 0.5, ..CleanGreys::default() }));
+}
+
 /// `FileEncoding::source_images` is kept in `.pcraft` with the other encoder settings (#5733):
 /// the crash-recovery autosave is a `.pcraft` bundle reopened at the document's original path, so
 /// dropping the count would let Save write one frame over a multi-image file. A manifest written

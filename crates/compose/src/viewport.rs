@@ -92,6 +92,8 @@ pub fn preview_page(doc: &Document, source: Rect, factor: u32, interrupt: Interr
             }
             // Its shifts are in document pixels: they shrink with the page.
             LayerContent::Adjustment(photocraft_doc::Adjustment::ChromaticAberration(c)) => *c = c.scaled(k as f32),
+            LayerContent::Adjustment(photocraft_doc::Adjustment::Blur(b)) => *b = b.scaled(k as f32),
+            LayerContent::Adjustment(photocraft_doc::Adjustment::CleanGreys(g)) => *g = g.scaled(k as f32),
             _ => {}
         }
         Ok(())
@@ -100,8 +102,9 @@ pub fn preview_page(doc: &Document, source: Rect, factor: u32, interrupt: Interr
     p.size = photocraft_doc::Size::new(doc.size.width.div_ceil(factor), doc.size.height.div_ceil(factor));
     // Chromatic Aberration reads around the page: the pixels within its (scaled) reach are
     // reduced too, so neighbouring pages agree at their edges.
-    let apron = crate::adjust::chromatic::stack_reach(&doc.layers).div_euclid(k).saturating_add(2);
-    let reduce = if apron > 2 { rect.inflate(apron) } else { rect };
+    // A few pixels more: Clean Greys' steps read at least one pixel each, however far it is zoomed out.
+    let reach = crate::adjust::chromatic::stack_reach(&doc.layers);
+    let reduce = if reach > 0 { rect.inflate(reach.div_euclid(k).saturating_add(8)) } else { rect };
     for l in &mut p.layers {
         layer(l, reduce, k, interrupt, 0, last)?;
     }

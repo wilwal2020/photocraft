@@ -16,6 +16,11 @@ use serde_json::Value;
 /// The private blocks' keys.
 pub const KEY: [u8; 4] = *b"pcLw";
 pub const THIN_KEY: [u8; 4] = *b"pcLt";
+/// A Lighting group's settings (`Layer::lighting`), as JSON. Its layers are named by roles in
+/// their XMP, so nothing in it needs relinking.
+pub const LIGHTING_KEY: [u8; 4] = *b"pcLr";
+/// The largest Lighting block read (bytes).
+const MAX_LIGHTING_BYTES: usize = 1 << 20;
 /// The largest block read (bytes), as a guard against hostile files.
 const MAX_BYTES: usize = 64 << 10;
 /// Deepest group nesting walked.
@@ -62,6 +67,14 @@ pub fn after_import(doc: &mut Document, warnings: &mut Vec<String>) {
                         l.line_weight = Some(Box::new(s));
                     }
                     _ => warnings.push(format!("layer \"{}\": its Line Weight settings could not be read; it stays a fill layer", l.name)),
+                }
+            }
+            if let Some(i) = l.psd_blocks.iter().position(|(k, _)| *k == LIGHTING_KEY) {
+                let (_, data) = l.psd_blocks.remove(i);
+                let end = data.iter().rposition(|b| *b != 0).map_or(0, |n| n.saturating_add(1));
+                match data.get(..end).filter(|d| d.len() <= MAX_LIGHTING_BYTES && l.is_group()).and_then(|d| serde_json::from_slice::<photocraft_doc::LightRig>(d).ok()) {
+                    Some(r) => l.lighting = Some(Box::new(r.sanitized())),
+                    None => warnings.push(format!("group \"{}\": its Lighting settings could not be read; it stays an ordinary group", l.name)),
                 }
             }
             if let Some(i) = l.psd_blocks.iter().position(|(k, _)| *k == THIN_KEY) {

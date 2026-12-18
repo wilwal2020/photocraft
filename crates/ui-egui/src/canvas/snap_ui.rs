@@ -189,8 +189,15 @@ pub(crate) fn retarget_move(app: &mut PhotocraftApp, p: [f64; 2], mods: egui::Mo
     begin(app, p, mods);
 }
 
-/// Start snapping for a drag beginning at `p` with `mods` held (called on pointer down).
+/// Start snapping for a drag beginning at `p` with `mods` held (called on pointer down). Timed
+/// for the slow-frame log ("snap targets": every layer's bounds; 2026-12-16).
 fn begin(app: &mut PhotocraftApp, p: [f64; 2], mods: egui::Modifiers) {
+    let t0 = crate::canvas::gpu_canvas::now_ms();
+    begin_targets(app, p, mods);
+    app.perf.span("snap targets", crate::canvas::gpu_canvas::now_ms() - t0);
+}
+
+fn begin_targets(app: &mut PhotocraftApp, p: [f64; 2], mods: egui::Modifiers) {
     app.prefs_rt.snap = None;
     app.prefs_rt.snap_lines.clear();
     // Puppet Warp's pins and Perspective Warp's quads go where they are dragged, as in Photoshop:

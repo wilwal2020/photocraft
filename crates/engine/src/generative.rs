@@ -22,15 +22,24 @@ pub fn preload() {
     photocraft_ml::lama::preload();
 }
 
-/// The diffusion model's state (`paint.remove` `model: "diffusion"`, Edit › Generative Fill), as
-/// [`state`].
-pub fn diffusion_state() -> State {
-    photocraft_ml::diffusion::state()
+/// Manga LaMa's state (`paint.remove` `model: "mangaLama"`), as [`state`].
+pub fn manga_state() -> State {
+    photocraft_ml::lama::state_of(photocraft_ml::lama::Variant::Manga)
 }
 
-/// Load the diffusion model in the background (tens of seconds, once per run), as [`preload`].
-pub fn preload_diffusion() {
-    photocraft_ml::diffusion::preload();
+/// Load Manga LaMa in the background, as [`preload`].
+pub fn preload_manga() {
+    photocraft_ml::lama::preload_of(photocraft_ml::lama::Variant::Manga);
+}
+
+/// OSOR's state (`paint.remove` and Edit › Generative Fill with `model: "osor"`), as [`state`].
+pub fn osor_state() -> State {
+    photocraft_ml::osor::state()
+}
+
+/// Load OSOR in the background (about 13 s, once per run), as [`preload`].
+pub fn preload_osor() {
+    photocraft_ml::osor::preload();
 }
 
 /// Also look for the model and ONNX Runtime in `dir` (the app adds its settings folder's `models`).
@@ -43,7 +52,8 @@ pub fn search_dirs() -> Vec<PathBuf> {
     photocraft_ml::search_dirs()
 }
 
-/// Google's Nano Banana 2.1 (`paint.remove` and `edit.generativeFill` with `model: "nanoBanana"`):
+/// Google's Nano Banana (`paint.remove` and `edit.generativeFill` with `model: "nanoBanana"`, 2.1,
+/// or `"nanoBanana3"`):
 /// online, paid per image with the user's own Google API key. The key is kept in the system's
 /// credential store, never in the preferences, and never goes through a command (a command's
 /// params can be journaled or recorded in an action).

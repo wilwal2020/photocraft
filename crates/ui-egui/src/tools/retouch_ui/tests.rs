@@ -1156,7 +1156,7 @@ fn ai_remove_always_uses_nano_banana_and_its_settings() {
     o.remove_lama.new_layer = false;
     o.remove_nano.new_layer = true;
     o.remove_nano.prompt = "grass".into();
-    o.remove_diffusion.prompt = "sky".into();
+    o.remove_osor.prompt = "sky".into();
     o.remove_area = "page".into();
     let p = ai_remove_params(&app);
     assert_eq!((&p["model"], &p["generative"], &p["selection"]), (&json!("nanoBanana"), &json!("on"), &json!(true)));
@@ -1177,12 +1177,13 @@ fn ai_remove_always_uses_nano_banana_and_its_settings() {
 #[test]
 fn each_remove_model_keeps_its_own_settings() {
     let mut o = crate::state::ToolOptions {
-        remove_diffusion: crate::state::RemoveModelOptions { prompt: "a wall".into(), new_layer: true, after_each_stroke: false },
-        remove_model: "diffusion".into(),
+        remove_osor: crate::state::RemoveModelOptions { prompt: "a wall".into(), new_layer: true, after_each_stroke: false },
+        remove_model: "osor".into(),
         ..Default::default()
     };
     let p = remove_params(&o, true);
-    assert_eq!((&p["prompt"], &p["newLayer"]), (&json!("a wall"), &json!(true)));
+    assert_eq!((&p["model"], &p["newLayer"]), (&json!("osor"), &json!(true)));
+    assert!(p.get("prompt").is_none(), "OSOR takes no prompt");
     assert!(!remove_options(&o, remove_model(&o)).after_each_stroke);
     o.remove_model = "lama".into();
     let p = remove_params(&o, true);
@@ -1193,6 +1194,11 @@ fn each_remove_model_keeps_its_own_settings() {
     // Older preferences (one shared set) load with each model's defaults.
     let old: crate::state::ToolOptions = serde_json::from_value(json!({"remove_new_layer": true, "remove_prompt": "x"})).unwrap();
     assert_eq!(old.remove_lama, crate::state::RemoveModelOptions::default());
+    // The diffusion model's settings and choice (it was replaced by OSOR, 2026-12-08) are OSOR's.
+    let old: crate::state::ToolOptions =
+        serde_json::from_value(json!({"remove_model": "diffusion", "remove_diffusion": {"new_layer": true, "after_each_stroke": false}})).unwrap();
+    assert!(old.remove_osor.new_layer);
+    assert_eq!(remove_params(&old, true)["model"], json!("osor"));
 }
 
 #[test]
@@ -1211,6 +1217,16 @@ fn nano_banana_is_a_model_with_a_prompt() {
     (o.remove_area, o.remove_creative) = ("page".into(), true);
     assert_eq!((&remove_params(&o, true)["area"], &remove_params(&o, true)["creative"]), (&json!("page"), &json!(true)));
     assert!(remove_params(&o, true).get("maskExpand").is_none(), "creative shows everything: no mask settings");
+    // Nano Banana 3 shares the settings but has its own mark: its real mask.
+    (o.remove_nano_mark, o.remove_model) = ("paint".into(), "nanoBanana3".into());
+    let p = remove_params(&o, true);
+    assert_eq!((&p["model"], &p["prompt"], &p["mark"]), (&json!("nanoBanana3"), &json!("a window"), &json!("mask")));
+    // AI Remove uses the Nano Banana in the menu, else the last one picked there.
+    assert_eq!(nano_model(&o), "nanoBanana3");
+    (o.remove_model, o.remove_nano_model) = ("lama".into(), "nanoBanana3".into());
+    assert_eq!(nano_model(&o), "nanoBanana3");
+    o.remove_nano_model = "nanoBanana".into();
+    assert_eq!(nano_model(&o), "nanoBanana");
     o.remove_model = "unknown".into();
     assert_eq!(remove_params(&o, true)["model"], "lama");
 }
@@ -1463,7 +1479,7 @@ fn match_texture_off_reaches_lamas_params() {
     assert!(remove_params(&o, true).get("texture").is_none());
     o.remove_texture = false;
     assert_eq!(remove_params(&o, true)["texture"], json!(false));
-    o.remove_model = "diffusion".into();
+    o.remove_model = "osor".into();
     assert!(remove_params(&o, true).get("texture").is_none());
     let old: crate::state::ToolOptions = serde_json::from_value(json!({"remove_quality": "high"})).unwrap();
     assert!(old.remove_texture, "older preferences load with it on");

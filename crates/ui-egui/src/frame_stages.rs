@@ -35,6 +35,10 @@ pub struct FrameStages {
     pub command_ms: f64,
     /// The last of those commands ("" for none).
     pub command: String,
+    /// What the log line adds to the command's id (a played action's name), not in the
+    /// automation output, which reports the id alone.
+    #[serde(skip)]
+    pub command_detail: String,
     /// Damage tracking and GPU memory budgeting on the GPU canvas path.
     pub damage_ms: f64,
     /// Canvas composites, CPU side (on the GPU path: encoding and submitting them).
@@ -102,6 +106,7 @@ impl FrameStages {
     pub fn command(&mut self, id: &str, ms: f64) {
         self.command_ms += ms;
         id.clone_into(&mut self.command);
+        self.command_detail.clear();
     }
 
     /// A canvas refresh of kind `kind` and `px` pixels.
@@ -128,7 +133,11 @@ impl FrameStages {
     /// One line for the log.
     pub fn line(&self) -> String {
         let opt = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
-        let command = if self.command.is_empty() { String::new() } else { format!(" ({})", self.command) };
+        let command = match (self.command.is_empty(), self.command_detail.is_empty()) {
+            (true, _) => String::new(),
+            (false, true) => format!(" ({})", self.command),
+            (false, false) => format!(" ({} {})", self.command, self.command_detail),
+        };
         format!(
             "slow frame: {:.1} ms on the {} path: input {:.1}, command {:.1}{command}, damage {:.1}, composite {:.1}, upload {:.1}, gpu {}, present {}; refresh {} {} px",
             self.frame_ms,
@@ -247,6 +256,19 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json.as_array().map(Vec::len), Some(SLOW_FRAMES));
         assert_eq!(json[0]["frameMs"], 96.0);
+    }
+
+    /// A played action is named in the log line, and only there: the automation output keeps the
+    /// command's id.
+    #[test]
+    fn the_log_line_names_a_played_action() {
+        let mut s = FrameStages::default();
+        s.command("actions.play", 1500.0);
+        s.command_detail = "\"f7 clean noise\"".into();
+        assert!(s.line().contains("command 1500.0 (actions.play \"f7 clean noise\")"), "{}", s.line());
+        assert_eq!(serde_json::to_value(&s).unwrap()["command"], "actions.play");
+        s.command("layer.setProps", 1.0);
+        assert!(s.line().contains("(layer.setProps)"), "the next command has no name left over: {}", s.line());
     }
 
     #[test]

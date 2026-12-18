@@ -12,6 +12,11 @@
 
 use std::collections::VecDeque;
 
+#[cfg(target_arch = "wasm32")]
+use super::seq::*;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+
 use super::{Branch, Class, INK, LineWeightOptions, Node, analyse, finite, neighbours8, smooth, smoothstep, window};
 
 /// The settings (sizes in pixels).
@@ -104,6 +109,10 @@ impl LineThinOptions {
 /// No pixel belongs to a centre line.
 const NONE: u32 = u32::MAX;
 
+/// How many times each ink pixel's erosion is averaged with its neighbours' (about 2 px of
+/// blending).
+const BLEND_PASSES: usize = 6;
+
 /// How much of each pixel's ink Line Thinning takes away from `alpha` (line art coverage,
 /// row-major `w` × `h`), 0..=255; `amount` (the same size, 0..=1, when given) scales it where it
 /// is less than 1 (a layer's second mask: grey thins less, black not at all). `None` for a bad
@@ -146,15 +155,39 @@ pub fn line_thin(alpha: &[u8], w: usize, h: usize, o: &LineThinOptions, amount: 
             }
         }
     }
+    // Each ink pixel's erosion is its centre-line point's, blended a little with its
+    // neighbours' through the ink: where the pixels of two branches meet (at a join) each took
+    // its own branch's, and the edge stepped there.
+    let on: Vec<bool> = (0..n).map(|i| owner[i] != NONE && alpha.get(i).is_some_and(|&v| v > 0)).collect();
+    let mut e: Vec<f32> = (0..n).map(|i| if on[i] { erode.get(owner[i] as usize).copied().unwrap_or(0.0) } else { 0.0 }).collect();
+    let ink: Vec<usize> = (0..n).filter(|&i| on[i]).collect();
+    for _ in 0..BLEND_PASSES {
+        let next: Vec<f32> = ink
+            .par_iter()
+            .map(|&i| {
+                let (mut sum, mut k) = (e[i], 1.0);
+                for j in neighbours8(i, w, h).into_iter().flatten() {
+                    if on[j] {
+                        sum += e[j];
+                        k += 1.0;
+                    }
+                }
+                sum / k
+            })
+            .collect();
+        for (&i, v) in ink.iter().zip(next) {
+            e[i] = v;
+        }
+    }
     let depth = &a.t.depth;
     Some(
         (0..n)
             .map(|i| {
-                let (Some(&own), Some(&v)) = (owner.get(i), alpha.get(i)) else { return 0 };
-                if own == NONE || v == 0 {
+                let Some(&v) = alpha.get(i) else { return 0 };
+                if !on[i] {
                     return 0;
                 }
-                let e = erode.get(own as usize).copied().unwrap_or(0.0) * amount.map_or(1.0, |m| m[i].clamp(0.0, 1.0));
+                let e = e[i] * amount.map_or(1.0, |m| m[i].clamp(0.0, 1.0));
                 if e <= 0.0 {
                     return 0;
                 }
@@ -187,6 +220,12 @@ fn branch_erosion(b: &Branch, nodes: &[Node], depth: &[f32], o: &LineThinOptions
     let (taper, tip) = (finite(o.end_taper, 500.0).max(0.0), o.end_thin.clamp(0.0, 1.0));
     // A stub no longer than the line is wide is a dot or a blob: no taper.
     let tapers = taper > 0.0 && tip > 0.0 && len > b.width * 2.0;
+    // A free end whose branch reaches a join sooner than the taper would end (a point past
+    // where two strokes meet) tapers over the branch, so it is done narrowing at the join: the
+    // lines on the join's other side are not tapered, and a taper still going there left a step.
+    let joined = |n: Option<usize>| !b.closed && node(n).is_some_and(|n| n.junction);
+    let reach_of = |other: Option<usize>| if joined(other) { taper.min(len) } else { taper };
+    let (reach0, reach1) = (reach_of(b.end), reach_of(b.start));
     (0..m)
         .map(|i| {
             let hw = half[i];
@@ -205,9 +244,9 @@ fn branch_erosion(b: &Branch, nodes: &[Node], depth: &[f32], o: &LineThinOptions
             }
             // Toward a free end, what is left of the line narrows toward a point.
             if tapers {
-                for (n, s) in [(b.start, s0), (b.end, s1)] {
+                for (n, s, r) in [(b.start, s0, reach0), (b.end, s1, reach1)] {
                     if free(n) {
-                        let narrow = tip * (1.0 - smoothstep(s / taper));
+                        let narrow = tip * (1.0 - smoothstep(s / r.max(1e-3)));
                         cut += (hw - cut).max(0.0) * narrow;
                     }
                 }

@@ -1217,8 +1217,15 @@ fn rabbit_levels_live_mask_preview_matches_commit() {
                 app.ui.dialog_mut(id).unwrap().fields.insert("gamma".into(), json!(2));
                 let before = app.session.active().unwrap().doc.clone();
                 let idx = app.session.active_index().unwrap();
-                crate::canvas::ensure_filter_preview(&mut app, idx, &egui::Context::default()).unwrap();
-                let preview = app.filter_preview.as_ref().unwrap().result.as_ref().unwrap().clone();
+                // A layer mask previews through the canvas's own composite (the mask path, user
+                // report 2026-12-10: the CPU proxy was laggy); the Quick Mask on the proxy.
+                let preview = if quick {
+                    crate::canvas::ensure_filter_preview(&mut app, idx, &egui::Context::default()).unwrap();
+                    app.filter_preview.as_ref().unwrap().result.as_ref().unwrap().clone()
+                } else {
+                    assert!(crate::adjust_preview::on_layer(&mut app, idx), "{mode} {depth}: the mask path");
+                    crate::adjust_preview::display_doc(&mut app, idx).unwrap().0
+                };
                 assert!(std::sync::Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
                 crate::dialogs::confirm(&mut app, id).unwrap();
                 let after = &app.session.active().unwrap().doc;

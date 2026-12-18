@@ -47,6 +47,28 @@ fn both_masks_survive_a_psd_and_photoshop_sees_their_product() {
     }
 }
 
+/// A Clean Greys layer's second mask is where its Complete Clean goes, not a mask of the layer: the
+/// file's layer mask is the first alone, and both come back with the settings.
+#[test]
+fn complete_cleans_mask_survives_a_psd_and_hides_nothing_in_it() {
+    use photocraft_doc::adjust::CleanGreys;
+    let mut d = doc(SampleType::U8);
+    let greys = photocraft_doc::LayerContent::Adjustment(photocraft_doc::Adjustment::CleanGreys(CleanGreys { complete: true, ..CleanGreys::default() }));
+    let mut l = Layer::new("Clean Greys 1", greys);
+    (l.mask, l.second_mask) = (d.layers[0].mask.take(), d.layers[0].second_mask.take());
+    d.layers.push(l);
+    let back = crate::import("greys.psd", &bytes(&d)).unwrap().document;
+    let (a, b) = (&d.layers[1], &back.layers[back.layers.len() - 1]);
+    assert_eq!(a.content, b.content);
+    for (x, y) in [(5, 5), (30, 5), (5, 15), (30, 15)] {
+        for (m, n) in [(&a.mask, &b.mask), (&a.second_mask, &b.second_mask)] {
+            assert!((m.as_ref().unwrap().value(x, y) - n.as_ref().unwrap().value(x, y)).abs() < 1e-2, "{x},{y}");
+        }
+    }
+    let file = super::for_export(&d).unwrap();
+    assert!((file.layers[1].mask.as_ref().unwrap().value(30, 5) - 1.0).abs() < 1e-3);
+}
+
 /// A damaged block leaves the file's (multiplied) mask and a warning, never a panic.
 #[test]
 fn a_damaged_block_keeps_the_files_mask() {

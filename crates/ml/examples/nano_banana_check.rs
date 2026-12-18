@@ -1,4 +1,4 @@
-//! Ask Google about Nano Banana 2.1 with the saved API key (free: nothing is generated), to check
+//! Ask Google about both Nano Bananas with the saved API key (free: nothing is generated), to check
 //! a setup. The key itself is never printed.
 //!
 //! ```sh
@@ -7,8 +7,11 @@
 
 fn main() {
     println!("key: {:?}", photocraft_ml::gemini::key_source());
-    match photocraft_ml::gemini::check() {
-        Ok(answer) => println!("{answer}"),
-        Err(e) => println!("error: {e}"),
+    use photocraft_ml::gemini::Version;
+    for v in [Version::V2_1, Version::V3] {
+        match photocraft_ml::gemini::check(v) {
+            Ok(answer) => println!("{}: {answer}", v.name()),
+            Err(e) => println!("{}: error: {e}", v.name()),
+        }
     }
 }

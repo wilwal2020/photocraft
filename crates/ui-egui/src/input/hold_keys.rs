@@ -159,7 +159,8 @@ pub fn cmd_waiting(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
 fn cmd_ready(app: &PhotocraftApp, ctx: &egui::Context) -> bool {
     let delay = f64::from(app.session.prefs().tools.ctrl_pick_delay_ms.min(2000)) / 1000.0;
     let (now, held, shortcut) = ctx.input(|i| {
-        let shortcut = i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.command && !is_modifier_key(*key)));
+        let shortcut =
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.command && !is_modifier_key(*key)));
         (i.time, i.modifiers.command, shortcut)
     });
     if !held {

@@ -6,19 +6,41 @@ use std::collections::HashMap;
 use crate::brush::{BrushSettings, TipShape};
 use crate::tile::GrayTile;
 
-/// Segments in the outline of a computed round tip.
-const ELLIPSE_SEGMENTS: usize = 64;
+/// Fewest and most segments in the outline of a computed round tip (about one per 3 screen
+/// pixels between).
+const MIN_ELLIPSE_SEGMENTS: usize = 64;
+const MAX_ELLIPSE_SEGMENTS: usize = 1024;
 /// Budget for all traced ring vertices; the smallest rings are dropped first.
-const MAX_POINTS: usize = 512;
-/// A traced ring smaller than this many bitmap pixels squared is noise.
-const MIN_AREA: f32 = 0.9;
+const MAX_POINTS: usize = 24_000;
+/// A traced ring smaller than this many grid cells squared (about screen pixels) is noise.
+const MIN_AREA: f32 = 0.5;
+/// The tracing grid's longest side follows the tip's size on screen, within these (cells).
+const MIN_GRID: f32 = 32.0;
+const MAX_GRID: f32 = 1024.0;
+/// At most this many grid cells per tip bitmap pixel (finer finds no more shape).
+const MAX_CELLS_PER_PIXEL: f32 = 8.0;
+/// Douglas-Peucker tolerance, in grid cells (about screen pixels).
+const SIMPLIFY: f32 = 0.3;
+/// The on-screen size [`tip_outline`] traces for: about what the old fixed grid gave.
+const DEFAULT_SCREEN: f32 = 320.0;
 /// "Full size" outlines everything above 1/255; the normal cursor outlines the 50 % contour.
 const FULL_THRESHOLD: f32 = 1.0 / 255.0;
 const HALF_THRESHOLD: f32 = 0.5;
 
 /// The tip outline as closed rings, or `None` when the tip has no usable shape. `full` outlines
-/// the whole tip; otherwise the 50 % contour (the Photoshop normal brush tip cursor).
+/// the whole tip; otherwise the 50 % contour (the Photoshop normal brush tip cursor). Traced for
+/// a tip about 320 pixels across on screen; [`tip_outline_at`] for a given size.
 pub fn tip_outline(b: &BrushSettings, full: bool) -> Option<Vec<Vec<[f32; 2]>>> {
+    tip_outline_at(b, full, DEFAULT_SCREEN)
+}
+
+/// [`tip_outline`] traced for a tip `screen` pixels across on screen, as Photoshop draws its
+/// cursor: the outline has the detail the tip shows at that size (user report, 2026-12-08: the
+/// cursor was less detailed than Photoshop's). A sampled tip is traced on a grid of about one
+/// cell per screen pixel (32 to 1024 cells, at most 8 per tip pixel), every piece bigger than
+/// half a screen pixel kept; a computed round tip gets a segment about every 3 pixels.
+pub fn tip_outline_at(b: &BrushSettings, full: bool, screen: f32) -> Option<Vec<Vec<[f32; 2]>>> {
+    let screen = if screen.is_finite() { screen.clamp(1.0, 1e6) } else { DEFAULT_SCREEN };
     if !b.size.is_finite() || b.size <= 0.0 || !b.angle.is_finite() || !b.roundness.is_finite() {
         return None;
     }
@@ -34,9 +56,10 @@ pub fn tip_outline(b: &BrushSettings, full: bool) -> Option<Vec<Vec<[f32; 2]>>> 
             // 2026-11-25: on a rotated canvas the cursor was smaller than the dab).
             let r = b.size / 2.0;
             let f = if full { 1.0 } else { (crate::half_coverage_radius(r, b.hardness) / r).clamp(0.0, 1.0) };
-            let ring = (0..ELLIPSE_SEGMENTS)
+            let n = ((std::f32::consts::PI * screen / 3.0).ceil() as usize).clamp(MIN_ELLIPSE_SEGMENTS, MAX_ELLIPSE_SEGMENTS);
+            let ring = (0..n)
                 .map(|i| {
-                    let t = std::f32::consts::TAU * i as f32 / ELLIPSE_SEGMENTS as f32;
+                    let t = std::f32::consts::TAU * i as f32 / n as f32;
                     // Tip-local (y up), rotated CCW by the angle, then flipped to screen y down.
                     let (lx, ly) = (t.cos() * f, t.sin() * f * ro);
                     [lx * cs - ly * sn, -(lx * sn + ly * cs)]
@@ -49,18 +72,19 @@ pub fn tip_outline(b: &BrushSettings, full: bool) -> Option<Vec<Vec<[f32; 2]>>> 
             if !t.is_valid() {
                 return None;
             }
-            trace(t, if full { FULL_THRESHOLD } else { HALF_THRESHOLD }, (sn, cs, fx, fy, ro))
+            trace(t, if full { FULL_THRESHOLD } else { HALF_THRESHOLD }, (sn, cs, fx, fy, ro), screen)
         }
     }
 }
 
-/// Trace the contour(s) above `thr` (resampled ~2x, capped at 160 px a side) and map them with
-/// the same tip transform as `render::BrushContext::rasterize`.
-fn trace(t: &GrayTile, thr: f32, xf: (f32, f32, f32, f32, f32)) -> Option<Vec<Vec<[f32; 2]>>> {
+/// Trace the contour(s) above `thr` on a grid sized for a tip `screen` pixels across (see
+/// [`tip_outline_at`]) and map them with the same tip transform as
+/// `render::BrushContext::rasterize`.
+fn trace(t: &GrayTile, thr: f32, xf: (f32, f32, f32, f32, f32), screen: f32) -> Option<Vec<Vec<[f32; 2]>>> {
     let (sn, cs, fx, fy, ro) = xf;
     let (tw, th) = (t.width as f32, t.height as f32);
     let big = tw.max(th);
-    let f = if big <= 160.0 { 2.0 } else { 160.0 / big };
+    let f = (screen.clamp(MIN_GRID, MAX_GRID) / big).min(MAX_CELLS_PER_PIXEL);
     let (gw, gh) = (((tw * f).ceil() as usize).max(1), ((th * f).ceil() as usize).max(1));
     let mut vals = vec![0.0f32; gw * gh];
     for gy in 0..gh {
@@ -69,12 +93,12 @@ fn trace(t: &GrayTile, thr: f32, xf: (f32, f32, f32, f32, f32)) -> Option<Vec<Ve
             vals[gy * gw + gx] = sample(t, px, py);
         }
     }
-    let mut rings: Vec<Vec<[f32; 2]>> = march(&vals, gw, gh, thr).into_iter().filter(|r| area(r) >= MIN_AREA * f * f).collect();
+    let mut rings: Vec<Vec<[f32; 2]>> = march(&vals, gw, gh, thr).into_iter().filter(|r| area(r) >= MIN_AREA).collect();
     if rings.is_empty() {
         return None;
     }
     rings.sort_by(|a, b| area(b).total_cmp(&area(a)));
-    let mut tol = 0.5;
+    let mut tol = SIMPLIFY;
     let mut thin: Vec<Vec<[f32; 2]>>;
     loop {
         thin = rings.iter().map(|r| simplify(r, tol)).collect();
@@ -311,6 +335,64 @@ mod tests {
         let blank = GrayTile::from_fn(8, 8, |_, _| 0.0);
         let b = BrushSettings { size: 20.0, tip: TipShape::Sampled(blank), ..Default::default() };
         assert!(tip_outline(&b, false).is_none());
+    }
+
+    /// A spatter tip: a disc and 3-pixel specks around it, on a 400-pixel bitmap.
+    fn spatter() -> (GrayTile, usize) {
+        let inside = |x: f32, y: f32| x.hypot(y);
+        let speck = |x: u32, y: u32| {
+            let (cx, cy) = ((x / 20 * 20 + 10) as f32 - 200.0, (y / 20 * 20 + 10) as f32 - 200.0);
+            let d = inside(cx, cy);
+            (90.0..190.0).contains(&d) && x % 20 >= 9 && x % 20 < 12 && y % 20 >= 9 && y % 20 < 12
+        };
+        let tile = GrayTile::from_fn(400, 400, |x, y| {
+            let d = inside(x as f32 + 0.5 - 200.0, y as f32 + 0.5 - 200.0);
+            if d < 60.0 || speck(x, y) { 1.0 } else { 0.0 }
+        });
+        let specks = (0..20u32)
+            .flat_map(|i| (0..20u32).map(move |j| (i, j)))
+            .filter(|&(i, j)| (90.0..190.0).contains(&inside((i * 20 + 10) as f32 - 200.0, (j * 20 + 10) as f32 - 200.0)))
+            .count();
+        (tile, specks)
+    }
+
+    /// User report (2026-12-08): the cursor was less detailed than Photoshop's. Traced for the
+    /// tip's size on screen, a big spatter tip keeps every speck and a smoother edge; small on
+    /// screen it drops what would be under a pixel, and stays cheap.
+    #[test]
+    fn a_tip_big_on_screen_keeps_its_detail() {
+        let (tile, specks) = spatter();
+        assert!(specks > 150, "{specks}");
+        let b = BrushSettings { size: 400.0, tip: TipShape::Sampled(tile), ..Default::default() };
+        let points = |r: &[Vec<[f32; 2]>]| r.iter().map(Vec::len).sum::<usize>();
+        let start = std::time::Instant::now();
+        let big = tip_outline_at(&b, false, 1000.0).expect("traces");
+        let took = start.elapsed();
+        assert_eq!(big.len(), specks + 1, "every speck and the disc");
+        let small = tip_outline_at(&b, false, 40.0).expect("traces");
+        assert!(small.len() < big.len() / 4, "{} rings at 40 px", small.len());
+        assert!(points(&big) > 4 * points(&small), "{} vs {} points", points(&big), points(&small));
+        // The disc's edge follows its pixels: within one tip pixel (2.5 screen pixels) of the
+        // circle around its centre.
+        let disc = big.iter().max_by(|a, b| area(a).total_cmp(&area(b))).expect("rings");
+        assert!(disc.len() > 100, "{}", disc.len());
+        let n = disc.len() as f32;
+        let c = disc.iter().fold([0.0, 0.0], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n]);
+        for p in disc {
+            let r = (p[0] - c[0]).hypot(p[1] - c[1]) * 500.0;
+            assert!((r - 150.0).abs() < 2.5, "{r}");
+        }
+        assert!(took.as_millis() < 2000, "{took:?}");
+    }
+
+    /// A round tip gets a segment every few screen pixels: smooth when big, few when small.
+    #[test]
+    fn round_tips_get_segments_for_their_screen_size() {
+        let b = BrushSettings { size: 40.0, angle: 33.0, roundness: 0.4, ..Default::default() };
+        assert_eq!(tip_outline_at(&b, true, 10.0).expect("traces")[0].len(), MIN_ELLIPSE_SEGMENTS);
+        assert_eq!(tip_outline_at(&b, true, 600.0).expect("traces")[0].len(), 629);
+        assert_eq!(tip_outline_at(&b, true, 1e9).expect("traces")[0].len(), MAX_ELLIPSE_SEGMENTS);
+        assert!(tip_outline_at(&b, true, f32::NAN).is_some());
     }
 
     /// Hostile brush data yields no outline instead of NaNs or a panic.

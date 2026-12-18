@@ -43,6 +43,17 @@ impl egui::plugin::Plugin for SingleLineDrag {
     }
 }
 
+/// Marks text editor `id` as multi-line for this frame, so a drag in it keeps the pointer's y:
+/// a wrapped field of two rows is no taller than a single-line one may be (user report,
+/// 2026-12-12: in Generative Fill's prompt, a drag on the second row selected on the first).
+pub fn multi_line(ctx: &Context, id: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(multi_line_key(id), true));
+}
+
+fn multi_line_key(id: egui::Id) -> egui::Id {
+    id.with("photocraft-multi-line")
+}
+
 /// The y to keep the pointer on: on the text row of the focused single-line text field the
 /// primary button was pressed in, while it is still held. `None` when no such drag is going on.
 /// Read at the end of a pass, when the field's rect is this pass's.
@@ -51,6 +62,9 @@ fn dragged_row_y(ctx: &Context) -> Option<f32> {
     let origin = origin.filter(|_| down)?;
     let id = ctx.memory(|m| m.focused())?;
     egui::TextEdit::load_state(ctx, id)?;
+    if ctx.data(|d| d.get_temp::<bool>(multi_line_key(id))).unwrap_or(false) {
+        return None;
+    }
     let rect = ctx.read_response(id)?.rect;
     if !rect.contains(origin) {
         return None;

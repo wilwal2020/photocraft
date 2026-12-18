@@ -211,6 +211,10 @@ pub(super) fn flattened_source(src: &Document, fmt: PixelFormat) -> Result<Surfa
     // The banded compositor composites CMYK in inks and Lab in L, a and b: not the same pixels as
     // the RGBA buffer, so those modes keep the buffer path.
     let native = |m| matches!(m, ColorMode::Cmyk | ColorMode::Lab);
+    // Inks to inks: through the buffer's RGB a pure black would come back as four inks.
+    if src.mode == ColorMode::Cmyk && fmt.mode == ColorMode::Cmyk && fmt.sample != SampleType::F32 {
+        return Ok(composite_in_blocks(src, fmt));
+    }
     if native(src.mode) || native(fmt.mode) {
         return source_surface_from_buffer(src, &photocraft_compose::flatten(src), fmt);
     }
